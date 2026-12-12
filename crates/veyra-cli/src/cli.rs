@@ -9,6 +9,34 @@ Every mutating command is journaled: `veyra undo` reverses it, `veyra op log` sh
 Plumbing commands keep their git names but are hidden here: rev-parse, cat-file, hash-object, ls-files, show-ref.
 Docs: docs/COMMANDS.md (git → veyra mapping), docs/DESIGN.md.";
 
+/// Clap treats each digit of Git's `log -<count>` as a short flag. Expand the
+/// shorthand only for top-level log and leave arguments after `--` untouched.
+pub fn expand_log_counts(argv: &mut [std::ffi::OsString]) {
+    let mut args = argv.iter_mut().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("log") => break,
+            Some("-C" | "-yC") => {
+                args.next(); // A directory can itself be named "log".
+            }
+            Some("-y" | "--yes" | "--json") => {}
+            Some(s) if s.starts_with("-C") || s.starts_with("-yC") => {}
+            _ => return,
+        }
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if let Some(count) = arg.to_str().and_then(|s| s.strip_prefix('-'))
+            && !count.is_empty()
+            && count.bytes().all(|c| c.is_ascii_digit())
+        {
+            *arg = format!("--max-count={count}").into();
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "veyra", version, about = "Version control that understands your code. Git-compatible, written in Rust.", after_help = AFTER_HELP)]
 pub struct Cli {
@@ -847,7 +875,8 @@ pub struct LogArgs {
     pub revisions: Vec<String>,
     #[arg(long)]
     pub oneline: bool,
-    #[arg(short = 'n', long = "max-count")]
+    /// Limit the number of commits (also accepts -<count>, e.g. -2).
+    #[arg(short = 'n', long = "max-count", overrides_with = "max_count")]
     pub max_count: Option<usize>,
     /// Start from all refs.
     #[arg(long)]

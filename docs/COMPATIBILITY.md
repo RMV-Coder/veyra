@@ -10,6 +10,8 @@ and what is not supported yet.
   workflow with the `veyra` binary and then checks the result with real Git: `git fsck --strict`,
   `git status --porcelain`, `git log`, `git rerere`, `git sparse-checkout list`, signature
   verification, and Git reading Veyra's pushes, submodules and worktrees.
+* **History limits.** The suite compares the commits selected by `veyra log --oneline -2`
+  and other numeric limits with Git, including zero and counts larger than the history.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and
   Veyra running *at the same time* (`veyra_and_git_running_at_the_same_time_stay_consistent`).
 * **Property tests and fuzzing** cover the parsers and encoders that see untrusted input

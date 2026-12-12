@@ -52,7 +52,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | Decorations. `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
+| `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | `-N` (e.g. `-2`), `-n N` and `--max-count=N` are equivalent. Last count wins. Decorations. `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
 | `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's |
 | `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | |
 | `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. |

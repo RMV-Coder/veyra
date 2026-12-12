@@ -373,6 +373,28 @@ fn clean_three_way_merge_creates_a_merge_commit() {
 }
 
 #[test]
+fn log_numeric_count_matches_git() {
+    require_git!();
+    let env = Env::new();
+    for subject in ["first", "second", "third"] {
+        env.commit_file("a", subject, subject);
+    }
+    for count in ["-2", "-1", "-0", "-10"] {
+        let actual = env.ok(&["log", "--oneline", count]);
+        let expected = env.git(&["log", "--oneline", count]);
+        let ids = |log: &str| log.lines().map(|line| line[..7].to_owned()).collect::<Vec<_>>();
+        assert_eq!(ids(&actual), ids(&expected), "log {count}");
+    }
+    let actual = env.ok(&["-C", ".", "log", "-1", "HEAD~1", "--oneline"]);
+    assert_eq!(actual, env.git(&["log", "-1", "HEAD~1", "--oneline"]));
+    assert_eq!(env.ok(&["log", "-n", "1", "-2", "--oneline"]), env.ok(&["log", "--oneline", "-n2"]));
+    assert_eq!(env.ok(&["log", "-2", "--max-count=1", "--oneline"]), env.ok(&["log", "-n1", "--oneline"]));
+    env.veyra(&["log", "--", "-2"]).assert().failure().stderr(predicate::str::contains("'-2'"));
+    env.veyra(&["log", "-2x"]).assert().code(2);
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
 fn branches_tags_and_log() {
     require_git!();
     let env = Env::new();

@@ -65,7 +65,9 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> ExitCode {
-    let cli = cli::Cli::parse();
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    cli::expand_log_counts(&mut argv);
+    let cli = cli::Cli::parse_from(argv);
     let cwd = match &cli.dir {
         Some(d) => d.clone(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
