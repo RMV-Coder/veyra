@@ -3,6 +3,11 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.4
+
+- **Fixed:** `veyra branch --show-current` now prints the current branch name, including
+  before the first commit. Detached HEAD produces no output, matching Git.
+
 ## 1.3.3
 
 - **Fixed:** `veyra log --oneline -2` now accepts Git's numeric shorthand for `-n 2`. The

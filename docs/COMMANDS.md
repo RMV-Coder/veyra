@@ -73,6 +73,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
 | `git branch` / `-a` / `-v` | `veyra branch` / `branch list` | ✅ | `--json` |
+| `git branch --show-current` | `veyra branch --show-current` | ✅ | Prints the branch name even before the first commit. Detached HEAD prints nothing. With `--json`, the `branch` field is the name or `null`. |
 | `git branch <name> [start]` | `veyra branch <name>` / `branch create <name>` | ✅ | A branch literally named `list`, `create`, … needs the `create` form |
 | `git branch -d` / `-D` | `veyra branch -d/-D` / `branch delete [--force]` | ✅ | `veyra undo` restores deleted branches |
 | `git branch -m` | `veyra branch -m` / `branch rename` | ✅ | Keeps the reflog and `branch.<name>.*` upstream config |

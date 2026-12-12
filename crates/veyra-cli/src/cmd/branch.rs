@@ -26,6 +26,25 @@ pub fn branch(ctx: &Ctx, args: BranchArgs) -> Result<()> {
             BranchCommand::Compare { branch, base } => compare(ctx, &repo, &branch, base.as_deref()),
         };
     }
+    if args.show_current {
+        // An unborn branch has a symbolic HEAD but no entry in the branch list.
+        let head = repo.head_state()?;
+        let branch = match &head {
+            veyra_core::HeadState::Branch { name, .. } => {
+                Some(name.strip_prefix(b"refs/heads/").context("HEAD does not point to a branch")?)
+            }
+            veyra_core::HeadState::Detached(_) => None,
+        };
+        if ctx.json {
+            ui::json(&json!({"branch": branch.map(String::from_utf8_lossy)}));
+        } else if let Some(name) = branch {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(name)?;
+            out.write_all(b"\n")?;
+        }
+        return Ok(());
+    }
     if args.delete || args.force_delete {
         let name = args.name.context("branch name required")?;
         return delete(ctx, &repo, &name, args.force_delete);

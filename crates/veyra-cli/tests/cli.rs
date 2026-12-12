@@ -373,6 +373,35 @@ fn clean_three_way_merge_creates_a_merge_commit() {
 }
 
 #[test]
+fn branch_show_current_matches_git() {
+    require_git!();
+    let env = Env::new();
+    let check = || {
+        let args = ["branch", "--show-current"];
+        let expected = env.git(&args);
+        assert_eq!(env.ok(&args), expected);
+        let json: serde_json::Value = serde_json::from_str(&env.ok(&["branch", "--show-current", "--json"])).unwrap();
+        let branch = expected.strip_suffix('\n');
+        assert_eq!(json, serde_json::json!({"branch": branch}));
+    };
+
+    check(); // Unborn HEAD still has a branch name.
+    env.commit_file("a.txt", "hello\n", "initial");
+    check();
+    env.git(&["switch", "-c", "feature/nested"]);
+    check();
+    let args = ["branch", "--show-current", "unused"];
+    assert_eq!(env.ok(&args), env.git(&args));
+    assert!(env.git(&["branch", "--list", "unused"]).is_empty());
+    for flag in ["-d", "-D", "-m"] {
+        env.veyra(&["branch", "--show-current", flag, "main"]).assert().code(2);
+    }
+    env.git(&["switch", "--detach"]);
+    check(); // No output, not even a newline.
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
 fn log_numeric_count_matches_git() {
     require_git!();
     let env = Env::new();

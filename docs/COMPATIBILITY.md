@@ -12,6 +12,8 @@ and what is not supported yet.
   verification, and Git reading Veyra's pushes, submodules and worktrees.
 * **History limits.** The suite compares the commits selected by `veyra log --oneline -2`
   and other numeric limits with Git, including zero and counts larger than the history.
+* **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
+  on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and
   Veyra running *at the same time* (`veyra_and_git_running_at_the_same_time_stay_consistent`).
 * **Property tests and fuzzing** cover the parsers and encoders that see untrusted input

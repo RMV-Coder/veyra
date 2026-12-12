@@ -983,6 +983,9 @@ pub struct BranchArgs {
     /// List remote-tracking branches too.
     #[arg(short = 'a', long)]
     pub all: bool,
+    /// Print the current branch name, or nothing if HEAD is detached.
+    #[arg(long, conflicts_with_all = ["delete", "force_delete", "rename"])]
+    pub show_current: bool,
     /// Show the tip commit of each branch.
     #[arg(short = 'v', long)]
     pub verbose: bool,
