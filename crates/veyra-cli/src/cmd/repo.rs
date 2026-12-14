@@ -260,6 +260,14 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) 
     for p in &outcome.removed {
         anstream::println!("{} {p}", ui::red("remove"));
     }
+    // Everything else was staged above; like git, report the ignored paths and fail.
+    if !outcome.ignored.is_empty() {
+        let list = outcome.ignored.join("\n  ");
+        bail!(
+            "the following paths are ignored by .gitignore and were not added:\n  {list}\n  \
+             hint: use `veyra add --force <path>` to add them anyway"
+        );
+    }
     Ok(())
 }
 

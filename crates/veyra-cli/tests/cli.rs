@@ -3041,3 +3041,63 @@ fn discard_points_to_staged_changes_and_commit_messages_drop_a_bom() {
     env.ok(&["restore", "--staged", "--worktree", "a.txt", "--yes"]);
     assert_eq!(env.read("a.txt").as_deref(), Some("a\n"));
 }
+
+fn ignored_add_fixture(env: &Env) {
+    env.write(".gitignore", "ign/\n*.log\n");
+    env.git(&["add", ".gitignore"]);
+    env.git(&["commit", "-m", "init"]);
+    env.write("ign/a.md", "x\n");
+    env.write("d/k.txt", "k\n");
+    env.write("d/x.log", "x\n");
+    env.write("b.txt", "b\n");
+}
+
+/// Run `veyra add <paths>` in `veyra_env` and `git add <paths>` in `git_env`; both must agree on
+/// the exit status and on what ends up staged. Returns veyra's stderr.
+fn add_matches_git(paths: &[&str], expect_fail: bool) -> String {
+    let (v, g) = (Env::new(), Env::new());
+    ignored_add_fixture(&v);
+    ignored_add_fixture(&g);
+    let mut vargs = vec!["add"];
+    vargs.extend_from_slice(paths);
+    let vout = v.veyra(&vargs).output().unwrap();
+    let mut gcmd = Command::new("git");
+    g.apply(&mut gcmd);
+    let gout = gcmd.current_dir(&g.repo).args(&vargs).output().unwrap();
+    assert_eq!(vout.status.success(), !expect_fail, "veyra: {}", String::from_utf8_lossy(&vout.stderr));
+    assert_eq!(vout.status.success(), gout.status.success(), "exit status differs from git for {paths:?}");
+    assert_eq!(
+        v.git(&["status", "--porcelain"]),
+        g.git(&["status", "--porcelain"]),
+        "staged state differs from git for {paths:?}"
+    );
+    String::from_utf8_lossy(&vout.stderr).into_owned()
+}
+
+#[test]
+fn add_stages_ok_paths_and_reports_ignored_ones_like_git() {
+    require_git!();
+    let err = add_matches_git(&["b.txt", "ign/a.md"], true);
+    assert!(err.contains("ign/a.md") && err.contains("--force"), "{err}");
+}
+
+#[test]
+fn add_of_only_ignored_paths_fails_like_git() {
+    require_git!();
+    add_matches_git(&["ign/a.md"], true);
+    add_matches_git(&["ign"], true);
+}
+
+#[test]
+fn add_of_directory_silently_skips_ignored_files_inside_like_git() {
+    require_git!();
+    add_matches_git(&["d"], false);
+    add_matches_git(&["d", "b.txt"], false);
+    add_matches_git(&["d/*"], false);
+}
+
+#[test]
+fn add_with_a_missing_path_still_stages_nothing_like_git() {
+    require_git!();
+    add_matches_git(&["b.txt", "nope", "ign/a.md"], true);
+}

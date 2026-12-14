@@ -3,6 +3,14 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.6
+
+- **Fixed:** `veyra add <ok-path> <ignored-path>` refused the whole command and staged nothing,
+  so a following `commit` said "nothing to commit". It now matches Git: every non-ignored path
+  is staged, the ignored ones are listed with the `--force` hint, and the exit status is 1.
+  Naming only ignored paths (or an ignored directory) also exits 1; ignored files inside a
+  directory you name are still skipped silently.
+
 ## 1.3.5
 
 - **Fixed:** `veyra fetch` counted every ref it merely checked as "updated", so a fetch that

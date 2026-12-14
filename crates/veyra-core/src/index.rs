@@ -17,6 +17,9 @@ pub struct AddOutcome {
     pub added: Vec<BString>,
     pub modified: Vec<BString>,
     pub removed: Vec<BString>,
+    /// Paths named on the command line that are ignored and were therefore not staged (no
+    /// `force`). Everything else was still staged, like `git add`.
+    pub ignored: Vec<String>,
 }
 
 impl AddOutcome {
@@ -158,12 +161,14 @@ impl Repo {
                         None => bail!("cannot add '{arg}'"),
                     }
                 } else {
-                    bail!(
-                        "the path '{arg}' is ignored by .gitignore\n  hint: use `veyra add --force {arg}` to add it anyway"
-                    );
+                    outcome.ignored.push(arg.to_string());
                 }
             } else if fs_path.is_dir() {
-                // An empty or fully ignored directory: nothing to do, like git.
+                // Ignored files inside a named directory are skipped silently, like git; only a
+                // directory that is itself ignored is reported.
+                if !force && self.path_is_ignored(&index, rela.as_ref(), true)? {
+                    outcome.ignored.push(arg.to_string());
+                }
             } else {
                 bail!("pathspec '{arg}' did not match any files");
             }
@@ -193,6 +198,19 @@ impl Repo {
             self.write_index_checked(&mut index, base)?;
         }
         Ok(outcome)
+    }
+
+    /// Whether `.gitignore` rules (and the standard excludes files) ignore `path`.
+    fn path_is_ignored(&self, index: &gix::index::File, path: &BStr, is_dir: bool) -> Result<bool> {
+        let mut stack = self.git.excludes(
+            index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )?;
+        let mode = if is_dir { gix::index::entry::Mode::DIR } else { gix::index::entry::Mode::FILE };
+        let rel = gix::path::from_bstr(path)?;
+        let platform = stack.at_path(rel.as_ref(), Some(mode))?;
+        Ok(platform.is_excluded())
     }
 
     /// Stage everything (tracked modifications, deletions, and new files) — `git add -A`.
