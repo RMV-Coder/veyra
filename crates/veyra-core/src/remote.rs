@@ -138,6 +138,10 @@ impl Repo {
         };
         if let Some(update_refs) = update_refs {
             for (update, edit) in update_refs.updates.iter().zip(&update_refs.edits) {
+                // Refs that were only checked are not updates: leave them out.
+                if matches!(update.mode, gix::remote::fetch::refs::update::Mode::NoChangeNeeded) {
+                    continue;
+                }
                 let mode = format!("{}", update.mode);
                 summary.updated_refs.push((edit.name.as_bstr().to_str_lossy().into_owned(), mode));
             }

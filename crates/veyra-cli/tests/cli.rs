@@ -543,6 +543,52 @@ fn git_in(env: &Env, dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// The summary of the newest journal entry of `kind`.
+fn latest_summary(env: &Env, kind: &str) -> String {
+    let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    log.as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["kind"] == kind)
+        .and_then(|o| o["summary"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn fetch_journal_counts_only_refs_that_changed() {
+    require_git!();
+    let env = Env::new();
+    let bare = bare_origin(&env);
+    env.commit_file("a.txt", "one\n", "c1");
+    env.ok(&["push", "-u"]);
+    env.git(&["branch", "side"]);
+    env.ok(&["push", "origin", "side"]);
+    env.git(&["fetch", "-q", "origin"]);
+
+    // Nothing changed: the journal must not claim any ref was updated.
+    let out = env.ok(&["fetch", "origin"]);
+    let summary = latest_summary(&env, "fetch");
+    assert!(summary.contains("0 ref(s) updated"), "{summary}");
+    assert!(!out.contains("up-to-date  "), "unchanged refs should not be listed: {out}");
+
+    // Someone advances one of the two branches: exactly one ref changed.
+    let other = env.home.join("other");
+    git_in(&env, &env.home, &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
+    std::fs::write(other.join("a.txt"), "theirs\n").unwrap();
+    git_in(&env, &other, &["commit", "-qam", "their change"]);
+    git_in(&env, &other, &["push", "-q", "origin", "main"]);
+    env.ok(&["fetch", "origin"]);
+    let summary = latest_summary(&env, "fetch");
+    assert!(summary.contains("1 ref(s) updated"), "{summary}");
+
+    // Undo of a ref-changing fetch still restores the previous tracking ref.
+    let before = env.git(&["rev-parse", "refs/remotes/origin/main"]);
+    env.ok(&["undo"]);
+    let after = env.git(&["rev-parse", "refs/remotes/origin/main"]);
+    assert_ne!(before, after, "undo should move origin/main back");
+}
+
 #[test]
 fn push_creates_and_fast_forwards_branches_on_a_bare_remote() {
     require_git!();

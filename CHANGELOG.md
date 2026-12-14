@@ -3,6 +3,14 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.5
+
+- **Fixed:** `veyra fetch` counted every ref it merely checked as "updated", so a fetch that
+  changed nothing was journaled as `fetch origin: N ref(s) updated` and printed one
+  `up-to-date` line per ref. Only refs that really changed (new, moved, forced) are counted
+  and listed now; an unchanged fetch is journaled as `0 ref(s) updated` and prints
+  `<remote>: already up to date`. `pull` shares the fix. Undo snapshots are unchanged.
+
 ## 1.3.4
 
 - **Fixed:** `veyra branch --show-current` now prints the current branch name, including
