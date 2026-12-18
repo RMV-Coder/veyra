@@ -3327,6 +3327,15 @@ fn object_message(env: &Env, kind: &str, rev: &str) -> String {
     raw.split_once("\n\n").map(|(_, m)| m.to_owned()).unwrap_or_default()
 }
 
+/// A tag object's bytes after its `tagger` line: the blank separator line (if any) and the
+/// message, so an empty message is compared with its separator too.
+fn tag_body(env: &Env, rev: &str) -> String {
+    let raw = env.git(&["cat-file", "tag", rev]);
+    let start = raw.find("\ntagger ").expect("an annotated tag has a tagger") + 1;
+    let after = &raw[start..];
+    after[after.find('\n').unwrap() + 1..].to_owned()
+}
+
 #[test]
 fn tag_file_option_matches_git() {
     require_git!();
@@ -3351,13 +3360,13 @@ fn tag_file_option_matches_git() {
         run_with_stdin(&env, false, &git_args, stdin).success();
         run_with_stdin(&env, true, &veyra_args, stdin).success();
         assert_eq!(env.git(&["cat-file", "-t", &v]), "tag\n", "case {i}: veyra made an annotated tag");
-        assert_eq!(object_message(&env, "tag", &v), object_message(&env, "tag", &g), "case {i} ({flags:?})");
+        assert_eq!(tag_body(&env, &v), tag_body(&env, &g), "case {i} ({flags:?})");
     }
     // An empty message file still makes an annotated tag with an empty message.
     env.git(&["tag", "ge", "-F", &empty]);
     env.ok(&["tag", "ve", "-F", &empty]);
     assert_eq!(env.git(&["cat-file", "-t", "ve"]), "tag\n");
-    assert_eq!(object_message(&env, "tag", "ve"), object_message(&env, "tag", "ge"));
+    assert_eq!(tag_body(&env, "ve"), tag_body(&env, "ge"));
 
     // -m together with -F is refused, as in git, and no tag is made.
     run_with_stdin(&env, false, &["tag", "gx", "-m", "x", "-F", &file], "").failure();
@@ -3492,12 +3501,12 @@ fn tag_message_option_matches_git() {
         run_with_stdin(&env, false, &git_args, "").success();
         run_with_stdin(&env, true, &veyra_args, "").success();
         assert_eq!(env.git(&["cat-file", "-t", &v]), "tag\n", "case {i}: veyra made an annotated tag");
-        assert_eq!(object_message(&env, "tag", &v), object_message(&env, "tag", &g), "case {i} ({flags:?})");
+        assert_eq!(tag_body(&env, &v), tag_body(&env, &g), "case {i} ({flags:?})");
     }
     // `tag create` takes repeated -m the same way.
     env.ok(&["tag", "create", "vc", "-m", "x  ", "-m", "# c", "-m", "y"]);
     env.git(&["tag", "gc", "-m", "x  ", "-m", "# c", "-m", "y"]);
-    assert_eq!(object_message(&env, "tag", "vc"), object_message(&env, "tag", "gc"));
+    assert_eq!(tag_body(&env, "vc"), tag_body(&env, "gc"));
     // -m together with -F is still refused.
     let file = outside_file(&env, "msg.txt", "from file\n");
     run_with_stdin(&env, true, &["tag", "vx", "-m", "x", "-m", "y", "-F", &file], "").failure();

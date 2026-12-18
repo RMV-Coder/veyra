@@ -77,6 +77,10 @@ impl Repo {
     pub fn create_tag(&self, name: &str, target: ObjectId, message: &str, sign: bool, force: bool) -> Result<ObjectId> {
         let tagger = self.git.committer().context("no tagger identity")??.to_owned()?;
         let kind = self.git.find_object(target)?.kind;
+        // Git ends the header with a blank line even when the message is empty; the encoder
+        // writes that separator only for a non-empty message, so an empty one is given as the
+        // blank line itself. (A signed tag's signature takes the message's place, as in Git.)
+        let message = if message.is_empty() && !sign { "\n" } else { message };
         let mut tag = gix::objs::Tag {
             target,
             target_kind: kind,

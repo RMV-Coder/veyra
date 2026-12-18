@@ -3,6 +3,13 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.13
+
+- **Fixed:** an annotated tag with an empty message (`tag -m ''`, `tag -m '# only a comment'`,
+  `tag -F <empty file>`) was written without the blank line that ends the header, so its bytes
+  (and object id) differed from the tag Git makes from the same arguments. Veyra now writes
+  that blank line, as Git does; tags with a non-empty message, and signed tags, are unchanged.
+
 ## 1.3.12
 
 - **Fixed:** `-m` on `veyra tag`, `notes add`, `notes append` and `merge` now gives the message

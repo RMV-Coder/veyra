@@ -22,7 +22,8 @@ and what is not supported yet.
   neither makes a commit or changes the index.
 * **Message files for tag, notes and merge.** The suite runs `tag -F`, `notes add/append -F` and
   `merge -F` (file, `--file`, `-F -`) through Git and Veyra and compares the tag type and stored
-  messages byte for byte, including `-m` and `-F` together (paragraphs in command-line order for
+  messages byte for byte (for tags, everything after the `tagger` line, so an empty message's
+  separator line counts too), including `-m` and `-F` together (paragraphs in command-line order for
   notes and merge, refused for tag). The same goes for `-m`, repeated or not, on all three:
   `#` lines (dropped for tags, kept for notes and merge), trailing whitespace, blank lines and
   empty `-m` values, with an empty note adding no note. Two deliberate differences:
