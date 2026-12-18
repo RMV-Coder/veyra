@@ -45,13 +45,15 @@ impl CommitInfo {
     }
 }
 
-/// Normalise a message like `git commit --cleanup=whitespace` (or `strip` when `strip_comments`).
-pub fn clean_message(message: &str, strip_comments: bool) -> String {
+/// Normalise a message like `git commit --cleanup=whitespace`, or like `--cleanup=strip` when
+/// `comment` is given: lines starting with it are comments and are dropped. `comment` comes from
+/// [`CommentString`] (`core.commentChar` / `core.commentString`), never a hard-coded `#`.
+pub fn clean_message(message: &str, comment: Option<&str>) -> String {
     // A UTF-8 byte-order mark (Windows PowerShell 5.1's `Set-Content -Encoding utf8` writes one)
     // would otherwise become the first character of the subject.
     let message = message.strip_prefix('\u{feff}').unwrap_or(message);
     let mut lines: Vec<&str> =
-        message.lines().filter(|l| !(strip_comments && l.starts_with('#'))).map(str::trim_end).collect();
+        message.lines().filter(|l| !comment.is_some_and(|c| l.starts_with(c))).map(str::trim_end).collect();
     // Collapse runs of blank lines and trim leading/trailing blank lines.
     let mut out: Vec<&str> = Vec::new();
     for line in lines.drain(..) {
@@ -69,6 +71,86 @@ pub fn clean_message(message: &str, strip_comments: bool) -> String {
     let mut s = out.join("\n");
     s.push('\n');
     s
+}
+
+/// What marks a comment line in a message, from `core.commentChar` / `core.commentString`
+/// (Git reads both keys the same way; the last one set wins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommentString {
+    /// Lines starting with this text are comments: `#` unless configured otherwise.
+    Fixed(String),
+    /// `auto`: a commit message being prepared gets a character none of its lines begins with
+    /// (see [`auto_comment_char`]); everywhere else (tag messages, the conflict list in
+    /// `MERGE_MSG`, rebase todo lists) it is `#`.
+    Auto,
+}
+
+impl Default for CommentString {
+    fn default() -> Self {
+        CommentString::Fixed("#".to_owned())
+    }
+}
+
+impl CommentString {
+    /// Read a `core.commentChar` / `core.commentString` value (`key` names it in errors). Like
+    /// Git, `auto` is accepted in any case, and an empty value or one with a newline is an error.
+    pub fn from_config(key: &str, value: &str) -> Result<CommentString> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(CommentString::Auto)
+        } else if value.is_empty() {
+            bail!("{key} must have at least one character")
+        } else if value.contains('\n') {
+            bail!("{key} cannot contain a newline")
+        } else {
+            Ok(CommentString::Fixed(value.to_owned()))
+        }
+    }
+
+    /// The comment prefix for text that is not a commit message being prepared: tag messages,
+    /// the conflict list Veyra writes to `MERGE_MSG`, rebase todo lists. `auto` means `#` here.
+    pub fn fixed(&self) -> &str {
+        match self {
+            CommentString::Fixed(s) => s,
+            CommentString::Auto => "#",
+        }
+    }
+
+    /// The comment prefix for preparing the commit message `text` (an editor template, or a
+    /// message about to be committed with comments stripped). With `auto`, a character no line
+    /// of `text` begins with; an error if every candidate is taken.
+    pub fn for_message(&self, text: &str) -> Result<String> {
+        match self {
+            CommentString::Fixed(s) => Ok(s.clone()),
+            CommentString::Auto => auto_comment_char(text).map(String::from).context(
+                "unable to select a comment character that is not used in the current commit message\n  \
+                 hint: set core.commentChar to a character, or remove the `auto` setting",
+            ),
+        }
+    }
+}
+
+/// Candidates for `core.commentChar=auto`, in order of preference.
+const AUTO_COMMENT_CHARS: [char; 10] = ['#', ';', '@', '!', '$', '%', '^', '&', '|', ':'];
+
+/// The comment character `core.commentChar=auto` gives the commit message `text`: the first
+/// candidate (`#`, `;`, `@`, `!`, `$`, `%`, `^`, `&`, `|`, `:`) that no line begins with (a
+/// carriage return also starts a line here), or `None` if every one is taken. As in Git, a
+/// trailing block of `#` lines and blank lines after the first line (such as the conflict list
+/// in `MERGE_MSG`) is left out, so it doesn't push the choice away from `#`.
+pub fn auto_comment_char(text: &str) -> Option<char> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut end = lines.len();
+    while end > 1 {
+        let line = lines[end - 1];
+        if line.starts_with('#') || line.bytes().all(|b| b.is_ascii_whitespace()) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let starts: Vec<char> =
+        lines[..end].iter().flat_map(|line| line.split('\r')).filter_map(|part| part.chars().next()).collect();
+    AUTO_COMMENT_CHARS.into_iter().find(|c| !starts.contains(c))
 }
 
 /// Append `trailers` to `message`, joining an existing trailer block if there is one.
@@ -246,13 +328,73 @@ mod tests {
 
     #[test]
     fn cleanup_collapses_blank_lines_and_strips_comments() {
-        assert_eq!(clean_message("\n\nsubject  \n\n\n\nbody\n\n", false), "subject\n\nbody\n");
-        assert_eq!(clean_message("subject\n# comment\n", true), "subject\n");
-        assert_eq!(clean_message("# only comments\n", true), "");
+        assert_eq!(clean_message("\n\nsubject  \n\n\n\nbody\n\n", None), "subject\n\nbody\n");
+        assert_eq!(clean_message("subject\n# comment\n", Some("#")), "subject\n");
+        assert_eq!(clean_message("# only comments\n", Some("#")), "");
         // A blank message (e.g. an empty `-F -`) cleans to nothing, so the commit is refused.
-        assert_eq!(clean_message("\n  \n\t\n", false), "");
+        assert_eq!(clean_message("\n  \n\t\n", None), "");
         // Without comment stripping (`-F` with no editor) '#' lines are kept, as in git.
-        assert_eq!(clean_message("subject\n# kept", false), "subject\n# kept\n");
+        assert_eq!(clean_message("subject\n# kept", None), "subject\n# kept\n");
+    }
+
+    #[test]
+    fn cleanup_strips_lines_starting_with_the_configured_comment_string() {
+        let message = "subject\n# hash\n; semi\n;; double\n// slashes\n  ; indented\nbody\n";
+        assert_eq!(clean_message(message, Some(";")), "subject\n# hash\n// slashes\n  ; indented\nbody\n");
+        assert_eq!(clean_message(message, Some("; ")), "subject\n# hash\n;; double\n// slashes\n  ; indented\nbody\n");
+        assert_eq!(clean_message(message, Some("//")), "subject\n# hash\n; semi\n;; double\n  ; indented\nbody\n");
+        assert_eq!(clean_message(message, Some("#")), "subject\n; semi\n;; double\n// slashes\n  ; indented\nbody\n");
+    }
+
+    #[test]
+    fn comment_string_config_values_parse_like_git() {
+        let fixed = |s: &str| CommentString::Fixed(s.to_owned());
+        assert_eq!(CommentString::default(), fixed("#"));
+        assert_eq!(CommentString::from_config("core.commentChar", ";").unwrap(), fixed(";"));
+        assert_eq!(CommentString::from_config("core.commentString", "//").unwrap(), fixed("//"));
+        assert_eq!(CommentString::from_config("core.commentChar", "auto").unwrap(), CommentString::Auto);
+        assert_eq!(CommentString::from_config("core.commentString", "AUTO").unwrap(), CommentString::Auto);
+        assert!(CommentString::from_config("core.commentChar", "").is_err());
+        assert!(CommentString::from_config("core.commentChar", "a\nb").is_err());
+        // `auto` means `#` outside a commit message, and a chosen character inside one.
+        assert_eq!(CommentString::Auto.fixed(), "#");
+        assert_eq!(fixed(";").fixed(), ";");
+        assert_eq!(CommentString::Auto.for_message("a\n# b\nc\n").unwrap(), ";");
+        assert_eq!(fixed("//").for_message("a\n// b\n").unwrap(), "//");
+        assert!(CommentString::Auto.for_message("#\n;\n@\n!\n$\n%\n^\n&\n|\n:").is_err());
+    }
+
+    #[test]
+    fn auto_comment_char_skips_characters_that_start_a_line() {
+        assert_eq!(auto_comment_char(""), Some('#'));
+        assert_eq!(auto_comment_char("subject\n"), Some('#'));
+        assert_eq!(auto_comment_char("a # mid-line\nb\n"), Some('#'));
+        assert_eq!(auto_comment_char("  # indented\nb\n"), Some('#'));
+        assert_eq!(auto_comment_char("# first\n"), Some(';'));
+        assert_eq!(auto_comment_char("#\n"), Some(';'));
+        assert_eq!(auto_comment_char("# x\n# y\n"), Some(';'));
+        assert_eq!(auto_comment_char("a\n# x\n; y\n"), Some('@'));
+        assert_eq!(auto_comment_char("first\n# h\n; s\n@ a\n"), Some('!'));
+        assert_eq!(auto_comment_char("a\r# x\nb"), Some(';'), "a carriage return starts a line");
+        let all = ['#', ';', '@', '!', '$', '%', '^', '&', '|', ':'];
+        for n in 0..all.len() {
+            let text: String = all[..n].iter().map(|c| format!("{c} x\nend\n")).collect();
+            assert_eq!(auto_comment_char(&text), all.get(n).copied(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn auto_comment_char_ignores_a_trailing_block_of_hash_and_blank_lines() {
+        // The conflict list git and Veyra append to MERGE_MSG doesn't count.
+        assert_eq!(auto_comment_char("Merge branch 'side'\n\n# Conflicts:\n#\tc.txt\n"), Some('#'));
+        assert_eq!(auto_comment_char("a\n# x\n# y\n"), Some('#'));
+        assert_eq!(auto_comment_char("a\n; x\n# y\n"), Some('#'));
+        assert_eq!(auto_comment_char("a # mid\n; b\n\n# last\n"), Some('#'));
+        assert_eq!(auto_comment_char("a\n# x\n   \n\t\n# y\n\n"), Some('#'));
+        // ...but only a block at the end: a `#` line followed by text still counts.
+        assert_eq!(auto_comment_char("a\n# x\nb\n# y\n"), Some(';'));
+        assert_eq!(auto_comment_char("a\n# x\n  # y\n"), Some(';'));
+        assert_eq!(auto_comment_char("cp\n# h\n; s\n\n# Conflicts:\n#\tc\n"), Some('@'));
     }
 
     #[test]

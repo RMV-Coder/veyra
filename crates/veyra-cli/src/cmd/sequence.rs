@@ -250,6 +250,7 @@ fn describe(o: &RebaseOutcome) -> String {
     }
 }
 
+/// The help below a todo list; each `#` is replaced by the configured comment string.
 const TODO_HELP: &str = "
 # Commands:
 # p, pick <commit>   = use commit
@@ -274,12 +275,17 @@ fn edit_todo(repo: &veyra_core::Repo, upstream: veyra_core::ObjectId) -> Result<
     }
     let path = repo.veyra_dir().join("rebase-todo");
     std::fs::create_dir_all(repo.veyra_dir())?;
-    let edited = crate::editor::edit_text(
-        &crate::editor::sequence_editor(repo),
-        &path,
-        &text,
-        &format!("\n# Rebase {} commits onto {}{TODO_HELP}", commits.len(), veyra_core::short(&upstream)),
-    )?;
+    // Like git, comments in the todo list start with the comment string (`#` for `auto`).
+    let comment = repo.comment_string()?;
+    let help = format!("\n# Rebase {} commits onto {}{TODO_HELP}", commits.len(), veyra_core::short(&upstream));
+    let help: String = help
+        .split_inclusive('\n')
+        .map(|line| match line.strip_prefix('#') {
+            Some(rest) => format!("{}{rest}", comment.fixed()),
+            None => line.to_owned(),
+        })
+        .collect();
+    let edited = crate::editor::edit_text(&crate::editor::sequence_editor(repo), &path, &text, &help)?;
     let _ = std::fs::remove_file(&path);
     veyra_core::pick::parse_todo(repo, &edited)
 }

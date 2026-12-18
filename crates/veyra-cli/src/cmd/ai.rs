@@ -129,9 +129,14 @@ pub(crate) fn propose_commit_message(ctx: &Ctx, repo: &Repo) -> Result<String> {
         Answer::Edit => {
             let editor = crate::editor::commit_editor(repo);
             let file = repo.git_dir().join("COMMIT_EDITMSG");
-            let edited =
-                crate::editor::edit_text(&editor, &file, &message, "# Lines starting with '#' are ignored.\n")?;
-            message = veyra_core::commit::clean_message(&edited, true);
+            let comment = repo.comment_string()?.for_message(&message)?;
+            let edited = crate::editor::edit_text(
+                &editor,
+                &file,
+                &message,
+                &format!("{comment} Lines starting with '{comment}' are ignored.\n"),
+            )?;
+            message = veyra_core::commit::clean_message(&edited, Some(&comment));
         }
         Answer::No => bail!("commit cancelled; nothing was changed"),
     }

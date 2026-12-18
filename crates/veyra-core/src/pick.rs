@@ -305,17 +305,28 @@ pub enum RebaseOutcome {
     },
 }
 
-/// Edits a commit message during `reword` and `squash` (the CLI opens an editor).
-pub type MessageEditor<'a> = &'a mut dyn FnMut(&str) -> Result<String>;
+/// Edits a commit message during `reword` and `squash` (the CLI opens an editor): called with
+/// the template and the comment string that marks the lines to explain it (and that are
+/// stripped from the result).
+pub type MessageEditor<'a> = &'a mut dyn FnMut(&str, &str) -> Result<String>;
 
-/// Parse an edited todo list (`pick <id> <subject>` lines; `#` comments and blank lines ignored).
+/// Whether a todo-list line is blank or a comment (it starts, after any indentation, with the
+/// comment string; a trailing space in a string like `"; "` must still match).
+fn is_todo_comment(line: &str, comment: &str) -> bool {
+    let line = line.trim_start();
+    line.trim_end().is_empty() || line.starts_with(comment)
+}
+
+/// Parse an edited todo list (`pick <id> <subject>` lines; blank lines and comments, which start
+/// with the configured comment string, `#` by default, are ignored).
 pub fn parse_todo(repo: &Repo, text: &str) -> Result<Vec<RebaseStep>> {
+    let comment = repo.comment_string()?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if is_todo_comment(line, comment.fixed()) {
             continue;
         }
+        let line = line.trim();
         let (verb, rest) = line.split_once(char::is_whitespace).map(|(v, r)| (v, r.trim())).unwrap_or((line, ""));
         let action = RebaseAction::parse(verb).with_context(|| {
             format!(
@@ -471,13 +482,12 @@ impl Repo {
             }
         }
         if conflicted {
+            // Read before anything is written: an invalid setting stops the pick here.
+            let comment = self.comment_string()?;
             let paths = self.write_conflicted_result(&outcome, merged, &resolved)?;
             std::fs::write(self.pick_state_path(kind), format!("{commit}\n"))?;
             let mut msg = message.clone();
-            msg.push_str("\n# Conflicts:\n");
-            for p in &paths {
-                msg.push_str(&format!("#\t{p}\n"));
-            }
+            msg.push_str(&crate::merge::conflict_list(comment.fixed(), &paths));
             std::fs::write(self.git_dir().join("MERGE_MSG"), msg)?;
             return Ok(PickOutcome::Conflicts(paths));
         }
@@ -496,17 +506,22 @@ impl Repo {
         Ok(PickOutcome::Committed(id))
     }
 
-    /// Commit the resolution of a stopped cherry-pick or revert.
+    /// Commit the resolution of a stopped cherry-pick or revert. `message_override` is a message
+    /// already prepared by `commit`; without one, `MERGE_MSG` is cleaned of comments (lines
+    /// starting with the configured comment string, as Git's `cherry-pick --continue` does).
     pub fn continue_pick(&self, message_override: Option<String>) -> Result<ObjectId> {
         let (kind, commit) = self.pick_in_progress()?.context("no cherry-pick or revert in progress")?;
         let index = self.load_index()?;
         if index.entries().iter().any(|e| e.stage_raw() != 0) {
             bail!("there are unresolved conflicts\n  hint: edit the files, `veyra add` them, then continue");
         }
-        let message = message_override
-            .or_else(|| std::fs::read_to_string(self.git_dir().join("MERGE_MSG")).ok())
-            .map(|m| crate::commit::clean_message(&m, true))
-            .unwrap_or_default();
+        let message = match message_override {
+            Some(message) => crate::commit::clean_message(&message, None),
+            None => match std::fs::read_to_string(self.git_dir().join("MERGE_MSG")) {
+                Ok(m) => crate::commit::clean_message(&m, Some(&self.comment_string()?.for_message(&m)?)),
+                Err(_) => String::new(),
+            },
+        };
         let author = match kind {
             PickKind::CherryPick => Some(self.git.find_commit(commit)?.author()?.to_owned()?),
             PickKind::Revert => None,
@@ -544,12 +559,13 @@ impl Repo {
     /// `--rebase-merges` or `--update-refs`) are reported so the user can continue with Git.
     pub fn parse_git_todo(&self, text: &str) -> Result<Vec<RebaseStep>> {
         let null = ObjectId::null(self.object_hash());
+        let comment = self.comment_string()?;
         let mut out = Vec::new();
         for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if is_todo_comment(line, comment.fixed()) {
                 continue;
             }
+            let line = line.trim();
             let (verb, rest) = line.split_once(char::is_whitespace).map(|(v, r)| (v, r.trim())).unwrap_or((line, ""));
             match verb {
                 "noop" => continue,
@@ -860,9 +876,16 @@ impl Repo {
         let head = self.head_commit_id()?.context("rebase lost HEAD")?;
         let picked = self.git.find_commit(head)?;
         let info = self.commit_info(head)?;
+        // Like Git, `auto` picks the comment character from the message being edited; the
+        // squash header is written with the plain setting (`#` for `auto`).
+        let comments = self.comment_string()?;
+        let mut edit = |template: &str| -> Result<String> {
+            let comment = comments.for_message(template)?;
+            Ok(crate::commit::clean_message(&editor(template, &comment)?, Some(&comment)))
+        };
         let new_commit = match step.action {
             RebaseAction::Reword => {
-                let message = crate::commit::clean_message(&editor(&info.message)?, true);
+                let message = edit(&info.message)?;
                 if message.trim().is_empty() {
                     bail!("empty commit message for {}; aborting the reword", crate::short(&step.commit));
                 }
@@ -877,11 +900,12 @@ impl Repo {
                     prev.message.clone()
                 } else {
                     let combined = format!(
-                        "# This is a combination of 2 commits.\n{}\n\n{}",
+                        "{} This is a combination of 2 commits.\n{}\n\n{}",
+                        comments.fixed(),
                         prev.message.trim_end(),
                         info.message.trim_end()
                     );
-                    crate::commit::clean_message(&editor(&combined)?, true)
+                    edit(&combined)?
                 };
                 Some((info.tree, prev.parents.clone(), prev_author, message))
             }
@@ -947,8 +971,9 @@ impl Repo {
     /// one is the commit it stopped on. Empty when there is no such sequence.
     pub fn sequencer_todo(&self) -> Result<Vec<(PickKind, ObjectId)>> {
         let Ok(text) = std::fs::read_to_string(self.sequencer_dir().join("todo")) else { return Ok(Vec::new()) };
+        let comment = self.comment_string()?;
         let mut out = Vec::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        for line in text.lines().filter(|l| !is_todo_comment(l, comment.fixed())).map(str::trim) {
             let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             let kind = match verb {
                 "pick" | "p" => PickKind::CherryPick,

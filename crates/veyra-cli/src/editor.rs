@@ -44,7 +44,8 @@ pub fn run(editor: &str, file: &Path) -> Result<()> {
 /// Write `template` plus a comment footer to `file`, let the user edit it, and return the text.
 pub fn edit_text(editor: &str, file: &Path, template: &str, footer: &str) -> Result<String> {
     let mut text = String::from(template);
-    if !text.ends_with('\n') {
+    // An empty template stays empty, so the footer's leading blank line is the only one, as in git.
+    if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(footer);

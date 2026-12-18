@@ -177,6 +177,39 @@ impl Repo {
             .collect()
     }
 
+    /// What marks a comment line in messages here: `core.commentChar` or `core.commentString`,
+    /// whichever is set last in config order (Git treats the two keys as one setting), else `#`.
+    pub fn comment_string(&self) -> Result<crate::commit::CommentString> {
+        let snapshot = self.git.config_snapshot();
+        let mut last: Option<(String, String)> = None;
+        for section in snapshot.plumbing().sections_by_name("core").into_iter().flatten() {
+            if section.header().subsection_name().is_some() {
+                continue;
+            }
+            let body = section.body();
+            // `values()` returns a key's values in order; count occurrences to pair each name
+            // with its own value while walking the names in file order.
+            let mut seen = std::collections::HashMap::<String, usize>::new();
+            for name in body.value_names() {
+                let lower = name.to_ascii_lowercase();
+                let n = seen.entry(lower.clone()).or_default();
+                let index = *n;
+                *n += 1;
+                let key = match lower.as_str() {
+                    "commentchar" => "core.commentChar",
+                    "commentstring" => "core.commentString",
+                    _ => continue,
+                };
+                let value = body.values(&lower).get(index).map(|v| v.to_str_lossy().into_owned()).unwrap_or_default();
+                last = Some((key.to_owned(), value));
+            }
+        }
+        match last {
+            Some((key, value)) => crate::commit::CommentString::from_config(&key, &value),
+            None => Ok(crate::commit::CommentString::default()),
+        }
+    }
+
     /// Path of the config file for `scope`.
     pub fn config_path(&self, scope: Scope) -> Result<PathBuf> {
         Ok(match scope {

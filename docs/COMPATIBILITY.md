@@ -29,6 +29,14 @@ and what is not supported yet.
   empty `-m` values, with an empty note adding no note. Two deliberate differences:
   `veyra merge -F -` reads standard input (Git reads a file named `-`), and an empty merge
   message (`-m` or `-F`) is refused before merging (Git stops with the merge in progress).
+* **Comment strings.** The suite sets `core.commentChar` / `core.commentString` (unset, `;`,
+  `auto`, `;` then `auto`, `//`, both keys in either order, `"; "`) and compares, byte for byte,
+  what Git and Veyra store for `tag -m` / `-F`, a new commit and `commit --amend` written in the
+  editor (including `auto`'s choice for messages that already use `#`), a conflicted merge
+  finished with `commit` or `commit --no-edit`, a conflicted cherry-pick finished with
+  `cherry-pick --continue`, `commit` or `commit -m`, and a `rebase -i` reword; also `MERGE_MSG`,
+  the comment prefix of the editor template's help, and the todo list's comments (a `#` line is
+  refused by both when the comment character is `;`).
 * **Option spellings.** The suite runs Git's short and long spellings of the options Veyra
   supports through both tools and compares the results: `commit -q` / `--quiet` (no summary on
   stdout, same commit), `commit -n` / `--no-verify`, `notes add/append --message`, `stash -k`,
@@ -92,6 +100,7 @@ hooks that call `git`.
 | Shallow clones | ✅ | `clone --depth`, `fetch --depth`, `fetch --unshallow`; `.git/shallow` is Git's |
 | Partial clone (`--filter`) | ✅ | `blob:none`, `blob:limit=<n>`, `tree:<depth>`, configured as Git does (promisor remote, `.promisor` packs); missing objects are fetched on demand, and with `--scope` only the scope's files are downloaded. `veyra backfill` fetches the rest |
 | Commit/tag signing: OpenPGP, X.509, SSH | ✅ | |
+| Comment strings (`core.commentChar`, `core.commentString`, `auto`) | ✅ | Used for message clean-up (editor, tags, `cherry-pick --continue`), the editor template, `MERGE_MSG`'s conflict list and the `rebase -i` todo list, as in Git. Veyra's editor template has Git's help lines but not its status summary |
 | Hooks (`core.hooksPath`, husky, lint-staged) | ✅ | `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout`, `post-merge`, `pre-rebase`, `post-rewrite` (after `--amend`), `pre-push` |
 | `rerere` (`.git/rr-cache`) | ✅ | Shared with Git |
 | Notes (`refs/notes/*`) | ✅ | Used for attestations |

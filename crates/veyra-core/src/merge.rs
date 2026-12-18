@@ -63,6 +63,16 @@ fn merge_files(repo: &Repo) -> [std::path::PathBuf; 3] {
     [dir.join("MERGE_HEAD"), dir.join("MERGE_MSG"), dir.join("MERGE_MODE")]
 }
 
+/// The commented list of conflicted paths that ends `MERGE_MSG`, like Git's, with `comment`
+/// (the configured comment string) in front of each line.
+pub(crate) fn conflict_list(comment: &str, paths: &[BString]) -> String {
+    let mut list = format!("\n{comment} Conflicts:\n");
+    for p in paths {
+        list.push_str(&format!("{comment}\t{p}\n"));
+    }
+    list
+}
+
 impl Repo {
     /// The commit being merged in, if a merge is in progress.
     pub fn merge_head(&self) -> Result<Option<ObjectId>> {
@@ -253,15 +263,14 @@ impl Repo {
             }
             StructuralPass::Partial(resolved) => resolved,
         };
+        // Read before anything is written: an invalid setting stops the merge here.
+        let comment = self.comment_string()?;
         let paths = self.write_conflicted_result(tree_merge, merged_tree, &resolved)?;
 
         let [merge_head, merge_msg, merge_mode] = merge_files(self);
         std::fs::write(&merge_head, format!("{theirs}\n"))?;
         let mut msg = summary.to_owned();
-        msg.push_str("\n# Conflicts:\n");
-        for p in &paths {
-            msg.push_str(&format!("#\t{p}\n"));
-        }
+        msg.push_str(&conflict_list(comment.fixed(), &paths));
         std::fs::write(&merge_msg, msg)?;
         std::fs::write(&merge_mode, if no_ff { "no-ff" } else { "" })?;
         Ok(MergeOutcome::Conflicts { paths })

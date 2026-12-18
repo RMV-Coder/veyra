@@ -39,7 +39,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git mv` | `veyra mv` (alias `move`) | ✅ | |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported |
-| `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
+| `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`; its comment lines start with `core.commentChar` / `core.commentString`, `auto` included, and are dropped). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
 | `git commit --dry-run [-a] [--amend]` | `veyra commit --dry-run …` | ✅ | Commits nothing and changes nothing (not the index, even with `-a`; no hooks, no editor, no journal entry). Lists what would be committed in `git status` layout, compared with HEAD (with `--amend`, with HEAD's parent), and exits 0 if there is something to commit, 1 if not, as in Git. Renames show as a deletion plus an addition, and untracked directories are listed file by file. |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
 | — | `veyra commit --assisted-by "<tool>"` | ✅ | Adds `Assisted-by:`. Provenance is declared, never guessed. |
@@ -145,7 +145,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git tag` / `<name> [rev]` / `-a -m` / `-F file` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. `-m` (repeatable, one paragraph each) or `-F` (`-F -` reads standard input) makes an annotated tag; both drop `#` lines and surplus whitespace like Git, and they can't be combined |
+| `git tag` / `<name> [rev]` / `-a -m` / `-F file` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. `-m` (repeatable, one paragraph each) or `-F` (`-F -` reads standard input) makes an annotated tag; both drop comment lines (`#`, or `core.commentChar` / `core.commentString`) and surplus whitespace like Git, and they can't be combined |
 | `git verify-commit` / `git verify-tag` | `veyra verify commit [rev]` / `veyra verify tag <name>` | ✅ | Uses Git's verification config (`gpg.ssh.allowedSignersFile`, `gpg.program`, …) |
 | — | `veyra release notes [range]` | ✅ | Markdown notes since the last version tag, grouped by Conventional Commits type, breaking changes first; `--json` |
 | — | `veyra release prepare <version> [--dry-run] [-s] [--force]` | ✅ | Preflight (tag is new, clean tree, changes since the last release; warnings for non-semver versions, not on the default branch, unpushed, unsigned, no test attestation), then an annotated tag with the release notes. Journaled. |

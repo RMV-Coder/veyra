@@ -3,6 +3,30 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.16
+
+- **Fixed:** message clean-up ignored `core.commentChar` and `core.commentString`: Veyra always
+  treated lines starting with `#` as comments and wrote `#` in front of the text it adds for
+  you. With another comment string configured, Git and Veyra stored different messages from
+  the same input: `tag -m` / `-F`, a commit message written in the editor (also `--amend`, a
+  merge or cherry-pick finished with `commit`, and `rebase -i` reword and squash), and
+  `cherry-pick --continue` / `revert --continue` dropped the `#` lines Git keeps and kept the
+  lines Git drops. Veyra now reads the setting as Git does (either key, the last one set
+  winning; any string, such as `;` or `//`) and uses it for clean-up and for the comment lines
+  it writes: the editor template's help, the conflict list in `MERGE_MSG`, the squash header
+  and the `rebase -i` todo list (where, as in Git, only lines starting with the comment string
+  are comments, so a `#` line is refused when it is `;`). `core.commentChar=auto` works as in
+  Git: a commit message being written gets the first of `# ; @ ! $ % ^ & | :` that no line
+  begins with (a trailing block of `#` and blank lines, such as the conflict list, doesn't
+  count), and everything else uses `#`. With no setting, nothing changes. An empty setting is
+  an error, as in Git.
+- **Fixed:** `veyra commit --no-edit` while finishing a conflicted merge dropped the
+  `# Conflicts:` list from the message. Without an editor Git cleans up whitespace only and keeps
+  it, and Veyra now does too. Likewise `veyra commit -m` / `-F` while finishing a cherry-pick or
+  revert kept its comment-looking lines only in Git; Veyra now keeps them as well.
+- **Fixed:** the editor template for a new commit started with two blank lines instead of
+  Git's one.
+
 ## 1.3.15
 
 - **Fixed:** `veyra commit --dry-run` made a real commit. In 1.3.14 and earlier, `--dry-run` was

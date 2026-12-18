@@ -3999,3 +3999,239 @@ fn ls_remote_tag_and_branch_option_spellings_match_git() {
         assert_eq!(sorted(env.ok(&["remote", "refs", flag, "origin"])), theirs, "remote refs {flag}");
     }
 }
+
+// ------------------------------------------------------------------------------------------
+// `core.commentChar` / `core.commentString`: which lines message clean-up drops as comments,
+// and the comment prefix of the text Veyra writes for the editor and in MERGE_MSG, checked
+// against git.
+
+/// The comment settings tried: none (`#`), a fixed character, `auto` (git picks a character
+/// for each commit message; `#` everywhere else, even after an earlier fixed value), a
+/// multi-character `core.commentString`, and both keys set (the last one read wins).
+const COMMENT_CONFIGS: [&[(&str, &str)]; 7] = [
+    &[],
+    &[("core.commentChar", ";")],
+    &[("core.commentChar", "auto")],
+    &[("core.commentChar", ";"), ("core.commentChar", "auto")],
+    &[("core.commentString", "//")],
+    &[("core.commentChar", ";"), ("core.commentString", "@")],
+    &[("core.commentString", "@"), ("core.commentChar", "; ")],
+];
+
+/// A message with lines that each of `COMMENT_CONFIGS` may or may not treat as comments.
+const COMMENTED_MESSAGE: &str =
+    "subject\n# hash line\n; semi line\n;; double\n@ at line\n// slashes\n  # indented\nbody\n";
+
+/// Replace the repository's comment settings with `settings`, written in order.
+fn set_comment_config(env: &Env, settings: &[(&str, &str)]) {
+    for key in ["core.commentChar", "core.commentString"] {
+        git_cmd(env, &["config", "--unset-all", key]).output().unwrap(); // exit 5 if unset
+    }
+    for (key, value) in settings {
+        env.git(&["config", "--add", key, value]);
+    }
+}
+
+/// `git` (`veyra == false`) or `veyra` with `args` in `env`'s repository.
+fn tool(env: &Env, veyra: bool, args: &[&str]) -> Command {
+    if veyra { env.veyra(args) } else { git_cmd(env, args) }
+}
+
+/// An editor that keeps a copy of the file it is given (`<file>.captured`) and then adds
+/// `COMMENTED_MESSAGE`'s lines above what is there, keeping the template's comment lines.
+fn prepending_editor(env: &Env) -> String {
+    let script = env.home.join("prepend.sh");
+    let lines: String = COMMENTED_MESSAGE.lines().map(|l| format!("{l}\\n")).collect();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncp \"$1\" \"$1.captured\"\n{{ printf '{lines}'; cat \"$1\"; }} > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n"
+        ),
+    )
+    .unwrap();
+    format!("sh {}", script.to_string_lossy().replace('\\', "/"))
+}
+
+/// The "Please enter the commit message" lines of a captured commit template: the comment
+/// prefix Veyra writes there must be git's (the rest of git's template lists the status).
+fn template_footer(env: &Env) -> Vec<String> {
+    let text = std::fs::read_to_string(env.repo.join(".git/COMMIT_EDITMSG.captured")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| l.contains("Please enter the commit message")).expect("a footer");
+    lines[at..at + 2].iter().map(|l| (*l).to_owned()).collect()
+}
+
+fn run_ok(mut cmd: Command, what: &str) {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{what} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn tag_message_cleanup_follows_core_comment_char() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    let file = outside_file(&env, "msg.txt", COMMENTED_MESSAGE);
+    for (i, config) in COMMENT_CONFIGS.iter().enumerate() {
+        set_comment_config(&env, config);
+        for (j, flags) in [["-m", COMMENTED_MESSAGE], ["-F", file.as_str()]].iter().enumerate() {
+            let (g, v) = (format!("g{i}-{j}"), format!("v{i}-{j}"));
+            for (veyra, name) in [(false, &g), (true, &v)] {
+                let mut args = vec!["tag", name.as_str()];
+                args.extend_from_slice(flags);
+                run_ok(tool(&env, veyra, &args), &format!("{args:?} (veyra: {veyra})"));
+            }
+            assert_eq!(tag_body(&env, &v), tag_body(&env, &g), "{config:?} {flags:?}");
+        }
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn commit_editor_cleanup_follows_core_comment_char() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    let editor = prepending_editor(&env);
+    // Messages to amend: with `auto`, git picks a character no line of the message begins
+    // with, ignoring a trailing block of `#` and blank lines.
+    let amended = [
+        "first\n# keep hash\n; keep semi\n@ keep at\n",
+        "first\n# x\n# trailing\n",
+        "first # mid\n; b\n\n# trailing\n",
+        "first\n# x\nb\n# y\n",
+    ];
+    for config in COMMENT_CONFIGS.iter() {
+        set_comment_config(&env, config);
+        // A new commit, from an empty template.
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            env.git(&["checkout", "-q", "-B", "work", "main"]);
+            env.write("b.txt", "b\n");
+            env.git(&["add", "b.txt"]);
+            let mut cmd = tool(&env, veyra, &["commit"]);
+            cmd.env("GIT_EDITOR", &editor);
+            run_ok(cmd, &format!("commit (veyra: {veyra})"));
+            results.push((object_message(&env, "commit", "HEAD"), template_footer(&env)));
+        }
+        assert_eq!(results[1], results[0], "commit, {config:?}");
+        // --amend, from the old message.
+        for message in amended {
+            let mut results = Vec::new();
+            for veyra in [false, true] {
+                env.git(&["checkout", "-q", "-B", "work", "main"]);
+                env.write("m.txt", message);
+                env.git(&["add", "m.txt"]);
+                env.git(&["commit", "-q", "--cleanup=verbatim", "-m", message]);
+                let mut cmd = tool(&env, veyra, &["commit", "--amend"]);
+                cmd.env("GIT_EDITOR", &editor);
+                run_ok(cmd, &format!("commit --amend (veyra: {veyra})"));
+                results.push((object_message(&env, "commit", "HEAD"), template_footer(&env)));
+            }
+            assert_eq!(results[1], results[0], "commit --amend of {message:?}, {config:?}");
+        }
+    }
+    env.git(&["checkout", "-q", "main"]);
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn merge_and_cherry_pick_messages_follow_core_comment_char() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("c.txt", "base\n", "base");
+    env.ok(&["switch", "-c", "side"]);
+    env.commit_file("c.txt", "side\n", "side\n\n# hash\n; semi\n@ at\n");
+    env.ok(&["switch", "main"]);
+    env.commit_file("c.txt", "main\n", "main");
+    let editor = prepending_editor(&env);
+    for (i, config) in COMMENT_CONFIGS.iter().enumerate() {
+        set_comment_config(&env, config);
+        // finish: how the stopped merge or cherry-pick is committed.
+        let finishes: [(&str, &[&str]); 5] = [
+            ("merge", &["commit"]),
+            ("merge", &["commit", "--no-edit"]),
+            ("cherry-pick", &["cherry-pick", "--continue"]),
+            ("cherry-pick", &["commit"]),
+            ("cherry-pick", &["commit", "-m", COMMENTED_MESSAGE]),
+        ];
+        for (start, finish) in finishes {
+            let mut results = Vec::new();
+            for veyra in [false, true] {
+                env.git(&["checkout", "-q", "-B", "work", "main"]);
+                let out = tool(&env, veyra, &[start, "side"]).output().unwrap();
+                assert!(!out.status.success(), "{start} stops on the conflict (veyra: {veyra})");
+                let merge_msg = std::fs::read_to_string(env.repo.join(".git/MERGE_MSG")).unwrap();
+                env.write("c.txt", "resolved\n");
+                env.git(&["add", "c.txt"]);
+                let mut cmd = tool(&env, veyra, finish);
+                cmd.env("GIT_EDITOR", &editor);
+                run_ok(cmd, &format!("{finish:?} after {start} (veyra: {veyra})"));
+                results.push((merge_msg, object_message(&env, "commit", "HEAD")));
+            }
+            assert_eq!(results[1], results[0], "{start} then {finish:?}, config {i}: {config:?}");
+        }
+    }
+    env.git(&["checkout", "-q", "main"]);
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn rebase_messages_and_todo_follow_core_comment_char() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "base");
+    env.commit_file("x.txt", "x\n", "X\n\n# hash\n; semi\n");
+    let editor = prepending_editor(&env);
+    // Reword the commit, and add a comment line written with the configured prefix.
+    for (i, config) in COMMENT_CONFIGS.iter().enumerate() {
+        set_comment_config(&env, config);
+        let prefix = match config.last() {
+            Some((_, "auto")) | None => "#",
+            Some((_, value)) => value,
+        };
+        let seq = awk_editor(
+            &env,
+            &format!("reword{i}"),
+            &format!(r#"NR == 1 {{ sub(/^pick/, "reword"); print; print "{prefix} a note"; next }} {{ print }}"#),
+        );
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            env.git(&["checkout", "-q", "-B", "work", "main"]);
+            let mut cmd = tool(&env, veyra, &["rebase", "-i", "HEAD~1"]);
+            cmd.env("GIT_SEQUENCE_EDITOR", &seq).env("GIT_EDITOR", &editor);
+            run_ok(cmd, &format!("rebase -i (veyra: {veyra})"));
+            results.push((object_message(&env, "commit", "HEAD"), template_footer(&env)));
+        }
+        assert_eq!(results[1], results[0], "reword, {config:?}");
+    }
+    // With `;` as the comment character, a `#` line in the todo list is not a comment (git
+    // refuses it), and the help text Veyra writes is commented with `;`.
+    set_comment_config(&env, &[("core.commentChar", ";")]);
+    let capture = env.home.join("todo-capture.sh");
+    std::fs::write(&capture, "#!/bin/sh\ncp \"$1\" \"$1.captured\"\n").unwrap();
+    env.git(&["checkout", "-q", "-B", "work", "main"]);
+    env.veyra(&["rebase", "-i", "HEAD~1"])
+        .env("GIT_SEQUENCE_EDITOR", format!("sh {}", capture.to_string_lossy().replace('\\', "/")))
+        .assert()
+        .success();
+    let todo = std::fs::read_to_string(env.repo.join(".git/veyra/rebase-todo.captured")).unwrap();
+    let comments: Vec<&str> = todo.lines().filter(|l| !l.is_empty() && !l.starts_with("pick ")).collect();
+    assert!(!comments.is_empty() && comments.iter().all(|l| l.starts_with(';')), "{todo}");
+    let hash = awk_editor(&env, "hash", r##"NR == 1 { print "# not a comment" } { print }"##);
+    for veyra in [false, true] {
+        env.git(&["checkout", "-q", "-B", "work", "main"]);
+        let out = tool(&env, veyra, &["rebase", "-i", "HEAD~1"]).env("GIT_SEQUENCE_EDITOR", &hash).output().unwrap();
+        assert!(!out.status.success(), "a `#` line is refused (veyra: {veyra})");
+        if !veyra {
+            env.git(&["rebase", "--abort"]);
+        }
+    }
+    env.git(&["checkout", "-q", "main"]);
+    env.assert_git_clean_and_valid();
+}

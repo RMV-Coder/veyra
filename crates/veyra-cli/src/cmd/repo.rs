@@ -345,15 +345,17 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compose the commit message from -m/-F, an editor, or a pending merge message.
-fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<String> {
+/// Compose the commit message from -m/-F, an editor, or a pending merge message. Also returns
+/// the comment string the message was cleaned of: `Some` only when it came from the editor
+/// (git's default clean-up is `strip` then, and `whitespace` otherwise).
+fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<(String, Option<String>)> {
     if !args.message.is_empty() {
-        return Ok(veyra_core::commit::clean_message(&args.message.join("\n\n"), false));
+        return Ok((veyra_core::commit::clean_message(&args.message.join("\n\n"), None), None));
     }
     if let Some(file) = &args.file {
         // Like git, `-F -` (or `--file=-`) reads the message from standard input.
         let text = super::read_message_file(file)?;
-        return Ok(veyra_core::commit::clean_message(&text, false));
+        return Ok((veyra_core::commit::clean_message(&text, None), None));
     }
     let previous = if args.amend {
         let head = repo.head_commit_id()?.context("nothing to amend")?;
@@ -362,32 +364,41 @@ fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<Strin
         None
     };
     if args.no_edit {
-        return previous.context("--no-edit requires --amend (or a merge in progress)").or_else(|e| {
+        // Without an editor git cleans up whitespace only: a merge's conflict list stays.
+        let message = previous.context("--no-edit requires --amend (or a merge in progress)").or_else(|e| {
             if merging {
-                repo.merge_message().map(|m| veyra_core::commit::clean_message(&m, true)).context("no merge message")
+                repo.merge_message().map(|m| veyra_core::commit::clean_message(&m, None)).context("no merge message")
             } else {
                 Err(e)
             }
-        });
+        })?;
+        return Ok((message, None));
     }
     let template = previous.or_else(|| if merging { repo.merge_message() } else { None }).unwrap_or_default();
-    let edited = edit_message(repo, &template)?;
-    Ok(veyra_core::commit::clean_message(&edited, true))
+    // `core.commentChar=auto` picks a character the message doesn't start a line with.
+    let comment = repo.comment_string()?.for_message(&template)?;
+    let edited = edit_message(repo, &template, &comment)?;
+    Ok((veyra_core::commit::clean_message(&edited, Some(&comment)), Some(comment)))
 }
 
-fn edit_message(repo: &Repo, template: &str) -> Result<String> {
+/// Let the user edit `template` as a commit message; the help below it is commented with
+/// `comment`, the comment string the result is then cleaned of.
+fn edit_message(repo: &Repo, template: &str, comment: &str) -> Result<String> {
     let path = repo.git_dir().join("COMMIT_EDITMSG");
     crate::editor::edit_text(
         &crate::editor::commit_editor(repo),
         &path,
         template,
-        "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n",
+        &format!(
+            "\n{comment} Please enter the commit message for your changes. Lines starting\n\
+             {comment} with '{comment}' will be ignored, and an empty message aborts the commit.\n"
+        ),
     )
 }
 
 /// Message editor for `rebase` reword/squash steps.
-pub(crate) fn rebase_message_editor(repo: &Repo) -> impl FnMut(&str) -> Result<String> + '_ {
-    move |template: &str| edit_message(repo, template)
+pub(crate) fn rebase_message_editor(repo: &Repo) -> impl FnMut(&str, &str) -> Result<String> + '_ {
+    move |template: &str, comment: &str| edit_message(repo, template, comment)
 }
 
 /// `commit --dry-run`: list what the commit would contain, in the layout of `git status`, and
@@ -552,8 +563,8 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
             repo.run_hook("pre-commit", &[], None)?;
             super::tools::pre_commit_checks(&repo, args.allow_secrets)?;
         }
-        let message = if args.smart {
-            super::ai::propose_commit_message(ctx, &repo)?
+        let (message, comment) = if args.smart {
+            (super::ai::propose_commit_message(ctx, &repo)?, None)
         } else {
             commit_message(&repo, &args, merging)?
         };
@@ -581,8 +592,8 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         if !args.no_verify {
             repo.run_hook("commit-msg", &[msg_path.as_str()], None)?;
         }
-        let from_editor = args.message.is_empty() && args.file.is_none() && !args.no_edit && !args.smart;
-        let message = veyra_core::commit::clean_message(&std::fs::read_to_string(&msg_file)?, from_editor);
+        // A message from the editor is cleaned of the same comment lines again after the hooks.
+        let message = veyra_core::commit::clean_message(&std::fs::read_to_string(&msg_file)?, comment.as_deref());
         if message.trim().is_empty() {
             bail!("aborting commit due to empty commit message");
         }

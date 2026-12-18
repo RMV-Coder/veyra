@@ -370,7 +370,7 @@ pub fn merge_options(
     if strategy == Strategy::Ours && favor.is_some() {
         bail!("-s ours keeps our tree entirely; -X ours/theirs doesn't apply");
     }
-    let message = message.map(|m| veyra_core::commit::clean_message(&m, false));
+    let message = message.map(|m| veyra_core::commit::clean_message(&m, None));
     Ok(MergeOptions { ff_only, no_ff, message, strategy, favor })
 }
 
@@ -519,19 +519,26 @@ pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: V
 pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
     let repo = ctx.repo()?;
     // `-m` (repeatable, one paragraph each) or `-F <file>` (`-F -` reads standard input) gives
-    // the message, cleaned like git's default `--cleanup=strip` for tags; either makes an
-    // annotated tag.
+    // the message, cleaned like git's default `--cleanup=strip` for tags (comment lines start
+    // with `core.commentChar` / `core.commentString`, `#` by default and for `auto`); either
+    // makes an annotated tag.
+    let tag_message = |parts: Vec<crate::cli::MessagePart>| -> Result<Option<String>> {
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        super::message_from_parts(parts, Some(repo.comment_string()?.fixed()))
+    };
     let (name, target, given, delete) = match args.command {
         Some(TagCommand::List) => (None, None, None, false),
         Some(TagCommand::Create { name, target, message }) => {
             let parts = crate::cli::message_parts(&["tag", "create"], message, Vec::new());
-            (Some(name), target, super::message_from_parts(parts, true)?, false)
+            (Some(name), target, tag_message(parts)?, false)
         }
         Some(TagCommand::Delete { name }) => (Some(name), None, None, true),
         None if args.delete => (args.name, None, None, true),
         None => {
             let parts = crate::cli::message_parts(&["tag"], args.message, args.file.into_iter().collect());
-            (args.name, args.target, super::message_from_parts(parts, true)?, false)
+            (args.name, args.target, tag_message(parts)?, false)
         }
     };
     let Some(name) = name else {
