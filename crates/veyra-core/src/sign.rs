@@ -77,16 +77,12 @@ impl Repo {
     pub fn create_tag(&self, name: &str, target: ObjectId, message: &str, sign: bool, force: bool) -> Result<ObjectId> {
         let tagger = self.git.committer().context("no tagger identity")??.to_owned()?;
         let kind = self.git.find_object(target)?.kind;
-        // Git ends the header with a blank line even when the message is empty; the encoder
-        // writes that separator only for a non-empty message, so an empty one is given as the
-        // blank line itself. (A signed tag's signature takes the message's place, as in Git.)
-        let message = if message.is_empty() && !sign { "\n" } else { message };
         let mut tag = gix::objs::Tag {
             target,
             target_kind: kind,
             name: name.into(),
             tagger: Some(tagger),
-            message: message.into(),
+            message: encoder_message(message, sign).into(),
             signature: None,
         };
         if sign {
@@ -165,6 +161,28 @@ impl Repo {
     }
 }
 
+/// The `message` to give gitoxide's tag encoder so that the tag object it writes has Git's
+/// layout for the message `body`: the header, one blank line, `body`, then (when signed) the
+/// signature straight after it. Git's message clean-up ends a non-empty body with a newline;
+/// a signed body that lacks one gets it, so that the signature starts on a line of its own
+/// (without one, Git's signature runs on from the last line and the tag can't be verified).
+///
+/// The encoder writes the blank line only for a message that isn't all newlines, and puts a
+/// newline of its own between the message and the signature (signing the message with that
+/// newline after it). So we work out the bytes the encoder must write after the header (`want`),
+/// leaving the signed tag's last newline for the encoder to add, and pass them on without their
+/// leading blank line, or whole if the rest is all newlines (the encoder then adds no blank line).
+fn encoder_message(body: &str, signed: bool) -> String {
+    let mut want = format!("\n{body}");
+    if signed && want.ends_with('\n') {
+        want.pop();
+    }
+    match want.strip_prefix('\n') {
+        Some(rest) if !rest.bytes().all(|b| b == b'\n') => rest.to_owned(),
+        _ => want,
+    }
+}
+
 fn expand_home(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var("HOME")
@@ -172,5 +190,58 @@ fn expand_home(path: &str) -> String {
             .map(|h| format!("{h}/{rest}"))
             .unwrap_or_else(|_| path.to_owned()),
         None => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gix::objs::WriteTo;
+
+    use super::encoder_message;
+
+    const HEADER: &str = "object 0000000000000000000000000000000000000000\ntype commit\ntag t\n";
+
+    /// The object gitoxide writes for `body`, and the payload it signs (with a stand-in
+    /// signature `SIG`).
+    fn encoded(body: &str, signed: bool) -> (String, String) {
+        let mut tag = gix::objs::Tag {
+            target: gix::ObjectId::null(gix::hash::Kind::Sha1),
+            target_kind: gix::objs::Kind::Commit,
+            name: "t".into(),
+            tagger: None,
+            message: encoder_message(body, signed).into(),
+            signature: None,
+        };
+        let mut payload = Vec::new();
+        tag.write_to(&mut payload).unwrap();
+        // What `gix::objs::Tag::sign` hands the signer.
+        payload.push(b'\n');
+        if signed {
+            tag.signature = Some("-----BEGIN SSH SIGNATURE-----\nSIG\n-----END SSH SIGNATURE-----\n".into());
+        }
+        let mut object = Vec::new();
+        tag.write_to(&mut object).unwrap();
+        (String::from_utf8(object).unwrap(), String::from_utf8(payload).unwrap())
+    }
+
+    #[test]
+    fn signed_tag_has_no_blank_line_before_its_signature() {
+        let sig = "-----BEGIN SSH SIGNATURE-----\nSIG\n-----END SSH SIGNATURE-----\n";
+        // (cleaned-up body, what Git stores after the header's blank line)
+        for body in ["one line\n", "subject\n\nbody\n", "a\n\n\nb\n", "\n\n", ""] {
+            let (object, payload) = encoded(body, true);
+            assert_eq!(object, format!("{HEADER}\n{body}{sig}"), "{body:?}");
+            // Git signs everything before the signature.
+            assert_eq!(payload, format!("{HEADER}\n{body}"), "{body:?}");
+        }
+        // A body without its final newline gets one, so the signature starts on its own line.
+        assert_eq!(encoded("no newline", true).0, format!("{HEADER}\nno newline\n{sig}"));
+    }
+
+    #[test]
+    fn unsigned_tag_keeps_the_body_as_given() {
+        for body in ["one line\n", "subject\n\nbody\n", "\n\n", "", "no newline"] {
+            assert_eq!(encoded(body, false).0, format!("{HEADER}\n{body}"), "{body:?}");
+        }
     }
 }

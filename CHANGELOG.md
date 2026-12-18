@@ -3,6 +3,15 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.17
+
+- **Fixed:** a signed annotated tag (`veyra tag -s`, `-a` / `-m` / `-F` with `tag.gpgSign`, and
+  `veyra release prepare --sign`) had a blank line between its message and its signature that
+  Git doesn't write, so the tag object differed from the one `git tag -s` makes from the same
+  message. Git and Veyra verified the tags all the same; they now are the same object, with the
+  signature straight after the message, whatever `gpg.format` is. Signed commits were already
+  identical to Git's.
+
 ## 1.3.16
 
 - **Fixed:** message clean-up ignored `core.commentChar` and `core.commentString`: Veyra always

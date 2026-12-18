@@ -1583,6 +1583,69 @@ fn signed_commits_and_tags_verify_in_git_and_veyra() {
     env.veyra(&["verify", "commit", "HEAD~2"]).assert().failure();
 }
 
+/// A signed tag or commit made by Veyra is byte-for-byte the object Git makes from the same
+/// input. SSH Ed25519 signatures are deterministic, so with a fixed date the whole object,
+/// signature included, must match: Git puts the signature straight after the message, with
+/// no blank line between them (and only the header's blank line before an empty message).
+#[test]
+fn signed_tags_and_commits_are_the_objects_git_writes() {
+    require_git!();
+    let env = Env::new();
+    if !setup_ssh_signing(&env) {
+        eprintln!("skipping: ssh-keygen not available");
+        return;
+    }
+    env.commit_file("a.txt", "a\n", "c1");
+    let file = outside_file(&env, "msg.txt", "from a file\n\nwith a body\n");
+    let fixed = |mut cmd: Command| -> assert_cmd::assert::Assert {
+        cmd.env("GIT_AUTHOR_DATE", "1700000000 +0000").env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        assert_cmd::Command::from_std(cmd).write_stdin("").assert().success()
+    };
+    let raw = |kind: &str, rev: &str| env.git(&["cat-file", kind, rev]);
+
+    let cases: [&[&str]; 8] = [
+        &["-s", "-m", "one line"],
+        &["-s", "-m", "first", "-m", "second paragraph"],
+        &["-s", "-m", "multi\nline\n"],
+        &["-s", "-m", "no trailing newline"],
+        &["-s", "-m", MESSY_MESSAGE],
+        &["-s", "-m", ""],
+        &["-s", "-F", &file],
+        &["-a", "-m", "signed by tag.gpgSign"],
+    ];
+    for (i, flags) in cases.iter().enumerate() {
+        let by_config = flags[0] == "-a";
+        if by_config {
+            env.ok(&["config", "tag.gpgSign", "true"]);
+        }
+        let mut args = vec!["tag", "t"];
+        args.extend_from_slice(flags);
+        fixed(git_cmd(&env, &args));
+        let git_made = raw("tag", "t");
+        assert!(git_made.contains("-----BEGIN SSH SIGNATURE-----"), "case {i}: git signed the tag");
+        env.git(&["tag", "-d", "t"]);
+        fixed(env.veyra(&args));
+        assert_eq!(raw("tag", "t"), git_made, "case {i} ({flags:?}): the tag object differs from git's");
+        env.git(&["verify-tag", "t"]);
+        env.ok(&["verify", "tag", "t"]);
+        env.git(&["tag", "-d", "t"]);
+        if by_config {
+            env.ok(&["config", "--unset", "tag.gpgSign"]);
+        }
+    }
+
+    // Signed commits: same message, tree, parent and dates give the same commit id.
+    for msg in ["signed commit", "subject\n\nbody\n"] {
+        fixed(git_cmd(&env, &["commit", "--allow-empty", "-S", "-m", msg]));
+        let git_made = env.git(&["rev-parse", "HEAD"]);
+        env.git(&["reset", "-q", "--soft", "HEAD~1"]);
+        fixed(env.veyra(&["commit", "--allow-empty", "-S", "-m", msg]));
+        assert_eq!(env.git(&["rev-parse", "HEAD"]), git_made, "{msg:?}: {}", raw("commit", "HEAD"));
+        env.git(&["verify-commit", "HEAD"]);
+    }
+    env.assert_git_clean_and_valid();
+}
+
 #[test]
 fn maintenance_packs_and_prunes_without_losing_journal_objects() {
     require_git!();
