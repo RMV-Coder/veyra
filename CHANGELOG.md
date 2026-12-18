@@ -3,6 +3,13 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.8
+
+- **Fixed:** the `--stat` graph (`log`, `show`, `diff`) could draw one `+` or `-` too many for
+  a file with both insertions and deletions when the graph was scaled down, so it disagreed with
+  Git. When the two scaled runs add up to more than the scaled total, the side with more changed
+  lines now gives one sign up, as Git does.
+
 ## 1.3.7
 
 - **Fixed:** `veyra log --stat` was rejected as an unexpected argument. It now prints each

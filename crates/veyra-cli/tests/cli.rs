@@ -452,9 +452,15 @@ fn log_stat_matches_git() {
     env.write("big.txt", &lines(300, "b"));
     env.write(&format!("aaaaaaaaaaaa/bbbbbbbbbbbb/cccccccccccc/dddddddddddd/{}.txt", "e".repeat(20)), &lines(40, "e"));
     env.write("a.txt", "a\nB\nC\n");
+    env.write("r.txt", &lines(12, "r"));
+    env.write("t.txt", &lines(9, "t"));
     env.ok(&["add", "."]);
     env.ok(&["commit", "-m", "scaled"]);
     env.write("big.txt", &format!("{}{}", lines(150, "b"), lines(70, "n")));
+    // +8 -12 and +7 -9 next to a 220-line change: the scaled runs overshoot the scaled total
+    // by one, and the side with more changed lines gives a sign up.
+    env.write("r.txt", &lines(8, "s"));
+    env.write("t.txt", &lines(7, "u"));
     env.ok(&["add", "."]);
     env.ok(&["commit", "-m", "mixed"]);
 
@@ -472,9 +478,9 @@ fn log_stat_matches_git() {
     // --json --stat adds a `stat` object per commit (null for merges).
     let json: serde_json::Value = serde_json::from_str(&env.ok(&["--json", "log", "--stat", "-n", "4"])).unwrap();
     let stat = &json[0]["stat"];
-    assert_eq!(stat["files_changed"], 1);
-    assert_eq!(stat["insertions"], 70);
-    assert_eq!(stat["deletions"], 150);
+    assert_eq!(stat["files_changed"], 3);
+    assert_eq!(stat["insertions"], 85);
+    assert_eq!(stat["deletions"], 171);
     assert_eq!(stat["files"][0]["path"], "big.txt");
     assert_eq!(stat["files"][0]["binary"], false);
     assert!(json[3]["stat"].is_null(), "merge commit: {}", json[3]);

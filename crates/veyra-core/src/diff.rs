@@ -150,7 +150,9 @@ impl StatRow {
 ///   the graph the rest. A shortened name is `...` plus its tail, cut back to a `/` if the tail
 ///   has one.
 /// * A graph wider than its room is scaled: a non-zero count `n` gets `1 + n * (room - 1) / max`
-///   signs, for insertions and deletions separately.
+///   signs. Insertions and deletions are scaled separately; when their signs add up to more than
+///   the scaled total, the side with more changed lines (insertions on a tie) gives one sign up,
+///   keeping at least one.
 pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
     const WIDTH: usize = 80;
     const NAME_SHARE: usize = WIDTH * 5 / 8;
@@ -182,11 +184,21 @@ pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
                     plus: 0,
                     minus: 0,
                 },
-                None => StatRow {
-                    text: format!(" {name:<name_width$} | {:>count_width$}", f.added + f.removed),
-                    plus: scale(f.added),
-                    minus: scale(f.removed),
-                },
+                None => {
+                    let (mut plus, mut minus) = (scale(f.added), scale(f.removed));
+                    if plus + minus > scale(f.added + f.removed) {
+                        if f.added >= f.removed && plus > 1 {
+                            plus -= 1;
+                        } else if minus > 1 {
+                            minus -= 1;
+                        }
+                    }
+                    StatRow {
+                        text: format!(" {name:<name_width$} | {:>count_width$}", f.added + f.removed),
+                        plus,
+                        minus,
+                    }
+                }
             }
         })
         .collect();
@@ -299,6 +311,31 @@ mod tests {
         assert_eq!(rows[3], " 3 files changed, 84 insertions(+), 80 deletions(-)");
         let rows = stat(&[("big", 200, 0), ("f1", 1, 1)]);
         assert_eq!(rows[1], " f1  |   2 +-");
+        // When the two runs overshoot the scaled total, the longer one gives a sign up.
+        let rows = stat(&[
+            ("CHANGELOG.md", 8, 0),
+            ("crates/veyra-cli/src/cmd/repo.rs", 8, 0),
+            ("crates/veyra-cli/tests/cli.rs", 60, 0),
+            ("crates/veyra-core/src/index.rs", 22, 4),
+            ("docs/COMMANDS.md", 1, 1),
+        ]);
+        assert_eq!(rows[2], format!(" crates/veyra-cli/tests/cli.rs    | 60 {}", "+".repeat(40)));
+        assert_eq!(rows[3], format!(" crates/veyra-core/src/index.rs   | 26 {}---", "+".repeat(14)));
+        assert_eq!(rows[4], " docs/COMMANDS.md                 |  2 +-");
+        let rows = stat(&[
+            ("{a => b}/f002", 6, 9),
+            ("{a => b}/f010", 30, 11),
+            ("{a => b}/f071", 60, 60),
+            ("{a => b}/zbig", 240, 0),
+        ]);
+        assert_eq!(rows[0], " {a => b}/f002 |  15 ++--");
+        assert_eq!(rows[1], " {a => b}/f010 |  41 +++++++---");
+        assert_eq!(rows[2], format!(" {{a => b}}/f071 | 120 {}{}", "+".repeat(14), "-".repeat(15)));
+        assert_eq!(rows[3], format!(" {{a => b}}/zbig | 240 {}", "+".repeat(58)));
+        // Equal runs: the side with more changed lines gives the sign up.
+        let rows = stat(&[("{a => b}/f000", 23, 22), ("{a => b}/f003", 14, 15), ("{a => b}/zbig", 240, 0)]);
+        assert_eq!(rows[0], " {a => b}/f000 |  45 +++++------");
+        assert_eq!(rows[1], " {a => b}/f003 |  29 ++++---");
     }
 
     #[test]
