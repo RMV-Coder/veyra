@@ -519,6 +519,11 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         ui::warn(&err);
     }
 
+    if args.quiet {
+        // `-q`: like git, no summary after a successful commit.
+        super::report_auto_resolutions(&repo);
+        return Ok(());
+    }
     let branch = repo.head_label()?;
     let root = if info.parents.is_empty() { " (root-commit)" } else { "" };
     anstream::println!("[{branch}{root} {}] {}", veyra_core::short(&id), info.summary());

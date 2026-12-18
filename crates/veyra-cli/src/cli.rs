@@ -615,9 +615,11 @@ pub enum Command {
     #[command(hide = true, name = "ls-remote")]
     LsRemote {
         remote: Option<String>,
-        #[arg(long)]
+        /// Only refs under refs/heads (`-b`, `--branches`, as in git).
+        #[arg(short = 'b', long, alias = "branches")]
         heads: bool,
-        #[arg(long)]
+        /// Only refs under refs/tags.
+        #[arg(short = 't', long)]
         tags: bool,
     },
     /// Write the index as a tree and print its id.
@@ -681,8 +683,8 @@ pub struct GrepArgs {
     pub fixed_strings: bool,
     #[arg(short = 'n', long)]
     pub line_number: bool,
-    /// Only print file names.
-    #[arg(short = 'l', long)]
+    /// Only print file names (`--name-only` is the same, as in git).
+    #[arg(short = 'l', long, alias = "name-only")]
     pub files_with_matches: bool,
     /// Count matches per file.
     #[arg(short = 'c', long)]
@@ -751,7 +753,7 @@ pub enum NotesCommand {
     Show { revision: Option<String> },
     /// Add a note (replacing an existing one with -f).
     Add {
-        #[arg(short = 'm', required_unless_present = "file")]
+        #[arg(short = 'm', long, required_unless_present = "file")]
         message: Vec<String>,
         /// Read the note from a file (`-` reads standard input); several `-m` / `-F` become
         /// paragraphs in command-line order.
@@ -763,7 +765,7 @@ pub enum NotesCommand {
     },
     /// Append to a commit's note.
     Append {
-        #[arg(short = 'm', required_unless_present = "file")]
+        #[arg(short = 'm', long, required_unless_present = "file")]
         message: Vec<String>,
         /// Read the text from a file (`-` reads standard input).
         #[arg(short = 'F', long, value_name = "FILE")]
@@ -837,8 +839,11 @@ pub struct CommitArgs {
     #[arg(long)]
     pub allow_secrets: bool,
     /// Skip hooks, the secret scan and intent verification.
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     pub no_verify: bool,
+    /// Don't print the summary after a successful commit.
+    #[arg(short, long)]
+    pub quiet: bool,
     /// Sign the commit (gpg, x509 or ssh, per `gpg.format`).
     #[arg(short = 'S', long = "gpg-sign")]
     pub gpg_sign: bool,
@@ -1160,11 +1165,11 @@ pub enum RemoteCommand {
     Refs {
         /// A remote name or URL (default: origin).
         remote: Option<String>,
-        /// Only refs under refs/heads.
-        #[arg(long)]
+        /// Only refs under refs/heads (`-b`, `--branches`, as in git).
+        #[arg(short = 'b', long, alias = "branches")]
         heads: bool,
         /// Only refs under refs/tags.
-        #[arg(long)]
+        #[arg(short = 't', long)]
         tags: bool,
     },
 }
@@ -1411,7 +1416,7 @@ pub struct StashArgs {
     pub message: Option<String>,
     #[arg(short = 'u', long)]
     pub include_untracked: bool,
-    #[arg(long)]
+    #[arg(short = 'k', long)]
     pub keep_index: bool,
 }
 
@@ -1425,7 +1430,7 @@ pub enum StashCommand {
         #[arg(short = 'u', long)]
         include_untracked: bool,
         /// Keep staged changes in the index.
-        #[arg(long)]
+        #[arg(short = 'k', long)]
         keep_index: bool,
     },
     /// List entries, newest first.
@@ -1516,7 +1521,7 @@ pub enum WorktreeCommand {
         #[arg(short = 'b')]
         new_branch: Option<String>,
         /// Detach HEAD at the commit.
-        #[arg(long)]
+        #[arg(short, long)]
         detach: bool,
     },
     /// List worktrees.

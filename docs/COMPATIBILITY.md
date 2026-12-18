@@ -29,6 +29,10 @@ and what is not supported yet.
   empty `-m` values, with an empty note adding no note. Two deliberate differences:
   `veyra merge -F -` reads standard input (Git reads a file named `-`), and an empty merge
   message (`-m` or `-F`) is refused before merging (Git stops with the merge in progress).
+* **Option spellings.** The suite runs Git's short and long spellings of the options Veyra
+  supports through both tools and compares the results: `commit -q` / `--quiet` (no summary on
+  stdout, same commit), `commit -n` / `--no-verify`, `notes add/append --message`, `stash -k`,
+  `grep --name-only`, `worktree add -d` and `ls-remote -t` / `-b` / `--branches` / `--heads`.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

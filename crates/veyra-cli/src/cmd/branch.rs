@@ -404,6 +404,7 @@ pub fn merge(
                 intent: vec![],
                 allow_secrets: false,
                 no_verify: false,
+                quiet: false,
                 gpg_sign: false,
                 no_gpg_sign: false,
                 smart: false,

@@ -3592,3 +3592,178 @@ fn merge_message_option_matches_git() {
     }
     env.assert_git_clean_and_valid();
 }
+
+/// HEAD's tree, parents and raw message, for comparing what git and veyra committed.
+fn head_commit_shape(env: &Env) -> String {
+    env.git(&["log", "-1", "--format=%T%n%P%n%B"])
+}
+
+/// Run `args` through git, put HEAD back to where it was (keeping the index), then run them
+/// through veyra. Both must succeed; returns each one's stdout and the commit each made.
+fn commit_both(env: &Env, args: &[&str]) -> [(String, String); 2] {
+    let base = env.git(&["rev-parse", "HEAD"]);
+    let git_out = git_cmd(env, args).output().unwrap();
+    assert!(git_out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&git_out.stderr));
+    let git_made = head_commit_shape(env);
+    env.git(&["reset", "-q", "--soft", base.trim()]);
+    let veyra_out = env.veyra(args).output().unwrap();
+    assert!(veyra_out.status.success(), "veyra {args:?}: {}", String::from_utf8_lossy(&veyra_out.stderr));
+    let veyra_made = head_commit_shape(env);
+    [
+        (String::from_utf8_lossy(&git_out.stdout).into_owned(), git_made),
+        (String::from_utf8_lossy(&veyra_out.stdout).into_owned(), veyra_made),
+    ]
+}
+
+#[test]
+fn commit_quiet_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    // (arguments, whether to stage the change first)
+    let cases: [(&[&str], bool); 5] = [
+        (&["commit", "-q", "-m", "quiet"], true),
+        (&["commit", "--quiet", "-m", "quiet"], true),
+        (&["commit", "-qam", "bundled"], false),
+        (&["commit", "--amend", "-q", "-m", "amended"], true),
+        (&["commit", "-q", "--allow-empty", "-m", "empty"], false),
+    ];
+    for (i, (args, stage)) in cases.iter().enumerate() {
+        if i != 4 {
+            env.write("a.txt", &format!("change {i}\n"));
+        }
+        if *stage {
+            env.git(&["add", "a.txt"]);
+        }
+        let [(git_out, git_made), (veyra_out, veyra_made)] = commit_both(&env, args);
+        assert_eq!(git_out, "", "git prints no summary with {args:?}");
+        assert_eq!(veyra_out, "", "veyra prints no summary with {args:?}");
+        assert_eq!(veyra_made, git_made, "case {i} ({args:?})");
+    }
+    // Without -q the summary is still printed.
+    env.write("a.txt", "loud\n");
+    env.ok(&["add", "a.txt"]);
+    assert!(env.ok(&["commit", "-m", "loud"]).contains("] loud"));
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn commit_short_no_verify_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    install_hook(&env, "pre-commit", "exit 1");
+    install_hook(&env, "commit-msg", "exit 1");
+    env.write("a.txt", "b\n");
+    env.git(&["add", "a.txt"]);
+    git_cmd(&env, &["commit", "-m", "blocked"]).assert().failure();
+    env.veyra(&["commit", "-m", "blocked"]).assert().failure();
+    for (i, flag) in ["-n", "--no-verify"].iter().enumerate() {
+        env.write("a.txt", &format!("bypass {i}\n"));
+        env.git(&["add", "a.txt"]);
+        let msg = format!("bypass {i}");
+        let [(_, git_made), (_, veyra_made)] = commit_both(&env, &["commit", flag, "-m", &msg]);
+        assert_eq!(veyra_made, git_made, "{flag}");
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn notes_long_message_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    let list = |r: &str| env.git(&["notes", "--ref", r, "list"]);
+    let steps: [&[&str]; 4] = [
+        &["add", "--message", "first  "],
+        &["add", "-f", "--message=second", "-m", "third"],
+        &["append", "--message", "x"],
+        &["append", "--message=y", "-F", "-"],
+    ];
+    for (i, args) in steps.iter().enumerate() {
+        let mut git_args = vec!["notes", "--ref", "g"];
+        git_args.extend_from_slice(args);
+        let mut veyra_args = vec!["notes", "--ref", "v"];
+        veyra_args.extend_from_slice(args);
+        run_with_stdin(&env, false, &git_args, "from stdin\n").success();
+        run_with_stdin(&env, true, &veyra_args, "from stdin\n").success();
+        assert_eq!(list("v"), list("g"), "step {i} ({args:?})");
+    }
+    assert_eq!(env.git(&["notes", "--ref", "v", "show"]), "second\n\nthird\n\nx\n\ny\n\nfrom stdin\n");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn stash_short_keep_index_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    env.commit_file("b.txt", "b\n", "c2");
+    let state = |env: &Env| {
+        (
+            env.git(&["status", "--porcelain"]),
+            env.git(&["rev-parse", "stash@{0}^{tree}", "stash@{0}^2^{tree}"]),
+            env.read("a.txt"),
+            env.read("b.txt"),
+        )
+    };
+    for args in [&["stash", "push", "-k"][..], &["stash", "-k"], &["stash", "push", "--keep-index"]] {
+        let mut after = Vec::new();
+        for veyra in [false, true] {
+            env.write("a.txt", "staged\n");
+            env.git(&["add", "a.txt"]);
+            env.write("b.txt", "unstaged\n");
+            run_with_stdin(&env, veyra, args, "").success();
+            after.push(state(&env));
+            env.git(&["stash", "drop", "-q"]);
+            env.git(&["reset", "-q", "--hard"]);
+        }
+        assert_eq!(after[1], after[0], "{args:?}");
+        assert_eq!(after[0].0, "M  a.txt\n", "the staged change stays staged");
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn grep_name_only_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    tagged_history(&env);
+    assert_eq!(env.ok(&["grep", "--name-only", "o"]), env.git(&["grep", "--name-only", "o"]));
+    assert_eq!(env.ok(&["grep", "--name-only", "o"]), env.ok(&["grep", "-l", "o"]));
+}
+
+#[test]
+fn worktree_add_short_detach_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "base");
+    let (g, v) = (env.home.join("g-wt"), env.home.join("v-wt"));
+    env.git(&["worktree", "add", "-d", g.to_str().unwrap()]);
+    env.ok(&["worktree", "add", "-d", v.to_str().unwrap()]);
+    for dir in [&g, &v] {
+        assert_eq!(git_in(&env, dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD\n", "{}", dir.display());
+        assert_eq!(git_in(&env, dir, &["rev-parse", "HEAD"]), env.git(&["rev-parse", "HEAD"]));
+    }
+    assert_eq!(env.git(&["branch", "--list"]), "* main\n", "no branch is created for a detached worktree");
+}
+
+#[test]
+fn ls_remote_tag_and_branch_option_spellings_match_git() {
+    require_git!();
+    let env = Env::new();
+    bare_origin(&env);
+    tagged_history(&env);
+    env.ok(&["push", "-u", "origin", "main", "--tags"]);
+    let sorted = |s: String| {
+        let mut v: Vec<String> = s.lines().map(str::to_owned).collect();
+        v.sort();
+        v
+    };
+    for flag in ["-t", "--tags", "-b", "--branches", "--heads"] {
+        let theirs = sorted(env.git(&["ls-remote", flag, "origin"]));
+        assert!(!theirs.is_empty(), "{flag}");
+        assert_eq!(sorted(env.ok(&["ls-remote", flag, "origin"])), theirs, "ls-remote {flag}");
+        assert_eq!(sorted(env.ok(&["remote", "refs", flag, "origin"])), theirs, "remote refs {flag}");
+    }
+}

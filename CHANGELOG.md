@@ -3,6 +3,16 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.14
+
+- **Fixed:** several spellings of options Veyra already supports were rejected as unexpected
+  arguments (exit 2) although Git accepts them. Veyra now accepts them with the same meaning:
+  `commit -q` / `--quiet` (no summary after a successful commit, as in Git; the commit is the
+  same), `commit -n` (short for `--no-verify`), `notes add` / `notes append --message`
+  (`--message=<text>` too), `stash -k` / `stash push -k` (`--keep-index`), `grep --name-only`
+  (`-l`), `worktree add -d` (`--detach`), and `ls-remote` / `remote refs` `-t` (`--tags`) and
+  `-b` / `--branches` (`--heads`).
+
 ## 1.3.13
 
 - **Fixed:** an annotated tag with an empty message (`tag -m ''`, `tag -m '# only a comment'`,

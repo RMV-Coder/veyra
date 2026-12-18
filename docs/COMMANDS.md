@@ -39,11 +39,11 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git mv` | `veyra mv` (alias `move`) | ✅ | |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported |
-| `git commit -m … [-a] [--amend] [--allow-empty]` | `veyra commit …` | ✅ | `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
+| `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
 | — | `veyra commit --assisted-by "<tool>"` | ✅ | Adds `Assisted-by:`. Provenance is declared, never guessed. |
 | — | `veyra commit --intent <id>` | ✅ | Adds `Intent:` |
-| — | secret scan + intent check on commit | ✅ | `--allow-secrets`, `--no-verify` |
+| — | secret scan + intent check on commit | ✅ | `--allow-secrets`, `--no-verify` (or `-n`, as in Git) |
 | `git commit -S` / `commit.gpgSign` | `veyra commit -S` / `--no-gpg-sign` | ✅ | OpenPGP, X.509 or SSH per `gpg.format` / `user.signingKey` (via gitoxide). Merges, cherry-picks and rebases are signed too when `commit.gpgSign` is set. |
 | Git hooks | `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `pre-push`, `post-checkout`, `post-merge`, `pre-rebase`, `post-rewrite` | ✅ | `core.hooksPath` respected. Hooks run through Git for Windows' `sh` on Windows. Never run in repositories you don't own. `--no-verify` skips them. |
 | — | `veyra commit --smart` / `--split` [`--dry-run`] | ✅ | Optional AI (see `veyra ai`). `--smart` proposes a message you accept, edit or reject; `--split` proposes a sequence of commits for the staged change, by file or by hunk (hunks of one file can go to different commits), validated to cover every file and hunk exactly once before you see it. Each commit is a normal, undoable commit with an `Assisted-by:` trailer, and hooks and secret scanning still run. |
@@ -61,12 +61,12 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
 | `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json` |
 | `git describe [--tags] [--long] [--always] [--dirty]` | `veyra describe` | ✅ | Same names as `git describe` |
-| `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [rev] [-- paths]` | `veyra grep` | ✅ | Rust regex syntax; exits 1 when nothing matches, like Git |
+| `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [rev] [-- paths]` | `veyra grep` | ✅ | `--name-only` is `-l`, as in Git. Rust regex syntax; exits 1 when nothing matches, like Git |
 | `git bisect start/good/bad/skip/run/log/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. |
 | `git format-patch [-o dir] [--stdout] <range>` | `veyra format-patch` | ✅ | mbox files that `git am` applies |
 | `git apply [--cached\|--index] [--check] [-R]` | `veyra apply` | ✅ | Git and plain unified diffs. Hunks apply at their position or where their context matches exactly, never fuzzily; nothing is written unless every file applies. Binary patches are refused. Journaled. |
 | `git am <mbox>…` | `veyra am` | ✅ | Reads `git format-patch` output (author, date, subject, body); one journaled commit per patch |
-| `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes. `add`/`append` take `-m` and `-F file` (`-F -` reads standard input), several of them becoming paragraphs in command-line order, cleaned like Git (trailing whitespace and surplus blank lines go, `#` lines stay); an empty note adds no note |
+| `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes. `add`/`append` take `-m` / `--message` and `-F file` (`-F -` reads standard input), several of them becoming paragraphs in command-line order, cleaned like Git (trailing whitespace and surplus blank lines go, `#` lines stay); an empty note adds no note |
 | — | `veyra diff --semantic` / `--functions` [`--json`] | ✅ | Functions, methods, classes and types that were added, removed, modified, had their signature changed, were only reformatted, or renamed (renames need a token-identical, non-trivial body). Rust, TypeScript/TSX, JavaScript, Python, Go, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, Bash, Lua and Elixir (Tree-sitter). Other files are listed as unsupported. |
 
 ## Branches
@@ -119,14 +119,14 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
-| `veyra stash [push] [-m] [-u] [--keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. |
+| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. |
 | `veyra clean -f [-d] [-n] [paths]` | ✅ | Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back. Ignored files are never removed (no `-x` yet). |
 
 ## Worktrees and submodules
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git worktree add/list/remove/prune` | `veyra worktree add <path> [branch] [-b new] [--detach]` / `list` / `remove [--force]` / `prune` | ✅ | Via gitoxide. Each linked worktree has its **own** operation log and keep ref, so `veyra undo` there only touches that worktree. |
+| `git worktree add/list/remove/prune` | `veyra worktree add <path> [branch] [-b new] [-d \| --detach]` / `list` / `remove [--force]` / `prune` | ✅ | Via gitoxide. Each linked worktree has its **own** operation log and keep ref, so `veyra undo` there only touches that worktree. |
 | `git submodule status/init/update/add/foreach` | `veyra submodule [status]` / `init` / `update [--init] [--recursive]` / `add <url> [path]` / `foreach <cmd>` | ✅ | Submodules are cloned into their path (Git's embedded layout). Relative URLs resolve against `origin`. |
 
 ## Remotes
@@ -137,7 +137,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git fetch [remote]` | `veyra fetch [--depth N] [--unshallow]` | ✅ | In a partial clone, fetches keep the filter |
 | `git pull [--ff-only]` | `veyra pull` | ✅ | Fetch + fast-forward or merge |
 | `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u`, `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease`, `--dry-run`, `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). |
-| `git ls-remote [--heads] [--tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
+| `git ls-remote [-b \| --branches \| --heads] [-t \| --tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
 | — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved. Refuses with uncommitted changes. Pushes only with `--push`. |
 
 ## Tags and releases
