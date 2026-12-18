@@ -3,6 +3,22 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.15
+
+- **Fixed:** `veyra commit --dry-run` made a real commit. In 1.3.14 and earlier, `--dry-run` was
+  only honoured together with `--smart` or `--split`; a plain `commit --dry-run` (with or without
+  `-m`, also with `-a`, `--amend` or `--allow-empty`) ran the hooks and created or amended the
+  commit as if the flag were absent, and with `-a` also staged the changes. It now commits
+  nothing and changes nothing, as in Git: it lists what would be committed in the layout of
+  `git status` (with `--amend`, compared with the parent of the commit it would replace), runs no
+  hooks and no editor, leaves the index alone even with `-a`, records nothing in the journal, and
+  exits 0 when there is something to commit and 1 when there is not. If you used
+  `commit --dry-run` before, check `veyra op log`: each such run is there as a normal commit and
+  can be undone with `veyra undo`.
+- **Fixed:** `veyra push --dry-run` sent nothing but still wrote a journal entry claiming refs
+  were updated (for example "push to origin: 1 ref(s) updated"). A dry-run push now leaves no
+  journal entry.
+
 ## 1.3.14
 
 - **Fixed:** several spellings of options Veyra already supports were rejected as unexpected

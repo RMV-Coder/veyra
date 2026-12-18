@@ -196,7 +196,7 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     }
 
     let options = PushOptions { force_with_lease: args.force_with_lease, dry_run: args.dry_run };
-    let outcome = journal(ctx, &repo, "push", false, || {
+    let run = || {
         // pre-push hook: `<remote> <url>`, stdin lines `<local ref> <local sha> <remote ref> <remote sha>`.
         let mut pre_push = |url: &str, plan: &[veyra_core::push::RefResult]| -> Result<()> {
             let null = veyra_core::ObjectId::null(repo.object_hash());
@@ -216,7 +216,9 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
         let o = repo.push(&remote_name, &specs, &options, &mut pre_push)?;
         let accepted = o.results.iter().filter(|r| r.is_success() && r.status != RefStatus::UpToDate).count();
         Ok((o, format!("push to {remote_name}: {accepted} ref(s) updated")))
-    })?;
+    };
+    // A dry run changes nothing, so it leaves no journal entry (one would claim refs were updated).
+    let outcome = if args.dry_run { run()?.0 } else { journal(ctx, &repo, "push", false, run)? };
 
     if ctx.json {
         ui::json(&json!({

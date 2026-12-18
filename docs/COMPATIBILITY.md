@@ -33,6 +33,13 @@ and what is not supported yet.
   supports through both tools and compares the results: `commit -q` / `--quiet` (no summary on
   stdout, same commit), `commit -n` / `--no-verify`, `notes add/append --message`, `stash -k`,
   `grep --name-only`, `worktree add -d` and `ls-remote -t` / `-b` / `--branches` / `--heads`.
+* **Dry runs.** The suite builds the same repository twice and runs `git commit --dry-run` in one
+  and `veyra commit --dry-run` in the other (with and without `-m`, `-a`, `--amend`,
+  `--allow-empty`, a failing `pre-commit` hook, nothing staged, an unborn branch, and a merge with
+  and without unresolved conflicts). Neither may change HEAD, refs, the index, the working tree,
+  the config or Veyra's journal; the exit codes must agree, and so must the listed sections and
+  paths. `push --dry-run` / `-n` (plain, `-u`, `--tags`, `--delete`, `--force`) is checked the
+  same way against `git push --dry-run`, including the remote's refs.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

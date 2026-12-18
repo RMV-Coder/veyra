@@ -484,6 +484,36 @@ impl Repo {
         Ok(Snapshot { tree, flat, skipped, changed_vs_index: changed })
     }
 
+    /// What `commit -a` would record, without touching the index: the index's entries with every
+    /// tracked file's working-tree change (modification, deletion, conflict) applied. The changed
+    /// files' blobs are written to the object database, as `git commit -a --dry-run` also does.
+    pub fn flat_index_with_tracked_changes(&self) -> Result<FlatTree> {
+        let changes = self.worktree_changes()?;
+        let index = self.load_index()?;
+        let mut flat = flat::flat_from_index_state(&index);
+        for path in &changes.deleted {
+            flat.remove(path);
+        }
+        if changes.modified.is_empty() && changes.conflicted.is_empty() {
+            return Ok(flat);
+        }
+        let (mut pipeline, _) = self.git.filter_pipeline(None)?;
+        let mut batch = crate::objects::BlobBatch::new(self);
+        for path in changes.modified.iter().chain(&changes.conflicted) {
+            let previous = flat.get(path).map(|e| e.kind);
+            match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
+                Some((entry, _)) => {
+                    flat.insert(path.clone(), entry);
+                }
+                None => {
+                    flat.remove(path);
+                }
+            }
+        }
+        batch.finish()?;
+        Ok(flat)
+    }
+
     /// Read a worktree file and convert it to its git-internal form (clean filter) without
     /// writing it to the object database. Used for diffs.
     pub fn read_worktree_as_git(&self, path: &BStr) -> Result<Option<Vec<u8>>> {

@@ -390,12 +390,124 @@ pub(crate) fn rebase_message_editor(repo: &Repo) -> impl FnMut(&str) -> Result<S
     move |template: &str| edit_message(repo, template)
 }
 
+/// `commit --dry-run`: list what the commit would contain, in the layout of `git status`, and
+/// change nothing — no commit, no index update (not even for `-a`), no hooks, no editor, no
+/// journal entry. Like Git, exits 1 when there is nothing to commit.
+fn commit_dry_run(ctx: &Ctx, args: &CommitArgs) -> Result<()> {
+    let repo = ctx.repo()?;
+    let head = repo.head_state()?;
+    let merging = repo.merge_head()?.is_some();
+    if args.amend && (merging || repo.pick_in_progress()?.is_some()) {
+        bail!("you are in the middle of a merge, cherry-pick or revert; cannot amend");
+    }
+    // The commit the new one is compared with: HEAD, or for --amend the parent of the commit it replaces.
+    let base_commit = match head.commit() {
+        Some(id) if args.amend => repo.commit_info(id)?.parents.first().copied(),
+        None if args.amend => bail!("nothing to amend: the current branch has no commits yet"),
+        id => id,
+    };
+    let base = match base_commit {
+        Some(id) => repo.flat_from_tree(repo.commit_tree_id(id)?)?,
+        None => Default::default(),
+    };
+    let w = repo.worktree_changes()?;
+    let no_paths = Vec::new();
+    let (candidate, conflicted) = if args.all {
+        // `-a` stages tracked changes and resolves conflicts; here only in memory.
+        (repo.flat_index_with_tracked_changes()?, &no_paths)
+    } else {
+        (repo.flat_index()?, &w.conflicted)
+    };
+    let unmerged: BTreeSet<_> = conflicted.iter().collect();
+    let staged: Vec<_> =
+        veyra_core::flat::diff(&base, &candidate).into_iter().filter(|c| !unmerged.contains(&c.path)).collect();
+    let mut unstaged: Vec<_> = if args.all {
+        Vec::new()
+    } else {
+        w.modified
+            .iter()
+            .map(|p| ("modified:", p))
+            .chain(w.deleted.iter().map(|p| ("deleted:", p)))
+            .filter(|(_, p)| !unmerged.contains(p))
+            .collect()
+    };
+    unstaged.sort_by(|a, b| a.1.cmp(b.1));
+    // Git's rule: a staged change, or a merge with every conflict resolved, is something to commit.
+    let committable = !staged.is_empty() || (merging && conflicted.is_empty());
+
+    match &head {
+        HeadState::Detached(id) => anstream::println!("HEAD detached at {}", veyra_core::short(id)),
+        _ => anstream::println!("On branch {}", head.branch_short().unwrap_or("?")),
+    }
+    if base_commit.is_none() {
+        anstream::println!("\nInitial commit\n");
+    }
+    if merging && conflicted.is_empty() {
+        anstream::println!(
+            "All conflicts fixed but you are still merging.\n  (use `veyra commit` to conclude the merge)\n"
+        );
+    } else if merging {
+        anstream::println!(
+            "You have unmerged paths.\n  (fix conflicts, `veyra add` them, then `veyra commit`; or `veyra merge --abort`)\n"
+        );
+    }
+    if !staged.is_empty() {
+        anstream::println!("Changes to be committed:\n  (use \"veyra unstage <file>...\" to unstage)");
+        for c in &staged {
+            anstream::println!("\t{}", ui::green(&format!("{:<12}{}", format!("{}:", status_letter(c)), c.path)));
+        }
+        anstream::println!();
+    }
+    if !conflicted.is_empty() {
+        anstream::println!("Unmerged paths:\n  (use \"veyra add <file>...\" to mark resolution)");
+        for p in conflicted {
+            anstream::println!("\t{}", ui::red(&format!("both modified:   {p}")));
+        }
+        anstream::println!();
+    }
+    if !unstaged.is_empty() {
+        anstream::println!(
+            "Changes not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard — recoverable with `veyra undo`)"
+        );
+        for (what, p) in &unstaged {
+            anstream::println!("\t{}", ui::red(&format!("{what:<12}{p}")));
+        }
+        anstream::println!();
+    }
+    if !w.untracked.is_empty() {
+        anstream::println!("Untracked files:\n  (use \"veyra add <file>...\" to include in what will be committed)");
+        for p in &w.untracked {
+            anstream::println!("\t{}", ui::red(&p.to_string()));
+        }
+        anstream::println!();
+    }
+    if committable {
+        return Ok(());
+    }
+    if staged.is_empty() {
+        anstream::println!(
+            "{}",
+            if !unstaged.is_empty() || !conflicted.is_empty() {
+                "no changes added to commit (use \"veyra add\" and/or \"veyra commit -a\")"
+            } else if !w.untracked.is_empty() {
+                "nothing added to commit but untracked files present (use \"veyra add\" to track)"
+            } else {
+                "nothing to commit, working tree clean"
+            }
+        );
+    }
+    Err(crate::Reported.into())
+}
+
 pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if args.split {
         return super::ai::split_commit(ctx, args);
     }
     if args.smart && args.dry_run {
         return super::ai::smart_commit(ctx, args);
+    }
+    if args.dry_run {
+        return commit_dry_run(ctx, &args);
     }
     let repo = ctx.repo()?;
     repo.require_identity()?;

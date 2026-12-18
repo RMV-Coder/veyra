@@ -991,6 +991,238 @@ fn commit_all_restores_the_index_when_a_hook_fails() {
     );
 }
 
+/// Everything a dry run must leave alone: HEAD, refs, the index (with stages), the working tree
+/// (every file and its content), the repository config, merge state, and Veyra's own journal and
+/// checkpoints under `.git/veyra`.
+fn repo_state(env: &Env) -> String {
+    fn files(root: &std::path::Path, dir: &std::path::Path, skip_git: bool, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
+            if skip_git && path.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                files(root, &path, skip_git, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push(format!("{rel}: {:?}", std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = vec![
+        format!("HEAD {}", std::fs::read_to_string(env.repo.join(".git/HEAD")).unwrap().trim()),
+        env.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+        env.git(&["ls-files", "--stage"]),
+        std::fs::read_to_string(env.repo.join(".git/config")).unwrap(),
+        format!("MERGE_HEAD {:?}", std::fs::read_to_string(env.repo.join(".git/MERGE_HEAD")).ok()),
+    ];
+    let mut worktree = Vec::new();
+    files(&env.repo, &env.repo, true, &mut worktree);
+    out.push(worktree.join("\n"));
+    let mut veyra = Vec::new();
+    let veyra_dir = env.repo.join(".git").join("veyra");
+    files(&veyra_dir, &veyra_dir, false, &mut veyra);
+    out.push(veyra.join("\n"));
+    out.join("\n---\n")
+}
+
+/// Exit code and stdout of `program args` in the env's repository.
+fn run_in(env: &Env, program: &str, args: &[&str]) -> (i32, String) {
+    let mut cmd = if program == "git" { Command::new("git") } else { Command::cargo_bin("veyra").unwrap() };
+    env.apply(&mut cmd);
+    // A dry run never asks for a message: an editor that fails would make the commit fail.
+    cmd.env("GIT_EDITOR", "false").env("VISUAL", "false").env("EDITOR", "false");
+    let out = cmd.current_dir(&env.repo).args(args).output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The parts of a status-style listing that must agree with git: section headings and entries.
+fn listing(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| {
+            l.starts_with('\t')
+                || matches!(
+                    *l,
+                    "Changes to be committed:"
+                        | "Changes not staged for commit:"
+                        | "Untracked files:"
+                        | "Unmerged paths:"
+                )
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Build the same repository twice (with git), run `git commit <args>` in one and
+/// `veyra commit <args>` in the other, and check that neither changed anything, that the exit
+/// codes agree, and that both list the same paths in the same sections.
+fn commit_dry_run_matches_git(setup: impl Fn(&Env), args: &[&str], expected_exit: i32) {
+    let (git_env, veyra_env) = (Env::new(), Env::new());
+    setup(&git_env);
+    setup(&veyra_env);
+    let mut full = vec!["commit"];
+    full.extend_from_slice(args);
+
+    let before = repo_state(&git_env);
+    let (git_code, git_out) = run_in(&git_env, "git", &full);
+    assert_eq!(repo_state(&git_env), before, "git {full:?} changed the repository");
+    assert_eq!(git_code, expected_exit, "git {full:?}:\n{git_out}");
+
+    let before = repo_state(&veyra_env);
+    let (code, out) = run_in(&veyra_env, "veyra", &full);
+    assert_eq!(repo_state(&veyra_env), before, "veyra {full:?} changed the repository:\n{out}");
+    assert_eq!(code, git_code, "veyra {full:?} exit code:\n{out}");
+    assert_eq!(listing(&out), listing(&git_out), "veyra {full:?} listing:\n{out}\ngit:\n{git_out}");
+    veyra_env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+fn base_commit(env: &Env) {
+    env.write("a.txt", "a\n");
+    env.git(&["add", "a.txt"]);
+    env.git(&["commit", "-qm", "c1"]);
+}
+
+#[test]
+fn commit_dry_run_with_staged_changes_commits_nothing() {
+    require_git!();
+    let staged = |env: &Env| {
+        base_commit(env);
+        env.write("z.txt", "z\n");
+        env.git(&["add", "z.txt"]);
+        env.write("u.txt", "untracked\n");
+    };
+    commit_dry_run_matches_git(staged, &["--dry-run", "-m", "dry"], 0);
+    // Without -m: no editor is started, and still nothing is committed.
+    commit_dry_run_matches_git(staged, &["--dry-run"], 0);
+    // A failing pre-commit hook doesn't run in a dry run, like git.
+    commit_dry_run_matches_git(
+        |env: &Env| {
+            staged(env);
+            install_hook(env, "pre-commit", "echo ran > hook-ran\nexit 1");
+        },
+        &["--dry-run", "-m", "dry"],
+        0,
+    );
+}
+
+#[test]
+fn commit_dry_run_with_nothing_staged_exits_1() {
+    require_git!();
+    commit_dry_run_matches_git(base_commit, &["--dry-run", "-m", "dry"], 1);
+    commit_dry_run_matches_git(base_commit, &["--dry-run", "--allow-empty", "-m", "dry"], 1);
+    let dirty = |env: &Env| {
+        base_commit(env);
+        env.write("a.txt", "changed\n");
+        env.write("u.txt", "untracked\n");
+    };
+    commit_dry_run_matches_git(dirty, &["--dry-run", "-m", "dry"], 1);
+    // An unborn branch with nothing staged.
+    commit_dry_run_matches_git(|env: &Env| env.write("u.txt", "untracked\n"), &["--dry-run", "-m", "dry"], 1);
+}
+
+#[test]
+fn commit_all_dry_run_leaves_the_index_alone() {
+    require_git!();
+    let dirty = |env: &Env| {
+        base_commit(env);
+        env.write("b.txt", "b\n");
+        env.git(&["add", "b.txt"]);
+        env.git(&["commit", "-qm", "c2"]);
+        env.write("a.txt", "staged\n");
+        env.git(&["add", "a.txt"]);
+        env.write("a.txt", "worktree\n");
+        std::fs::remove_file(env.repo.join("b.txt")).unwrap();
+        env.write("n.txt", "new\n");
+        env.git(&["add", "n.txt"]);
+        std::fs::remove_file(env.repo.join("n.txt")).unwrap();
+        env.write("u.txt", "untracked\n");
+    };
+    commit_dry_run_matches_git(dirty, &["--dry-run", "-a", "-m", "dry"], 0);
+    commit_dry_run_matches_git(dirty, &["--dry-run", "-m", "dry"], 0);
+    // Staged, then changed back in the working tree: `-a` would commit nothing.
+    let reverted = |env: &Env| {
+        base_commit(env);
+        env.write("a.txt", "staged\n");
+        env.git(&["add", "a.txt"]);
+        env.write("a.txt", "a\n");
+    };
+    commit_dry_run_matches_git(reverted, &["--dry-run", "-a", "-m", "dry"], 1);
+}
+
+#[test]
+fn commit_amend_dry_run_compares_with_the_parent() {
+    require_git!();
+    let two = |env: &Env| {
+        base_commit(env);
+        env.write("b.txt", "b\n");
+        env.git(&["add", "b.txt"]);
+        env.git(&["commit", "-qm", "c2"]);
+    };
+    commit_dry_run_matches_git(two, &["--amend", "--dry-run", "-m", "dry"], 0);
+    commit_dry_run_matches_git(base_commit, &["--amend", "--dry-run", "-m", "dry"], 0);
+    let empty_last = |env: &Env| {
+        base_commit(env);
+        env.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    };
+    commit_dry_run_matches_git(empty_last, &["--amend", "--dry-run", "-m", "dry"], 1);
+}
+
+#[test]
+fn commit_dry_run_during_a_merge() {
+    require_git!();
+    let conflicted = |env: &Env| {
+        base_commit(env);
+        env.git(&["switch", "-qc", "other"]);
+        env.write("a.txt", "theirs\n");
+        env.git(&["commit", "-qam", "theirs"]);
+        env.git(&["switch", "-q", "main"]);
+        env.write("a.txt", "ours\n");
+        env.git(&["commit", "-qam", "ours"]);
+        let mut cmd = Command::new("git");
+        env.apply(&mut cmd);
+        assert!(!cmd.current_dir(&env.repo).args(["merge", "-q", "other"]).output().unwrap().status.success());
+    };
+    commit_dry_run_matches_git(conflicted, &["--dry-run", "-m", "dry"], 1);
+    commit_dry_run_matches_git(conflicted, &["--dry-run", "-a", "-m", "dry"], 0);
+    // Git counts a staged change as something to commit even while another path is unmerged.
+    let conflicted_and_staged = |env: &Env| {
+        conflicted(env);
+        env.write("s.txt", "s\n");
+        env.git(&["add", "s.txt"]);
+    };
+    commit_dry_run_matches_git(conflicted_and_staged, &["--dry-run", "-m", "dry"], 0);
+}
+
+#[test]
+fn push_dry_run_changes_nothing_and_journals_nothing() {
+    require_git!();
+    let env = Env::new();
+    let bare = bare_origin(&env);
+    env.commit_file("a.txt", "a\n", "c1");
+    env.ok(&["push", "-u"]);
+    env.commit_file("a.txt", "b\n", "c2");
+    env.ok(&["tag", "v1"]);
+    env.ok(&["branch", "topic"]);
+    let remote = || git_in(&env, &bare, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+    for args in [
+        &["push", "--dry-run"][..],
+        &["push", "-n", "-u", "origin", "topic"],
+        &["push", "--dry-run", "--tags"],
+        &["push", "--dry-run", "--delete", "origin", "main"],
+        &["push", "--dry-run", "--force", "origin", "topic:main"],
+    ] {
+        let (before, remote_before) = (repo_state(&env), remote());
+        let (git_code, _) = run_in(&env, "git", args);
+        assert_eq!((repo_state(&env), remote()), (before.clone(), remote_before.clone()), "git {args:?}");
+        let (code, out) = run_in(&env, "veyra", args);
+        assert_eq!(remote(), remote_before, "veyra {args:?} changed the remote:\n{out}");
+        assert_eq!(repo_state(&env), before, "veyra {args:?} changed the repository or journal:\n{out}");
+        assert_eq!(code, git_code, "veyra {args:?}:\n{out}");
+    }
+}
+
 #[test]
 fn pre_push_hook_sees_the_updates_and_can_block() {
     require_git!();

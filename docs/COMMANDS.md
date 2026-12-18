@@ -40,6 +40,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported |
 | `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
+| `git commit --dry-run [-a] [--amend]` | `veyra commit --dry-run …` | ✅ | Commits nothing and changes nothing (not the index, even with `-a`; no hooks, no editor, no journal entry). Lists what would be committed in `git status` layout, compared with HEAD (with `--amend`, with HEAD's parent), and exits 0 if there is something to commit, 1 if not, as in Git. Renames show as a deletion plus an addition, and untracked directories are listed file by file. |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
 | — | `veyra commit --assisted-by "<tool>"` | ✅ | Adds `Assisted-by:`. Provenance is declared, never guessed. |
 | — | `veyra commit --intent <id>` | ✅ | Adds `Intent:` |
@@ -136,7 +137,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git remote [-v]`, `add`, `remove` | `veyra remote …` | ✅ | |
 | `git fetch [remote]` | `veyra fetch [--depth N] [--unshallow]` | ✅ | In a partial clone, fetches keep the filter |
 | `git pull [--ff-only]` | `veyra pull` | ✅ | Fetch + fast-forward or merge |
-| `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u`, `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease`, `--dry-run`, `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). |
+| `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u`, `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease`, `--dry-run` / `-n` (sends nothing, sets no upstream, leaves no journal entry), `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). |
 | `git ls-remote [-b \| --branches \| --heads] [-t \| --tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
 | — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved. Refuses with uncommitted changes. Pushes only with `--push`. |
 

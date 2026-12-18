@@ -856,7 +856,8 @@ pub struct CommitArgs {
     /// Let the configured AI propose splitting the staged change (by file or by hunk) into several commits.
     #[arg(long, conflicts_with_all = ["message", "file", "amend"])]
     pub split: bool,
-    /// With --smart/--split: show what would be sent to the AI, send nothing.
+    /// Show what would be committed, like `git status`, and commit nothing (exit 1 if nothing
+    /// would be). With --smart/--split: show what would be sent to the AI, send nothing.
     #[arg(long)]
     pub dry_run: bool,
 }
