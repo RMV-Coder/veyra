@@ -23,9 +23,11 @@ and what is not supported yet.
 * **Message files for tag, notes and merge.** The suite runs `tag -F`, `notes add/append -F` and
   `merge -F` (file, `--file`, `-F -`) through Git and Veyra and compares the tag type and stored
   messages byte for byte, including `-m` and `-F` together (paragraphs in command-line order for
-  notes and merge, refused for tag). Two deliberate differences: `veyra merge -F -` reads
-  standard input (Git reads a file named `-`), and an empty `merge -F` message is refused before
-  merging (Git stops with the merge in progress).
+  notes and merge, refused for tag). The same goes for `-m`, repeated or not, on all three:
+  `#` lines (dropped for tags, kept for notes and merge), trailing whitespace, blank lines and
+  empty `-m` values, with an empty note adding no note. Two deliberate differences:
+  `veyra merge -F -` reads standard input (Git reads a file named `-`), and an empty merge
+  message (`-m` or `-F`) is refused before merging (Git stops with the merge in progress).
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

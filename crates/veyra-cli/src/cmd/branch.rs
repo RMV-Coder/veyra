@@ -517,24 +517,21 @@ pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: V
 
 pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    // `-F <file>` (or `-F -`, standard input) gives the message, cleaned like git's default
-    // `--cleanup=strip` for tags; like -m, it makes an annotated tag.
-    let from_file = match (&args.command, &args.file) {
-        (None, Some(file)) if !args.delete => {
-            Some(veyra_core::commit::clean_message(&super::read_message_file(file)?, true))
-        }
-        _ => None,
-    };
-    let (name, target, message, delete) = match args.command {
+    // `-m` (repeatable, one paragraph each) or `-F <file>` (`-F -` reads standard input) gives
+    // the message, cleaned like git's default `--cleanup=strip` for tags; either makes an
+    // annotated tag.
+    let (name, target, given, delete) = match args.command {
         Some(TagCommand::List) => (None, None, None, false),
-        Some(TagCommand::Create { name, target, message }) => (Some(name), target, message, false),
+        Some(TagCommand::Create { name, target, message }) => {
+            let parts = crate::cli::message_parts(&["tag", "create"], message, Vec::new());
+            (Some(name), target, super::message_from_parts(parts, true)?, false)
+        }
         Some(TagCommand::Delete { name }) => (Some(name), None, None, true),
-        None => (
-            args.name,
-            args.target,
-            args.message.or((args.annotate || from_file.is_some()).then(String::new)),
-            args.delete,
-        ),
+        None if args.delete => (args.name, None, None, true),
+        None => {
+            let parts = crate::cli::message_parts(&["tag"], args.message, args.file.into_iter().collect());
+            (args.name, args.target, super::message_from_parts(parts, true)?, false)
+        }
     };
     let Some(name) = name else {
         let tags = repo.tags()?;
@@ -562,8 +559,8 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
     let target_id = repo.rev_parse_commit(target.as_deref().unwrap_or("HEAD"))?;
     let exists = repo.ref_target(&full)?;
     let sign = args.sign || repo.config_bool("tag.gpgSign").unwrap_or(false);
-    // A signed tag is always annotated.
-    let message = if sign && message.is_none() { Some(String::new()) } else { message };
+    // Without -m / -F, `-a` (or signing; a signed tag is always annotated) uses the tag's name.
+    let message = given.or_else(|| (args.annotate || sign).then(|| format!("{name}\n")));
     if exists.is_some() && !args.force {
         bail!("tag '{name}' already exists (use --force to move it)");
     }
@@ -571,12 +568,7 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
         match &message {
             Some(msg) => {
                 repo.require_identity()?;
-                let msg = match &from_file {
-                    Some(text) => text.clone(),
-                    None if msg.is_empty() => format!("{name}\n"),
-                    None => veyra_core::commit::clean_message(msg, false),
-                };
-                repo.create_tag(&name, target_id, &msg, sign, exists.is_some())?;
+                repo.create_tag(&name, target_id, msg, sign, exists.is_some())?;
             }
             None => repo.set_ref(&full, target_id, if exists.is_some() { None } else { Some(None) }, "tag")?,
         }

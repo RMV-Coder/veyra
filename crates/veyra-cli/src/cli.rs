@@ -35,8 +35,13 @@ pub fn message_parts(path: &[&str], messages: Vec<String>, files: Vec<std::path:
     for name in path {
         sub = sub.and_then(|m| m.subcommand_matches(name));
     }
-    let indices =
-        |id: &str| -> Vec<usize> { sub.and_then(|m| m.indices_of(id)).map(|i| i.collect()).unwrap_or_default() };
+    // Only ids the command line matched: a subcommand may have no `-F` at all (`tag create`).
+    let indices = |id: &str| -> Vec<usize> {
+        sub.filter(|m| m.ids().any(|i| i.as_str() == id))
+            .and_then(|m| m.indices_of(id))
+            .map(|i| i.collect())
+            .unwrap_or_default()
+    };
     let (mi, fi) = (indices("message"), indices("file"));
     let mut parts: Vec<(usize, MessagePart)> = Vec::new();
     // Without matches (or if they disagree), keep -m before -F.
@@ -258,8 +263,9 @@ pub enum Command {
         ff_only: bool,
         #[arg(long)]
         no_ff: bool,
+        /// The merge commit's message; several `-m` / `-F` become paragraphs in command-line order.
         #[arg(short, long)]
-        message: Option<String>,
+        message: Vec<String>,
         /// Read the merge commit's message from a file (`-` reads standard input); several
         /// `-m` / `-F` become paragraphs in command-line order.
         #[arg(short = 'F', long, value_name = "FILE")]
@@ -1098,8 +1104,9 @@ pub struct TagArgs {
     pub target: Option<String>,
     #[arg(short = 'a', long)]
     pub annotate: bool,
+    /// The message (makes an annotated tag); several `-m` become paragraphs.
     #[arg(short, long)]
-    pub message: Option<String>,
+    pub message: Vec<String>,
     /// Read the message from a file (`-` reads standard input); makes an annotated tag.
     #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "message", overrides_with = "file")]
     pub file: Option<std::path::PathBuf>,
@@ -1118,8 +1125,9 @@ pub enum TagCommand {
     Create {
         name: String,
         target: Option<String>,
+        /// The message (makes an annotated tag); several `-m` become paragraphs.
         #[arg(short, long)]
-        message: Option<String>,
+        message: Vec<String>,
     },
     Delete {
         name: String,

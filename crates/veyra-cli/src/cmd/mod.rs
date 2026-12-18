@@ -33,22 +33,32 @@ pub fn read_message_file(file: &std::path::Path) -> Result<String> {
     }
 }
 
-/// The paragraphs of a message given as `-m` / `-F` options: `-m` text as given, each file read
-/// and cleaned of surplus whitespace (files that are empty after that add nothing, as in git).
+/// The paragraphs of a message given as `-m` / `-F` options, in command-line order: each `-m`
+/// text and each file read is cleaned of surplus whitespace the same way, and one that is empty
+/// after that adds nothing, as in git.
 pub fn message_paragraphs(parts: Vec<crate::cli::MessagePart>) -> Result<Vec<String>> {
     let mut paragraphs = Vec::new();
     for part in parts {
-        match part {
-            crate::cli::MessagePart::Text(text) => paragraphs.push(text),
-            crate::cli::MessagePart::File(file) => {
-                let text = veyra_core::commit::clean_message(&read_message_file(&file)?, false);
-                if !text.is_empty() {
-                    paragraphs.push(text.trim_end_matches('\n').to_owned());
-                }
-            }
+        let raw = match part {
+            crate::cli::MessagePart::Text(text) => text,
+            crate::cli::MessagePart::File(file) => read_message_file(&file)?,
+        };
+        let text = veyra_core::commit::clean_message(&raw, false);
+        if !text.is_empty() {
+            paragraphs.push(text.trim_end_matches('\n').to_owned());
         }
     }
     Ok(paragraphs)
+}
+
+/// The message given as `-m` / `-F` options, joined into paragraphs and cleaned like git
+/// (`strip_comments` also drops `#` lines, as git does for tags). `None` if none was given.
+pub fn message_from_parts(parts: Vec<crate::cli::MessagePart>, strip_comments: bool) -> Result<Option<String>> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let text = message_paragraphs(parts)?.join("\n\n");
+    Ok(Some(veyra_core::commit::clean_message(&text, strip_comments)))
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
@@ -100,17 +110,11 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             continue_,
             assist,
         } => {
-            let message = if file.is_empty() {
-                message
-            } else {
-                // Like git, every -m and -F is a paragraph, in command-line order.
-                let parts = crate::cli::message_parts(&["merge"], message.into_iter().collect(), file);
-                let text = message_paragraphs(parts)?.join("\n\n");
-                if veyra_core::commit::clean_message(&text, false).is_empty() {
-                    anyhow::bail!("empty merge message; nothing merged");
-                }
-                Some(text)
-            };
+            // Like git, every -m and -F is a paragraph, in command-line order.
+            let message = message_from_parts(crate::cli::message_parts(&["merge"], message, file), false)?;
+            if message.as_deref() == Some("") {
+                anyhow::bail!("empty merge message; nothing merged");
+            }
             let options = branch::merge_options(strategy.as_deref(), &strategy_option, ff_only, no_ff, message)?;
             branch::merge(ctx, revisions, options, abort, continue_, assist)
         }

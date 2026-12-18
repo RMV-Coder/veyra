@@ -3460,3 +3460,126 @@ fn merge_file_option_matches_git() {
     assert_eq!(env.git(&["rev-parse", "HEAD"]), before);
     env.assert_git_clean_and_valid();
 }
+
+// ------------------------------------------------------------------------------------------
+// `-m <text>` on tag, notes and merge: the same clean-up as a message file, and repeated `-m`
+// (one paragraph each), checked against git.
+
+#[test]
+fn tag_message_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+
+    // Git cleans a tag's -m text like a message file: `#` lines go, trailing whitespace and
+    // surplus blank lines too. Repeated -m become paragraphs; an empty -m adds nothing.
+    let cases: [&[&str]; 8] = [
+        &["-m", "# c"],
+        &["-m", "a  "],
+        &["-m", MESSY_MESSAGE],
+        &["-m", ""],
+        &["-m", "x", "-m", "y"],
+        &["-m", "  a  ", "-m", "", "-m", "# c", "-m", "b\n\n\n"],
+        &["-a", "-m", "x", "--message", "y"],
+        &["-m", "# only", "-m", "  "],
+    ];
+    for (i, flags) in cases.iter().enumerate() {
+        let (g, v) = (format!("g{i}"), format!("v{i}"));
+        let mut git_args = vec!["tag", g.as_str()];
+        git_args.extend_from_slice(flags);
+        let mut veyra_args = vec!["tag", v.as_str()];
+        veyra_args.extend_from_slice(flags);
+        run_with_stdin(&env, false, &git_args, "").success();
+        run_with_stdin(&env, true, &veyra_args, "").success();
+        assert_eq!(env.git(&["cat-file", "-t", &v]), "tag\n", "case {i}: veyra made an annotated tag");
+        assert_eq!(object_message(&env, "tag", &v), object_message(&env, "tag", &g), "case {i} ({flags:?})");
+    }
+    // `tag create` takes repeated -m the same way.
+    env.ok(&["tag", "create", "vc", "-m", "x  ", "-m", "# c", "-m", "y"]);
+    env.git(&["tag", "gc", "-m", "x  ", "-m", "# c", "-m", "y"]);
+    assert_eq!(object_message(&env, "tag", "vc"), object_message(&env, "tag", "gc"));
+    // -m together with -F is still refused.
+    let file = outside_file(&env, "msg.txt", "from file\n");
+    run_with_stdin(&env, true, &["tag", "vx", "-m", "x", "-m", "y", "-F", &file], "").failure();
+    assert_eq!(env.git(&["tag", "--list", "vx"]), "");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn notes_message_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    // `notes list` names the note blob, so equal lists mean equal notes (or no note in both).
+    let list = |r: &str| env.git(&["notes", "--ref", r, "list"]);
+
+    // Git trims each -m like a message file but keeps `#` lines in notes.
+    let steps: [&[&str]; 9] = [
+        &["add", "-m", "a  "],
+        &["add", "-f", "-m", "# c", "-m", "x  ", "-m", MESSY_MESSAGE],
+        &["append", "-m", "p", "-m", "", "-m", "q  "],
+        &["append", "-m", "  "],
+        &["add", "-f", "-m", "\n\n  lead\n\n\n"],
+        &["append", "-m", "\n\nmore\t\n\n"],
+        &["add", "-f", "-m", ""],
+        &["append", "-m", " \n "],
+        &["add", "-m", "back"],
+    ];
+    for (i, args) in steps.iter().enumerate() {
+        let mut git_args = vec!["notes", "--ref", "g"];
+        git_args.extend_from_slice(args);
+        let mut veyra_args = vec!["notes", "--ref", "v"];
+        veyra_args.extend_from_slice(args);
+        run_with_stdin(&env, false, &git_args, "").success();
+        run_with_stdin(&env, true, &veyra_args, "").success();
+        assert_eq!(list("v"), list("g"), "step {i} ({args:?})");
+    }
+    assert_eq!(env.git(&["notes", "--ref", "v", "show"]), "back\n");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn merge_message_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    env.ok(&["switch", "-c", "side"]);
+    env.commit_file("s.txt", "s\n", "side");
+    env.ok(&["switch", "main"]);
+    env.commit_file("b.txt", "b\n", "c2");
+    let file = outside_file(&env, "msg.txt", MESSY_MESSAGE);
+
+    // Repeated -m become paragraphs; merge keeps `#` lines given with -m, like commit -m.
+    let cases: [&[&str]; 5] = [
+        &["-m", "x", "-m", "y"],
+        &["-m", "# c", "-m", "x  ", "-m", "\n\ny\n\n\n"],
+        &["-m", MESSY_MESSAGE],
+        &["-m", "a", "-F", &file, "-m", "b", "-m", ""],
+        &["--message", "x", "--message=y"],
+    ];
+    for (i, flags) in cases.iter().enumerate() {
+        let (g, v) = (format!("g{i}"), format!("v{i}"));
+        env.git(&["switch", "-q", "-c", &g, "main"]);
+        let mut args = vec!["merge", "--no-ff"];
+        args.extend_from_slice(flags);
+        args.push("side");
+        env.git(&args);
+        env.git(&["switch", "-q", "-c", &v, "main"]);
+        env.ok(&args);
+        assert_eq!(env.git(&["rev-list", "--parents", "-n1", &v]).split_whitespace().count(), 3, "case {i}");
+        assert_eq!(object_message(&env, "commit", &v), object_message(&env, "commit", &g), "case {i} ({flags:?})");
+    }
+
+    // A message that is empty after clean-up is refused before anything changes (git refuses
+    // too, but only after merging, leaving the merge in progress).
+    for flags in [&["-m", ""][..], &["-m", "  \n", "-m", ""]] {
+        env.git(&["switch", "-q", "-C", "ve", "main"]);
+        let before = env.git(&["rev-parse", "HEAD"]);
+        let mut args = vec!["merge", "--no-ff"];
+        args.extend_from_slice(flags);
+        args.push("side");
+        run_with_stdin(&env, true, &args, "").failure().stderr(predicate::str::contains("empty"));
+        assert_eq!(env.git(&["rev-parse", "HEAD"]), before, "{flags:?}");
+    }
+    env.assert_git_clean_and_valid();
+}

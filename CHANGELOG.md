@@ -3,6 +3,20 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.12
+
+- **Fixed:** `-m` on `veyra tag`, `notes add`, `notes append` and `merge` now gives the message
+  Git stores for the same arguments, byte for byte, with the same clean-up as `-F`. Stored
+  messages change in these cases: a tag's `-m` text loses its `#` lines (as `tag -F` already
+  did), and `tag -m ''` makes a tag with an empty message instead of one holding the tag's name;
+  a note's `-m` text loses trailing whitespace, leading and trailing blank lines and runs of
+  blank lines (`#` lines stay, as in Git); a note whose `-m` text is empty after that adds no
+  note (`notes add -f` removes the old one, `notes append` leaves it alone) instead of storing a
+  blank note. `merge -m` and `tag -m` (also `tag create -m`) can now be repeated, as in Git, each
+  `-m` becoming a paragraph; they used to be a usage error. An empty `merge -m` message is
+  refused before anything changes, like an empty `merge -F`, instead of making a merge commit
+  with an empty message. `commit -m` already matched Git and is unchanged.
+
 ## 1.3.11
 
 - **Fixed:** `veyra commit -m <text> -F <file>` (also `-F -`, `--file`, and with `--amend`)
