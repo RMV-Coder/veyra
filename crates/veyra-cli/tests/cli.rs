@@ -3229,9 +3229,7 @@ fn commit_refuses_message_and_file_together_like_git() {
             let assert = run_with_stdin(env, is_veyra, &args, "from stdin\n").failure();
             if is_veyra {
                 // A usage error (exit 2) that names both options.
-                assert
-                    .code(2)
-                    .stderr(predicate::str::contains("--message").and(predicate::str::contains("--file")));
+                assert.code(2).stderr(predicate::str::contains("--message").and(predicate::str::contains("--file")));
             }
             assert_eq!(env.git(&["rev-parse", "HEAD"]), before, "{case:?} made a commit (veyra: {is_veyra})");
             assert_eq!(env.git(&["status", "--porcelain"]), status, "{case:?} changed the index");
