@@ -3110,6 +3110,93 @@ fn discard_points_to_staged_changes_and_commit_messages_drop_a_bom() {
     assert_eq!(env.read("a.txt").as_deref(), Some("a\n"));
 }
 
+/// A `git` command in `env`'s repository, for feeding stdin.
+fn git_cmd(env: &Env, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    env.apply(&mut cmd);
+    cmd.current_dir(&env.repo).args(args);
+    cmd
+}
+
+/// The raw message bytes of HEAD, as stored in the commit object.
+fn head_message_in(env: &Env, dir: &std::path::Path) -> String {
+    let raw = git_in(env, dir, &["cat-file", "commit", "HEAD"]);
+    raw.split_once("\n\n").map(|(_, m)| m.to_owned()).unwrap_or_default()
+}
+
+#[test]
+fn commit_file_dash_reads_the_message_from_stdin_like_git() {
+    require_git!();
+    let veyra = Env::new();
+    let git = Env::new();
+    veyra.commit_file("base.txt", "base\n", "c1");
+    git.write("base.txt", "base\n");
+    git.git(&["add", "base.txt"]);
+    git.git(&["commit", "-m", "c1"]);
+
+    let messages = [
+        // Trailing whitespace and trailing blank lines.
+        "fix: subject  \n\nbody line\t\n\n\n\n",
+        // Leading blank lines, several paragraphs, a run of blank lines, a '#' line (kept, as
+        // `-F` without an editor only cleans whitespace) and no final newline.
+        "\n\nfeat: several paragraphs\n\nfirst paragraph\nstill first\n\n\n\nsecond paragraph\n# not a comment here",
+    ];
+    for (i, (msg, flag)) in messages.iter().zip(["-F", "--file=-"]).enumerate() {
+        let path = format!("f{i}.txt");
+        let args: Vec<&str> = if flag == "-F" { vec!["commit", "-F", "-"] } else { vec!["commit", flag] };
+        veyra.write(&path, "x\n");
+        veyra.ok(&["add", &path]);
+        assert_cmd::Command::from_std(veyra.veyra(&args)).write_stdin(*msg).assert().success();
+        git.write(&path, "x\n");
+        git.git(&["add", &path]);
+        assert_cmd::Command::from_std(git_cmd(&git, &args)).write_stdin(*msg).assert().success();
+        assert_eq!(head_message_in(&veyra, &veyra.repo), head_message_in(&git, &git.repo), "message {i} ({flag})");
+    }
+    veyra.assert_git_clean_and_valid();
+
+    // An empty (or blank) message on stdin aborts the commit, as in git.
+    for empty in ["", "\n  \n\t\n"] {
+        veyra.write("e.txt", empty);
+        veyra.ok(&["add", "e.txt"]);
+        let before = veyra.git(&["rev-parse", "HEAD"]);
+        assert_cmd::Command::from_std(veyra.veyra(&["commit", "-F", "-"]))
+            .write_stdin(empty)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("empty commit message"));
+        assert_eq!(veyra.git(&["rev-parse", "HEAD"]), before);
+        git.write("e.txt", empty);
+        git.git(&["add", "e.txt"]);
+        assert_cmd::Command::from_std(git_cmd(&git, &["commit", "-F", "-"]))
+            .write_stdin(empty)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("empty commit message"));
+    }
+
+    // Other commit flags still apply: -a stages tracked changes, --assisted-by adds its trailer.
+    veyra.ok(&["commit", "-m", "stage e"]);
+    veyra.write("base.txt", "changed\n");
+    assert_cmd::Command::from_std(veyra.veyra(&["commit", "-a", "-F", "-", "--assisted-by", "Test Model"]))
+        .write_stdin("chore: from stdin\n")
+        .assert()
+        .success();
+    assert_eq!(head_message_in(&veyra, &veyra.repo), "chore: from stdin\n\nAssisted-by: Test Model\n");
+    veyra.assert_git_clean_and_valid();
+
+    // The staged-secret check still runs on a message read from stdin.
+    let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    veyra.write("config.ts", &format!("export const token = '{token}';\n"));
+    veyra.ok(&["add", "config.ts"]);
+    let before = veyra.git(&["rev-parse", "HEAD"]);
+    assert_cmd::Command::from_std(veyra.veyra(&["commit", "-F", "-"]))
+        .write_stdin("add config\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("commit blocked"));
+    assert_eq!(veyra.git(&["rev-parse", "HEAD"]), before);
+}
+
 fn ignored_add_fixture(env: &Env) {
     env.write(".gitignore", "ign/\n*.log\n");
     env.git(&["add", ".gitignore"]);

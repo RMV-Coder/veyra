@@ -750,7 +750,7 @@ pub struct CommitArgs {
     /// Commit message (multiple -m become separate paragraphs).
     #[arg(short, long)]
     pub message: Vec<String>,
-    /// Read the message from a file.
+    /// Read the message from a file (`-` reads standard input).
     #[arg(short = 'F', long)]
     pub file: Option<std::path::PathBuf>,
     /// Stage modified and deleted tracked files first.

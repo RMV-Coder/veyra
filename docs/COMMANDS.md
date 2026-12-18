@@ -39,7 +39,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git mv` | `veyra mv` (alias `move`) | ✅ | |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported |
-| `git commit -m … [-a] [--amend] [--allow-empty]` | `veyra commit …` | ✅ | `-F file`, `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`) |
+| `git commit -m … [-a] [--amend] [--allow-empty]` | `veyra commit …` | ✅ | `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`) |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
 | — | `veyra commit --assisted-by "<tool>"` | ✅ | Adds `Assisted-by:`. Provenance is declared, never guessed. |
 | — | `veyra commit --intent <id>` | ✅ | Adds `Intent:` |

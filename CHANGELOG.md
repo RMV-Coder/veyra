@@ -3,6 +3,13 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.9
+
+- **Fixed:** `veyra commit -F -` (and `--file=-`) treated `-` as a file name and failed with
+  "could not read -". As in Git, `-` now reads the message from standard input, with the same
+  cleanup as a message file; an empty message is refused, and `-a`, `--assisted-by`, hooks and
+  the secret scan apply as usual.
+
 ## 1.3.8
 
 - **Fixed:** the `--stat` graph (`log`, `show`, `diff`) could draw one `+` or `-` too many for

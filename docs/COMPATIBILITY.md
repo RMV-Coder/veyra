@@ -15,6 +15,9 @@ and what is not supported yet.
 * **Diffstats.** The suite compares `veyra log --stat` (full and `--oneline`, with counts and
   revisions) with `git log --stat`: root, merge, empty and binary commits, scaled graphs and
   shortened long paths.
+* **Commit messages from stdin.** The suite feeds the same input to `git commit -F -` and
+  `veyra commit -F -` (and `--file=-`) and compares the stored messages byte for byte: trailing
+  whitespace and blank lines, several paragraphs, and an empty message, which both refuse.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

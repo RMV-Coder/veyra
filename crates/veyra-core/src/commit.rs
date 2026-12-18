@@ -249,6 +249,10 @@ mod tests {
         assert_eq!(clean_message("\n\nsubject  \n\n\n\nbody\n\n", false), "subject\n\nbody\n");
         assert_eq!(clean_message("subject\n# comment\n", true), "subject\n");
         assert_eq!(clean_message("# only comments\n", true), "");
+        // A blank message (e.g. an empty `-F -`) cleans to nothing, so the commit is refused.
+        assert_eq!(clean_message("\n  \n\t\n", false), "");
+        // Without comment stripping (`-F` with no editor) '#' lines are kept, as in git.
+        assert_eq!(clean_message("subject\n# kept", false), "subject\n# kept\n");
     }
 
     #[test]
