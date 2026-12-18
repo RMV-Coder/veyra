@@ -3,6 +3,14 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.11
+
+- **Fixed:** `veyra commit -m <text> -F <file>` (also `-F -`, `--file`, and with `--amend`)
+  used to be accepted: it committed the `-m` text and silently ignored the file, so a commit
+  could carry the wrong message with no sign of it. Git refuses the combination, and Veyra now
+  does too: it is a usage error (exit 2) naming both options, and nothing is committed or
+  staged. Give the message with either `-m` or `-F`, not both.
+
 ## 1.3.10
 
 - **Fixed:** `veyra tag`, `notes add`, `notes append` and `merge` rejected `-F <file>` /

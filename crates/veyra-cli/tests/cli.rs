@@ -3197,6 +3197,52 @@ fn commit_file_dash_reads_the_message_from_stdin_like_git() {
     assert_eq!(veyra.git(&["rev-parse", "HEAD"]), before);
 }
 
+#[test]
+fn commit_refuses_message_and_file_together_like_git() {
+    require_git!();
+    let veyra = Env::new();
+    let git = Env::new();
+    for env in [&veyra, &git] {
+        env.write("base.txt", "base\n");
+        env.git(&["add", "base.txt"]);
+        env.git(&["commit", "-m", "c1"]);
+        env.write("staged.txt", "x\n");
+        env.git(&["add", "staged.txt"]);
+    }
+    let vfile = outside_file(&veyra, "msg.txt", "from the file\n");
+    let gfile = outside_file(&git, "msg.txt", "from the file\n");
+
+    // Each case once per tool, with that tool's message file in place of `{f}`.
+    let cases: [&[&str]; 6] = [
+        &["commit", "-m", "from -m", "-F", "{f}"],
+        &["commit", "-F", "{f}", "-m", "from -m"],
+        &["commit", "-m", "from -m", "-F", "-"],
+        &["commit", "--file=-", "--message=from -m"],
+        &["commit", "-m", "a", "-m", "b", "--file", "{f}"],
+        &["commit", "--amend", "-m", "from -m", "-F", "{f}"],
+    ];
+    for case in cases {
+        for (env, file, is_veyra) in [(&veyra, &vfile, true), (&git, &gfile, false)] {
+            let args: Vec<&str> = case.iter().map(|a| if *a == "{f}" { file.as_str() } else { a }).collect();
+            let before = env.git(&["rev-parse", "HEAD"]);
+            let status = env.git(&["status", "--porcelain"]);
+            let assert = run_with_stdin(env, is_veyra, &args, "from stdin\n").failure();
+            if is_veyra {
+                // A usage error (exit 2) that names both options.
+                assert
+                    .code(2)
+                    .stderr(predicate::str::contains("--message").and(predicate::str::contains("--file")));
+            }
+            assert_eq!(env.git(&["rev-parse", "HEAD"]), before, "{case:?} made a commit (veyra: {is_veyra})");
+            assert_eq!(env.git(&["status", "--porcelain"]), status, "{case:?} changed the index");
+        }
+    }
+    // Either option alone still commits.
+    veyra.ok(&["commit", "-F", &vfile]);
+    assert_eq!(head_message_in(&veyra, &veyra.repo), "from the file\n");
+    veyra.assert_git_clean_and_valid();
+}
+
 fn ignored_add_fixture(env: &Env) {
     env.write(".gitignore", "ign/\n*.log\n");
     env.git(&["add", ".gitignore"]);

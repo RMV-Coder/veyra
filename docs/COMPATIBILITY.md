@@ -18,6 +18,8 @@ and what is not supported yet.
 * **Commit messages from stdin.** The suite feeds the same input to `git commit -F -` and
   `veyra commit -F -` (and `--file=-`) and compares the stored messages byte for byte: trailing
   whitespace and blank lines, several paragraphs, and an empty message, which both refuse.
+  `-m` together with `-F` (a file or `-F -`, also with `--amend`) is refused by both, and
+  neither makes a commit or changes the index.
 * **Message files for tag, notes and merge.** The suite runs `tag -F`, `notes add/append -F` and
   `merge -F` (file, `--file`, `-F -`) through Git and Veyra and compares the tag type and stored
   messages byte for byte, including `-m` and `-F` together (paragraphs in command-line order for

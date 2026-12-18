@@ -804,8 +804,8 @@ pub struct CommitArgs {
     /// Commit message (multiple -m become separate paragraphs).
     #[arg(short, long)]
     pub message: Vec<String>,
-    /// Read the message from a file (`-` reads standard input).
-    #[arg(short = 'F', long)]
+    /// Read the message from a file (`-` reads standard input). Can't be combined with -m, as in git.
+    #[arg(short = 'F', long, conflicts_with = "message")]
     pub file: Option<std::path::PathBuf>,
     /// Stage modified and deleted tracked files first.
     #[arg(short, long)]
