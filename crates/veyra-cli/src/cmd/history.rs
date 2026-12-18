@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use serde_json::json;
-use veyra_core::diff::{FileDiff, NewSide};
+use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{FlatTree, ObjectId, PathChange, Repo, flat};
 
@@ -84,20 +84,35 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
     }
 
     if ctx.json {
-        let items: Vec<_> = commits
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id.to_string(),
-                    "parents": c.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
-                    "author": {"name": c.author_name, "email": c.author_email, "time": c.author_time},
-                    "committer": {"name": c.committer_name, "email": c.committer_email, "time": c.committer_time},
-                    "summary": c.summary(),
-                    "message": c.message,
-                    "trailers": veyra_core::commit::parse_trailers(&c.message).into_iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
+        let mut items = Vec::with_capacity(commits.len());
+        for c in &commits {
+            let mut item = json!({
+                "id": c.id.to_string(),
+                "parents": c.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                "author": {"name": c.author_name, "email": c.author_email, "time": c.author_time},
+                "committer": {"name": c.committer_name, "email": c.committer_email, "time": c.committer_time},
+                "summary": c.summary(),
+                "message": c.message,
+                "trailers": veyra_core::commit::parse_trailers(&c.message).into_iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
+            });
+            if args.stat {
+                item["stat"] = match commit_stat(&repo, c)? {
+                    None => serde_json::Value::Null,
+                    Some(files) => json!({
+                        "files_changed": files.len(),
+                        "insertions": files.iter().map(|f| f.added).sum::<usize>(),
+                        "deletions": files.iter().map(|f| f.removed).sum::<usize>(),
+                        "files": files.iter().map(|f| json!({
+                            "path": f.path,
+                            "insertions": f.added,
+                            "deletions": f.removed,
+                            "binary": f.binary.is_some(),
+                        })).collect::<Vec<_>>(),
+                    }),
+                };
+            }
+            items.push(item);
+        }
         ui::json(&json!(items));
         return Ok(());
     }
@@ -136,8 +151,12 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
         }
     };
     for (i, c) in commits.iter().enumerate() {
+        let stat = if args.stat { commit_stat(&repo, c)?.filter(|files| !files.is_empty()) } else { None };
         if args.oneline {
             anstream::println!("{}{} {}", ui::yellow(&veyra_core::short(&c.id)), ui::yellow(&deco(&c.id)), c.summary());
+            if let Some(files) = &stat {
+                print_stat(files);
+            }
             continue;
         }
         if i > 0 {
@@ -152,6 +171,10 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
         anstream::println!();
         for line in c.message.trim_end().lines() {
             anstream::println!("    {line}");
+        }
+        if let Some(files) = &stat {
+            anstream::println!();
+            print_stat(files);
         }
     }
     Ok(())
@@ -172,37 +195,58 @@ fn print_diffs(repo: &Repo, diffs: &[FileDiff], stat: bool, name_only: bool, nam
         return;
     }
     if stat {
-        let width = diffs.iter().map(|d| d.path.len()).max().unwrap_or(0).min(60);
-        let (mut ins, mut del) = (0, 0);
-        for d in diffs {
-            ins += d.added;
-            del += d.removed;
-            let bar = if d.binary {
-                "Bin".to_owned()
-            } else {
-                let total = d.added + d.removed;
-                let scale = if total > 50 { 50.0 / total as f64 } else { 1.0 };
-                format!(
-                    "{:>4} {}{}",
-                    total,
-                    ui::green(&"+".repeat((d.added as f64 * scale).ceil() as usize)),
-                    ui::red(&"-".repeat((d.removed as f64 * scale).ceil() as usize))
-                )
-            };
-            anstream::println!(" {:<width$} | {bar}", d.path.to_string());
-        }
-        anstream::println!(
-            " {} changed, {} insertions(+), {} deletions(-)",
-            super::plural(diffs.len(), "file"),
-            ins,
-            del
-        );
+        print_stat(&stat_files(repo, diffs));
         return;
     }
-    let _ = repo;
     for d in diffs {
         anstream::print!("{}", ui::colour_diff(&veyra_core::diff::render(d, None)));
     }
+}
+
+/// Diffstat entries for `diffs`; binary files carry their blob sizes.
+fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
+    let size = |e: Option<veyra_core::FlatEntry>| -> u64 {
+        e.and_then(|e| repo.read_blob(e.id).ok()).map_or(0, |b| b.len() as u64)
+    };
+    diffs
+        .iter()
+        .map(|d| StatFile {
+            path: d.path.to_string(),
+            added: d.added,
+            removed: d.removed,
+            binary: d.binary.then(|| (size(d.old), size(d.new))),
+        })
+        .collect()
+}
+
+fn print_stat(files: &[StatFile]) {
+    if files.is_empty() {
+        return;
+    }
+    let (rows, summary) = veyra_core::diff::diffstat(files);
+    for row in rows {
+        if row.plus + row.minus == 0 {
+            anstream::println!("{}", row.text);
+        } else {
+            anstream::println!("{} {}{}", row.text, ui::green(&"+".repeat(row.plus)), ui::red(&"-".repeat(row.minus)));
+        }
+    }
+    anstream::println!("{summary}");
+}
+
+/// The diffstat of a commit against its first parent (the empty tree for a root commit), as
+/// plain `git log --stat` shows it: `None` for merge commits.
+fn commit_stat(repo: &Repo, c: &veyra_core::commit::CommitInfo) -> Result<Option<Vec<StatFile>>> {
+    if c.parents.len() > 1 {
+        return Ok(None);
+    }
+    let parent = match c.parents.first() {
+        Some(p) => repo.flat_from_commit(*p)?,
+        None => FlatTree::new(),
+    };
+    let changes = flat::diff(&parent, &repo.flat_from_tree(c.tree)?);
+    let diffs = repo.diff_changes(&changes, NewSide::Objects, 0)?;
+    Ok(Some(stat_files(repo, &diffs)))
 }
 
 /// Worktree state restricted to paths tracked in `tracked_in` (git diff ignores untracked files).

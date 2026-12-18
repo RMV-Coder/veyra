@@ -884,6 +884,9 @@ pub struct LogArgs {
     /// Draw the history as a graph.
     #[arg(long)]
     pub graph: bool,
+    /// Show a diffstat of each commit's changes (against its parent; none for merges).
+    #[arg(long, conflicts_with = "graph")]
+    pub stat: bool,
     /// Show only commits with this trailer, e.g. --trailer Intent=int-8a92c1.
     #[arg(long, value_name = "key=value")]
     pub trailer: Option<String>,

@@ -424,6 +424,68 @@ fn log_numeric_count_matches_git() {
 }
 
 #[test]
+fn log_stat_matches_git() {
+    require_git!();
+    let env = Env::new();
+    // Root commit: the stat is against the empty tree.
+    env.write("a.txt", "a\nb\n");
+    env.write("b.txt", "x\n");
+    env.ok(&["add", "."]);
+    env.ok(&["commit", "-m", "first"]);
+    // Modify, delete, add (a path with a space, a deep path, a binary file).
+    env.write("a.txt", "a\nB\nc\n");
+    env.ok(&["rm", "b.txt"]);
+    env.write("with space.txt", &(1..=12).map(|i| format!("{i}\n")).collect::<String>());
+    env.write("deep/dir/very-long-file-name-for-alignment.rs", "z\n");
+    std::fs::write(env.repo.join("bin.dat"), b"\0\x01").unwrap();
+    env.ok(&["add", "."]);
+    env.ok(&["commit", "-m", "second"]);
+    // A merge commit (plain `git log --stat` prints no stat for it) and an empty commit.
+    env.git(&["switch", "-q", "-c", "side"]);
+    env.commit_file("side.txt", "s\n", "side");
+    env.git(&["switch", "-q", "main"]);
+    env.commit_file("main.txt", "m\n", "main work");
+    env.git(&["merge", "-q", "--no-edit", "side"]);
+    env.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    // Changes large enough to scale the graph, and a path long enough to be shortened.
+    let lines = |n: usize, tag: &str| (1..=n).map(|i| format!("{tag}{i}\n")).collect::<String>();
+    env.write("big.txt", &lines(300, "b"));
+    env.write(&format!("aaaaaaaaaaaa/bbbbbbbbbbbb/cccccccccccc/dddddddddddd/{}.txt", "e".repeat(20)), &lines(40, "e"));
+    env.write("a.txt", "a\nB\nC\n");
+    env.ok(&["add", "."]);
+    env.ok(&["commit", "-m", "scaled"]);
+    env.write("big.txt", &format!("{}{}", lines(150, "b"), lines(70, "n")));
+    env.ok(&["add", "."]);
+    env.ok(&["commit", "-m", "mixed"]);
+
+    for args in [
+        &["log", "--stat"][..],
+        &["log", "-1", "--stat"],
+        &["log", "--oneline", "--stat"],
+        &["log", "--stat", "-n", "3", "HEAD~2"],
+    ] {
+        let mut git_args = args.to_vec();
+        git_args.push("--decorate=short");
+        assert_eq!(env.ok(args), env.git(&git_args), "veyra {args:?}");
+    }
+
+    // --json --stat adds a `stat` object per commit (null for merges).
+    let json: serde_json::Value = serde_json::from_str(&env.ok(&["--json", "log", "--stat", "-n", "4"])).unwrap();
+    let stat = &json[0]["stat"];
+    assert_eq!(stat["files_changed"], 1);
+    assert_eq!(stat["insertions"], 70);
+    assert_eq!(stat["deletions"], 150);
+    assert_eq!(stat["files"][0]["path"], "big.txt");
+    assert_eq!(stat["files"][0]["binary"], false);
+    assert!(json[3]["stat"].is_null(), "merge commit: {}", json[3]);
+    let plain: serde_json::Value = serde_json::from_str(&env.ok(&["--json", "log", "-1"])).unwrap();
+    assert!(plain[0].get("stat").is_none(), "no stat field without --stat");
+
+    env.veyra(&["log", "--graph", "--stat"]).assert().code(2);
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
 fn branches_tags_and_log() {
     require_git!();
     let env = Env::new();

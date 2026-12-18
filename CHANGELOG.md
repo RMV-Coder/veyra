@@ -3,6 +3,16 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.7
+
+- **Fixed:** `veyra log --stat` was rejected as an unexpected argument. It now prints each
+  commit's diffstat as `git log --stat` does (also with `--oneline`, `-n` and revisions): the
+  root commit is compared with the empty tree and merges get no stat. With `--json`, each commit
+  gains a `stat` object (`null` for merges); `--graph --stat` is a usage error. `show --stat` and
+  `diff --stat` share the new layout, which now matches Git's (count column width, `Bin a -> b
+  bytes`, graph scaling, shortened long paths, singular/omitted summary parts). Renames are
+  still shown as a deletion plus an addition.
+
 ## 1.3.6
 
 - **Fixed:** `veyra add <ok-path> <ignored-path>` refused the whole command and staged nothing,

@@ -54,7 +54,8 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 |---|---|---|---|
 | `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | `-N` (e.g. `-2`), `-n N` and `--max-count=N` are equivalent. Last count wins. Decorations. `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
 | `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's |
-| `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | |
+| `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
+| `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | `--stat` uses the same layout as `log --stat` |
 | `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |

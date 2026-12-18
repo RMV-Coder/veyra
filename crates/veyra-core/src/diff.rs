@@ -110,6 +110,113 @@ impl Repo {
     }
 }
 
+/// One file's entry in a diffstat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    /// For binary files: the blob sizes before and after, in bytes.
+    pub binary: Option<(u64, u64)>,
+}
+
+/// One rendered diffstat line: `text` (` name | count`, or the `Bin a -> b bytes` form), followed,
+/// when `plus + minus > 0`, by a space and `plus` `+` signs then `minus` `-` signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatRow {
+    pub text: String,
+    pub plus: usize,
+    pub minus: usize,
+}
+
+impl StatRow {
+    /// The row without colour.
+    pub fn plain(&self) -> String {
+        if self.plus + self.minus == 0 {
+            self.text.clone()
+        } else {
+            format!("{} {}{}", self.text, "+".repeat(self.plus), "-".repeat(self.minus))
+        }
+    }
+}
+
+/// Lay out a diffstat the way `git diff --stat` does on output that is not a terminal (80
+/// columns): one row per file, then the summary line. Behaviour pinned down by observing Git:
+///
+/// * Rows are at most 79 columns. The count column is as wide as the widest count (at least 3
+///   when there is a binary file, for `Bin`).
+/// * Names get the room they need and the graph the rest. When both don't fit, the graph keeps
+///   what it needs if the names can still have 50 columns; otherwise names get 50 columns and
+///   the graph the rest. A shortened name is `...` plus its tail, cut back to a `/` if the tail
+///   has one.
+/// * A graph wider than its room is scaled: a non-zero count `n` gets `1 + n * (room - 1) / max`
+///   signs, for insertions and deletions separately.
+pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
+    const WIDTH: usize = 80;
+    const NAME_SHARE: usize = WIDTH * 5 / 8;
+    let count_width = files
+        .iter()
+        .map(|f| if f.binary.is_some() { 3 } else { (f.added + f.removed).to_string().len() })
+        .max()
+        .unwrap_or(1);
+    let name_need = files.iter().map(|f| f.path.chars().count()).max().unwrap_or(0);
+    let max_change = files.iter().filter(|f| f.binary.is_none()).map(|f| f.added + f.removed).max().unwrap_or(0);
+    // Leading space, " | ", the count and the space before the graph; one column stays free.
+    let room = (WIDTH - 1).saturating_sub(5 + count_width);
+    let (name_width, graph_width) = if name_need + max_change <= room {
+        (name_need, max_change)
+    } else {
+        let name = room.saturating_sub(max_change).max(name_need.min(NAME_SHARE)).min(name_need);
+        (name, room.saturating_sub(name))
+    };
+    let scale = |n: usize| {
+        if n == 0 || max_change <= graph_width { n } else { 1 + n * graph_width.saturating_sub(1) / max_change }
+    };
+    let rows = files
+        .iter()
+        .map(|f| {
+            let name = shorten_name(&f.path, name_width);
+            match f.binary {
+                Some((old, new)) => StatRow {
+                    text: format!(" {name:<name_width$} | {:>count_width$} {old} -> {new} bytes", "Bin"),
+                    plus: 0,
+                    minus: 0,
+                },
+                None => StatRow {
+                    text: format!(" {name:<name_width$} | {:>count_width$}", f.added + f.removed),
+                    plus: scale(f.added),
+                    minus: scale(f.removed),
+                },
+            }
+        })
+        .collect();
+    let insertions: usize = files.iter().map(|f| f.added).sum();
+    let deletions: usize = files.iter().map(|f| f.removed).sum();
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut summary = format!(" {}", plural(files.len(), "file changed", "files changed"));
+    if insertions > 0 || deletions == 0 {
+        summary.push_str(&format!(", {}", plural(insertions, "insertion(+)", "insertions(+)")));
+    }
+    if deletions > 0 || insertions == 0 {
+        summary.push_str(&format!(", {}", plural(deletions, "deletion(-)", "deletions(-)")));
+    }
+    (rows, summary)
+}
+
+/// `...` plus the tail of `name` that fits in `width` columns, starting at a `/` when it has one.
+fn shorten_name(name: &str, width: usize) -> String {
+    let len = name.chars().count();
+    if len <= width {
+        return name.to_owned();
+    }
+    let keep = width.saturating_sub(3);
+    let tail: String = name.chars().skip(len - keep).collect();
+    match tail.find('/') {
+        Some(i) => format!("...{}", &tail[i..]),
+        None => format!("...{tail}"),
+    }
+}
+
 /// Render a file diff in `git diff` format (without colour).
 pub fn render(diff: &FileDiff, worktree_new_id: Option<ObjectId>) -> String {
     let mut out = String::new();
@@ -161,6 +268,65 @@ mod tests {
         assert_eq!((added, removed), (2, 1));
         assert!(hunks.starts_with("@@ -1,3 +1,4 @@"));
         assert!(hunks.contains("-b\n+B\n"));
+    }
+
+    fn stat(files: &[(&str, usize, usize)]) -> Vec<String> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, a, r)| StatFile { path: (*p).into(), added: *a, removed: *r, binary: None })
+            .collect();
+        let (rows, summary) = diffstat(&files);
+        rows.iter().map(StatRow::plain).chain([summary]).collect()
+    }
+
+    // Expected strings below were observed from `git log --stat` (Git 2.52, not a terminal).
+    #[test]
+    fn diffstat_small_changes_are_not_scaled() {
+        assert_eq!(
+            stat(&[("a.txt", 2, 0), ("b.txt", 1, 0)]),
+            [" a.txt | 2 ++", " b.txt | 1 +", " 2 files changed, 3 insertions(+)"]
+        );
+        assert_eq!(stat(&[("m", 0, 0)]), [" m | 0", " 1 file changed, 0 insertions(+), 0 deletions(-)"]);
+        assert_eq!(stat(&[("g", 0, 1)]), [" g | 1 -", " 1 file changed, 1 deletion(-)"]);
+    }
+
+    #[test]
+    fn diffstat_scales_insertions_and_deletions_separately() {
+        let rows = stat(&[("del.txt", 0, 50), ("mid.txt", 80, 30), ("small.txt", 4, 0)]);
+        assert_eq!(rows[0], format!(" del.txt   |  50 {}", "-".repeat(28)));
+        assert_eq!(rows[1], format!(" mid.txt   | 110 {}{}", "+".repeat(45), "-".repeat(17)));
+        assert_eq!(rows[2], " small.txt |   4 +++");
+        assert_eq!(rows[3], " 3 files changed, 84 insertions(+), 80 deletions(-)");
+        let rows = stat(&[("big", 200, 0), ("f1", 1, 1)]);
+        assert_eq!(rows[1], " f1  |   2 +-");
+    }
+
+    #[test]
+    fn diffstat_shortens_long_names() {
+        let long = format!("d/{}.txt", "n".repeat(70));
+        // The graph needs little room: the name gets the rest.
+        assert_eq!(stat(&[(&long, 1, 0)])[0], format!(" ...{}.txt | 1 +", "n".repeat(65)));
+        // The graph needs much: names get 50 columns, cut back to a `/`.
+        let path = "aaaaaaaaaaaa/bbbbbbbbbbbb/cccccccccccc/dddddddddddd/eeeeeeeeeeee/ffff.txt";
+        assert_eq!(
+            stat(&[(path, 300, 0)])[0],
+            format!(" {:<50} | 300 {}", ".../dddddddddddd/eeeeeeeeeeee/ffff.txt", "+".repeat(21))
+        );
+        let name = "m".repeat(60);
+        assert_eq!(stat(&[(&name, 295, 0)])[0], format!(" ...{} | 295 {}", "m".repeat(47), "+".repeat(21)));
+        assert_eq!(stat(&[(&name, 5, 0)])[0], format!(" {name} | 5 +++++"));
+    }
+
+    #[test]
+    fn diffstat_binary_files() {
+        let files = [
+            StatFile { path: "k".into(), added: 1000, removed: 0, binary: None },
+            StatFile { path: "z".into(), added: 0, removed: 0, binary: Some((0, 1)) },
+        ];
+        let (rows, summary) = diffstat(&files);
+        assert_eq!(rows[0].plain(), format!(" k | 1000 {}", "+".repeat(69)));
+        assert_eq!(rows[1].plain(), " z |  Bin 0 -> 1 bytes");
+        assert_eq!(summary, " 2 files changed, 1000 insertions(+)");
     }
 
     #[test]
