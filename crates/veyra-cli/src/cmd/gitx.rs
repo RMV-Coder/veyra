@@ -396,27 +396,47 @@ pub fn notes(ctx: &Ctx, command: Option<NotesCommand>, notes_ref: Option<String>
                 repo.note(&notes_ref, id)?.with_context(|| format!("no note found for {}", veyra_core::short(&id)))?;
             anstream::print!("{note}");
         }
-        NotesCommand::Add { message, revision, force } => {
+        NotesCommand::Add { message, file, revision, force } => {
             let id = target(&revision)?;
-            if repo.note(&notes_ref, id)?.is_some() && !force {
+            let existing = repo.note(&notes_ref, id)?.is_some();
+            if existing && !force {
                 bail!(
                     "{} already has a note\n  hint: -f replaces it; `notes append` adds to it",
                     veyra_core::short(&id)
                 );
             }
-            let text = message.join("\n\n");
+            let from_file = !file.is_empty();
+            let text =
+                super::message_paragraphs(crate::cli::message_parts(&["notes", "add"], message, file))?.join("\n\n");
+            if from_file && text.trim().is_empty() {
+                // As in git, an empty note means no note: drop the one -f would replace.
+                if existing {
+                    journal(ctx, &repo, "notes", false, || {
+                        repo.set_note(&notes_ref, id, None, "Notes removed by 'veyra notes add'")?;
+                        Ok(((), format!("remove note on {}", veyra_core::short(&id))))
+                    })?;
+                    anstream::println!("Removed the note on {} (the new note is empty).", veyra_core::short(&id));
+                }
+                return Ok(());
+            }
             journal(ctx, &repo, "notes", false, || {
                 repo.set_note(&notes_ref, id, Some(&text), "Notes added by 'veyra notes add'")?;
                 Ok(((), format!("note on {}", veyra_core::short(&id))))
             })?;
         }
-        NotesCommand::Append { message, revision } => {
+        NotesCommand::Append { message, file, revision } => {
             let id = target(&revision)?;
+            let from_file = !file.is_empty();
+            let addition =
+                super::message_paragraphs(crate::cli::message_parts(&["notes", "append"], message, file))?.join("\n\n");
+            if from_file && addition.trim().is_empty() {
+                return Ok(()); // nothing to append, as in git
+            }
             let mut text = repo.note(&notes_ref, id)?.unwrap_or_default();
             if !text.is_empty() {
                 text = format!("{}\n\n", text.trim_end());
             }
-            text.push_str(&message.join("\n\n"));
+            text.push_str(&addition);
             journal(ctx, &repo, "notes", false, || {
                 repo.set_note(&notes_ref, id, Some(&text), "Notes added by 'veyra notes append'")?;
                 Ok(((), format!("note on {}", veyra_core::short(&id))))

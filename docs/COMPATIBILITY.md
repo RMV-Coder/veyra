@@ -18,6 +18,12 @@ and what is not supported yet.
 * **Commit messages from stdin.** The suite feeds the same input to `git commit -F -` and
   `veyra commit -F -` (and `--file=-`) and compares the stored messages byte for byte: trailing
   whitespace and blank lines, several paragraphs, and an empty message, which both refuse.
+* **Message files for tag, notes and merge.** The suite runs `tag -F`, `notes add/append -F` and
+  `merge -F` (file, `--file`, `-F -`) through Git and Veyra and compares the tag type and stored
+  messages byte for byte, including `-m` and `-F` together (paragraphs in command-line order for
+  notes and merge, refused for tag). Two deliberate differences: `veyra merge -F -` reads
+  standard input (Git reads a file named `-`), and an empty `merge -F` message is refused before
+  merging (Git stops with the merge in progress).
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

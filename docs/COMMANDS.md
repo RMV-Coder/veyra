@@ -66,7 +66,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git format-patch [-o dir] [--stdout] <range>` | `veyra format-patch` | ✅ | mbox files that `git am` applies |
 | `git apply [--cached\|--index] [--check] [-R]` | `veyra apply` | ✅ | Git and plain unified diffs. Hunks apply at their position or where their context matches exactly, never fuzzily; nothing is written unless every file applies. Binary patches are refused. Journaled. |
 | `git am <mbox>…` | `veyra am` | ✅ | Reads `git format-patch` output (author, date, subject, body); one journaled commit per patch |
-| `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes |
+| `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes. `add`/`append` take `-m` and `-F file` (`-F -` reads standard input), several of them becoming paragraphs in command-line order |
 | — | `veyra diff --semantic` / `--functions` [`--json`] | ✅ | Functions, methods, classes and types that were added, removed, modified, had their signature changed, were only reformatted, or renamed (renames need a token-identical, non-trivial body). Rust, TypeScript/TSX, JavaScript, Python, Go, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, Bash, Lua and Elixir (Tree-sitter). Other files are listed as unsupported. |
 
 ## Branches
@@ -90,7 +90,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git merge <rev> [--ff-only] [--no-ff] [-m]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`) |
+| `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` and `-F` become paragraphs in command-line order; `-F -` reads standard input |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
 | `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log |
 | `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | **Difference:** `--hard` checkpoints first |
@@ -144,7 +144,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git tag` / `<name> [rev]` / `-a -m` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. |
+| `git tag` / `<name> [rev]` / `-a -m` / `-F file` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. `-F` (`-F -` reads standard input) makes an annotated tag, drops `#` lines like Git, and can't be combined with `-m` |
 | `git verify-commit` / `git verify-tag` | `veyra verify commit [rev]` / `veyra verify tag <name>` | ✅ | Uses Git's verification config (`gpg.ssh.allowedSignersFile`, `gpg.program`, …) |
 | — | `veyra release notes [range]` | ✅ | Markdown notes since the last version tag, grouped by Conventional Commits type, breaking changes first; `--json` |
 | — | `veyra release prepare <version> [--dry-run] [-s] [--force]` | ✅ | Preflight (tag is new, clean tree, changes since the last release; warnings for non-semver versions, not on the default branch, unpushed, unsigned, no test attestation), then an annotated tag with the release notes. Journaled. |

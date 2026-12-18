@@ -20,6 +20,37 @@ use veyra_ops::OpLog;
 use crate::cli::Command;
 use crate::{Ctx, ui};
 
+/// Read a message file the way git's `-F` does: `-` reads standard input.
+pub fn read_message_file(file: &std::path::Path) -> Result<String> {
+    use anyhow::Context;
+    if file.as_os_str() == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .context("could not read the message from standard input")?;
+        Ok(text)
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("could not read {}", file.display()))
+    }
+}
+
+/// The paragraphs of a message given as `-m` / `-F` options: `-m` text as given, each file read
+/// and cleaned of surplus whitespace (files that are empty after that add nothing, as in git).
+pub fn message_paragraphs(parts: Vec<crate::cli::MessagePart>) -> Result<Vec<String>> {
+    let mut paragraphs = Vec::new();
+    for part in parts {
+        match part {
+            crate::cli::MessagePart::Text(text) => paragraphs.push(text),
+            crate::cli::MessagePart::File(file) => {
+                let text = veyra_core::commit::clean_message(&read_message_file(&file)?, false);
+                if !text.is_empty() {
+                    paragraphs.push(text.trim_end_matches('\n').to_owned());
+                }
+            }
+        }
+    }
+    Ok(paragraphs)
+}
+
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     use Command::*;
     match command {
@@ -64,10 +95,22 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             ff_only,
             no_ff,
             message,
+            file,
             abort,
             continue_,
             assist,
         } => {
+            let message = if file.is_empty() {
+                message
+            } else {
+                // Like git, every -m and -F is a paragraph, in command-line order.
+                let parts = crate::cli::message_parts(&["merge"], message.into_iter().collect(), file);
+                let text = message_paragraphs(parts)?.join("\n\n");
+                if veyra_core::commit::clean_message(&text, false).is_empty() {
+                    anyhow::bail!("empty merge message; nothing merged");
+                }
+                Some(text)
+            };
             let options = branch::merge_options(strategy.as_deref(), &strategy_option, ff_only, no_ff, message)?;
             branch::merge(ctx, revisions, options, abort, continue_, assist)
         }

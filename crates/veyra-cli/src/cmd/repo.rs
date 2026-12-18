@@ -352,14 +352,7 @@ fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<Strin
     }
     if let Some(file) = &args.file {
         // Like git, `-F -` (or `--file=-`) reads the message from standard input.
-        let text = if file.as_os_str() == "-" {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                .context("could not read the commit message from standard input")?;
-            text
-        } else {
-            std::fs::read_to_string(file).with_context(|| format!("could not read {}", file.display()))?
-        };
+        let text = super::read_message_file(file)?;
         return Ok(veyra_core::commit::clean_message(&text, false));
     }
     let previous = if args.amend {

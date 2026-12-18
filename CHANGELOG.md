@@ -3,6 +3,15 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.10
+
+- **Fixed:** `veyra tag`, `notes add`, `notes append` and `merge` rejected `-F <file>` /
+  `--file`, which Git accepts. They now read the message from the file (`-F -` reads standard
+  input) and store what Git stores: `tag -F` makes an annotated tag, drops `#` lines and can't be
+  combined with `-m`; for notes and merge, several `-m` / `-F` become paragraphs in command-line
+  order, and an empty note file adds no note. An empty `merge -F` message is refused before
+  anything changes. `commit -F` shares the same file reading.
+
 ## 1.3.9
 
 - **Fixed:** `veyra commit -F -` (and `--file=-`) treated `-` as a file name and failed with

@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
-use clap::Parser;
 use veyra_core::Repo;
 
 /// Shared state for every command.
@@ -67,7 +66,7 @@ fn main() -> ExitCode {
 fn real_main() -> ExitCode {
     let mut argv: Vec<_> = std::env::args_os().collect();
     cli::expand_log_counts(&mut argv);
-    let cli = cli::Cli::parse_from(argv);
+    let cli = cli::parse(argv);
     let cwd = match &cli.dir {
         Some(d) => d.clone(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),

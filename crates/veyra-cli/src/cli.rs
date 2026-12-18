@@ -9,6 +9,49 @@ Every mutating command is journaled: `veyra undo` reverses it, `veyra op log` sh
 Plumbing commands keep their git names but are hidden here: rev-parse, cat-file, hash-object, ls-files, show-ref.
 Docs: docs/COMMANDS.md (git → veyra mapping), docs/DESIGN.md.";
 
+/// The parsed command line, kept for what the derived structs lose: the order of options.
+static MATCHES: std::sync::OnceLock<clap::ArgMatches> = std::sync::OnceLock::new();
+
+/// Parse the command line (like `Cli::parse_from`), keeping the raw matches for [`message_parts`].
+pub fn parse(argv: Vec<std::ffi::OsString>) -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+    let matches = Cli::command().get_matches_from(argv);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut Cli::command()).exit());
+    let _ = MATCHES.set(matches);
+    cli
+}
+
+/// One `-m <text>` or `-F <file>` of a command line.
+#[derive(Debug, PartialEq)]
+pub enum MessagePart {
+    Text(String),
+    File(std::path::PathBuf),
+}
+
+/// The `message` (`-m`) and `file` (`-F`) values of the subcommand at `path` (e.g.
+/// `["notes", "add"]`), in command-line order, as git combines them into paragraphs.
+pub fn message_parts(path: &[&str], messages: Vec<String>, files: Vec<std::path::PathBuf>) -> Vec<MessagePart> {
+    let mut sub = MATCHES.get();
+    for name in path {
+        sub = sub.and_then(|m| m.subcommand_matches(name));
+    }
+    let indices =
+        |id: &str| -> Vec<usize> { sub.and_then(|m| m.indices_of(id)).map(|i| i.collect()).unwrap_or_default() };
+    let (mi, fi) = (indices("message"), indices("file"));
+    let mut parts: Vec<(usize, MessagePart)> = Vec::new();
+    // Without matches (or if they disagree), keep -m before -F.
+    let ordered = mi.len() == messages.len() && fi.len() == files.len();
+    for (i, m) in messages.into_iter().enumerate() {
+        parts.push((if ordered { mi[i] } else { i }, MessagePart::Text(m)));
+    }
+    let offset = parts.len();
+    for (i, f) in files.into_iter().enumerate() {
+        parts.push((if ordered { fi[i] } else { offset + i }, MessagePart::File(f)));
+    }
+    parts.sort_by_key(|(i, _)| *i);
+    parts.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Clap treats each digit of Git's `log -<count>` as a short flag. Expand the
 /// shorthand only for top-level log and leave arguments after `--` untouched.
 pub fn expand_log_counts(argv: &mut [std::ffi::OsString]) {
@@ -217,6 +260,10 @@ pub enum Command {
         no_ff: bool,
         #[arg(short, long)]
         message: Option<String>,
+        /// Read the merge commit's message from a file (`-` reads standard input); several
+        /// `-m` / `-F` become paragraphs in command-line order.
+        #[arg(short = 'F', long, value_name = "FILE")]
+        file: Vec<std::path::PathBuf>,
         /// Abort the in-progress merge.
         #[arg(long)]
         abort: bool,
@@ -698,16 +745,23 @@ pub enum NotesCommand {
     Show { revision: Option<String> },
     /// Add a note (replacing an existing one with -f).
     Add {
-        #[arg(short = 'm', required = true)]
+        #[arg(short = 'm', required_unless_present = "file")]
         message: Vec<String>,
+        /// Read the note from a file (`-` reads standard input); several `-m` / `-F` become
+        /// paragraphs in command-line order.
+        #[arg(short = 'F', long, value_name = "FILE")]
+        file: Vec<std::path::PathBuf>,
         revision: Option<String>,
         #[arg(short = 'f', long)]
         force: bool,
     },
     /// Append to a commit's note.
     Append {
-        #[arg(short = 'm', required = true)]
+        #[arg(short = 'm', required_unless_present = "file")]
         message: Vec<String>,
+        /// Read the text from a file (`-` reads standard input).
+        #[arg(short = 'F', long, value_name = "FILE")]
+        file: Vec<std::path::PathBuf>,
         revision: Option<String>,
     },
     /// Remove a commit's note.
@@ -1046,6 +1100,9 @@ pub struct TagArgs {
     pub annotate: bool,
     #[arg(short, long)]
     pub message: Option<String>,
+    /// Read the message from a file (`-` reads standard input); makes an annotated tag.
+    #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "message", overrides_with = "file")]
+    pub file: Option<std::path::PathBuf>,
     #[arg(short = 'd', long)]
     pub delete: bool,
     #[arg(short, long)]

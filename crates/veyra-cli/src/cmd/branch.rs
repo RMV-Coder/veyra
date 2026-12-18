@@ -517,11 +517,24 @@ pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: V
 
 pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
     let repo = ctx.repo()?;
+    // `-F <file>` (or `-F -`, standard input) gives the message, cleaned like git's default
+    // `--cleanup=strip` for tags; like -m, it makes an annotated tag.
+    let from_file = match (&args.command, &args.file) {
+        (None, Some(file)) if !args.delete => {
+            Some(veyra_core::commit::clean_message(&super::read_message_file(file)?, true))
+        }
+        _ => None,
+    };
     let (name, target, message, delete) = match args.command {
         Some(TagCommand::List) => (None, None, None, false),
         Some(TagCommand::Create { name, target, message }) => (Some(name), target, message, false),
         Some(TagCommand::Delete { name }) => (Some(name), None, None, true),
-        None => (args.name, args.target, args.message.or(args.annotate.then(String::new)), args.delete),
+        None => (
+            args.name,
+            args.target,
+            args.message.or((args.annotate || from_file.is_some()).then(String::new)),
+            args.delete,
+        ),
     };
     let Some(name) = name else {
         let tags = repo.tags()?;
@@ -558,8 +571,11 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
         match &message {
             Some(msg) => {
                 repo.require_identity()?;
-                let msg =
-                    if msg.is_empty() { format!("{name}\n") } else { veyra_core::commit::clean_message(msg, false) };
+                let msg = match &from_file {
+                    Some(text) => text.clone(),
+                    None if msg.is_empty() => format!("{name}\n"),
+                    None => veyra_core::commit::clean_message(msg, false),
+                };
                 repo.create_tag(&name, target_id, &msg, sign, exists.is_some())?;
             }
             None => repo.set_ref(&full, target_id, if exists.is_some() { None } else { Some(None) }, "tag")?,

@@ -3256,3 +3256,163 @@ fn add_with_a_missing_path_still_stages_nothing_like_git() {
     require_git!();
     add_matches_git(&["b.txt", "nope", "ign/a.md"], true);
 }
+
+// ------------------------------------------------------------------------------------------
+// `-F <file>` / `--file` / `-F -` on tag, notes and merge, checked against git.
+
+/// A message file with everything git's clean-up touches: leading and trailing blank lines,
+/// trailing whitespace, a run of blank lines, a `#` line and CRLF line endings.
+const MESSY_MESSAGE: &str = "\n\nsubject  \r\n\r\nbody\t\n# hash line\n\n\n\nmore\n\n\n";
+
+/// Write `content` next to (not inside) `env`'s repository and return its absolute path.
+fn outside_file(env: &Env, name: &str, content: &str) -> String {
+    let path = env.repo.parent().unwrap().join(name);
+    std::fs::write(&path, content).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// Run `args` through git (`veyra == false`) or veyra in `env`'s repository with `stdin`.
+fn run_with_stdin(env: &Env, veyra: bool, args: &[&str], stdin: &str) -> assert_cmd::assert::Assert {
+    let cmd = if veyra { env.veyra(args) } else { git_cmd(env, args) };
+    assert_cmd::Command::from_std(cmd).write_stdin(stdin.to_owned()).assert()
+}
+
+/// The message of an object as stored (everything after the header's blank line).
+fn object_message(env: &Env, kind: &str, rev: &str) -> String {
+    let raw = env.git(&["cat-file", kind, rev]);
+    raw.split_once("\n\n").map(|(_, m)| m.to_owned()).unwrap_or_default()
+}
+
+#[test]
+fn tag_file_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    let file = outside_file(&env, "msg.txt", MESSY_MESSAGE);
+    let empty = outside_file(&env, "empty.txt", "");
+
+    // -F implies an annotated tag, like -m; with -a it is the same.
+    let cases: [(&[&str], &str); 4] = [
+        (&["-F", &file], ""),
+        (&[&format!("--file={file}")], ""),
+        (&["-a", "--file", &file], ""),
+        (&["-F", "-"], MESSY_MESSAGE),
+    ];
+    for (i, (flags, stdin)) in cases.iter().enumerate() {
+        let (g, v) = (format!("g{i}"), format!("v{i}"));
+        let mut git_args = vec!["tag", g.as_str()];
+        git_args.extend_from_slice(flags);
+        let mut veyra_args = vec!["tag", v.as_str()];
+        veyra_args.extend_from_slice(flags);
+        run_with_stdin(&env, false, &git_args, stdin).success();
+        run_with_stdin(&env, true, &veyra_args, stdin).success();
+        assert_eq!(env.git(&["cat-file", "-t", &v]), "tag\n", "case {i}: veyra made an annotated tag");
+        assert_eq!(object_message(&env, "tag", &v), object_message(&env, "tag", &g), "case {i} ({flags:?})");
+    }
+    // An empty message file still makes an annotated tag with an empty message.
+    env.git(&["tag", "ge", "-F", &empty]);
+    env.ok(&["tag", "ve", "-F", &empty]);
+    assert_eq!(env.git(&["cat-file", "-t", "ve"]), "tag\n");
+    assert_eq!(object_message(&env, "tag", "ve"), object_message(&env, "tag", "ge"));
+
+    // -m together with -F is refused, as in git, and no tag is made.
+    run_with_stdin(&env, false, &["tag", "gx", "-m", "x", "-F", &file], "").failure();
+    run_with_stdin(&env, true, &["tag", "vx", "-m", "x", "-F", &file], "").failure();
+    assert_eq!(env.git(&["tag", "--list", "vx"]), "");
+    // A missing file is an error, and no tag is made.
+    run_with_stdin(&env, true, &["tag", "vm", "-F", "does-not-exist.txt"], "")
+        .failure()
+        .stderr(predicate::str::contains("does-not-exist.txt"));
+    assert_eq!(env.git(&["tag", "--list", "vm"]), "");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn notes_file_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    let file = outside_file(&env, "msg.txt", MESSY_MESSAGE);
+    let second = outside_file(&env, "second.txt", "second file  \n\n");
+    let note = |r: &str| env.git(&["notes", "--ref", r, "show"]);
+
+    // Each step runs through git on refs/notes/g and through veyra on refs/notes/v; the notes
+    // must stay identical. Several -m / -F become paragraphs in command-line order.
+    let steps: [(&[&str], &str); 8] = [
+        (&["add", "-F", &file], ""),
+        (&["add", "-f", "-F", "-"], MESSY_MESSAGE),
+        (&["append", "--file", &second], ""),
+        (&["append", "-F", "-"], "from stdin\n"),
+        (&["add", "-f", "-m", "first", "-F", &file], ""),
+        (&["add", "-f", "-F", &file, "-m", "last"], ""),
+        (&["add", "-f", "-F", &second, "-F", &file], ""),
+        (&["append", "-m", "m1", "-F", &second, "-m", "m2"], ""),
+    ];
+    for (i, (args, stdin)) in steps.iter().enumerate() {
+        let mut git_args = vec!["notes", "--ref", "g"];
+        git_args.extend_from_slice(args);
+        let mut veyra_args = vec!["notes", "--ref", "v"];
+        veyra_args.extend_from_slice(args);
+        run_with_stdin(&env, false, &git_args, stdin).success();
+        run_with_stdin(&env, true, &veyra_args, stdin).success();
+        assert_eq!(note("v"), note("g"), "step {i} ({args:?})");
+    }
+    // Adding over an existing note without -f fails in both, and leaves the note alone.
+    let before = note("v");
+    run_with_stdin(&env, false, &["notes", "--ref", "g", "add", "-F", &file], "").failure();
+    run_with_stdin(&env, true, &["notes", "--ref", "v", "add", "-F", &file], "").failure();
+    assert_eq!(note("v"), before);
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn merge_file_option_matches_git() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    env.ok(&["switch", "-c", "side"]);
+    env.commit_file("s.txt", "s\n", "side");
+    env.ok(&["switch", "main"]);
+    env.commit_file("b.txt", "b\n", "c2");
+    let file = outside_file(&env, "msg.txt", MESSY_MESSAGE);
+    let second = outside_file(&env, "second.txt", "second file  \n\n");
+
+    // Each case merges `side` into a fresh branch off main, once with git and once with veyra.
+    let cases: [&[&str]; 5] = [
+        &["-F", &file],
+        &[&format!("--file={file}")],
+        &["-m", "first", "-F", &file],
+        &["-F", &file, "-m", "last"],
+        &["-F", &second, "--file", &file],
+    ];
+    for (i, flags) in cases.iter().enumerate() {
+        let (g, v) = (format!("g{i}"), format!("v{i}"));
+        env.git(&["switch", "-q", "-c", &g, "main"]);
+        let mut args = vec!["merge", "--no-ff"];
+        args.extend_from_slice(flags);
+        args.push("side");
+        env.git(&args);
+        env.git(&["switch", "-q", "-c", &v, "main"]);
+        env.ok(&args);
+        assert_eq!(env.git(&["rev-list", "--parents", "-n1", &v]).split_whitespace().count(), 3, "case {i}");
+        assert_eq!(object_message(&env, "commit", &v), object_message(&env, "commit", &g), "case {i} ({flags:?})");
+    }
+
+    // `-F -` reads standard input (git itself reads a file named `-` here; the result for the
+    // same text must be what git makes from a file).
+    env.git(&["switch", "-q", "-c", "gs", "main"]);
+    env.git(&["merge", "--no-ff", "-F", &file, "side"]);
+    env.git(&["switch", "-q", "-c", "vs", "main"]);
+    run_with_stdin(&env, true, &["merge", "--no-ff", "-F", "-", "side"], MESSY_MESSAGE).success();
+    assert_eq!(object_message(&env, "commit", "vs"), object_message(&env, "commit", "gs"));
+
+    // An empty message is refused before anything changes.
+    let empty = outside_file(&env, "empty.txt", "\n  \n");
+    env.git(&["switch", "-q", "-c", "ve", "main"]);
+    let before = env.git(&["rev-parse", "HEAD"]);
+    run_with_stdin(&env, true, &["merge", "--no-ff", "-F", &empty, "side"], "")
+        .failure()
+        .stderr(predicate::str::contains("empty"));
+    assert_eq!(env.git(&["rev-parse", "HEAD"]), before);
+    env.assert_git_clean_and_valid();
+}
