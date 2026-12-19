@@ -51,7 +51,9 @@ and what is not supported yet.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and
-  Veyra running *at the same time* (`veyra_and_git_running_at_the_same_time_stay_consistent`).
+  Veyra running *at the same time* (`veyra_and_git_running_at_the_same_time_stay_consistent`), and
+  `status` / `diff` while another program keeps rewriting a tracked file
+  (`status_reads_files_another_program_is_rewriting_without_failing`).
 * **Property tests and fuzzing** cover the parsers and encoders that see untrusted input
   (`mod properties` in each crate; `fuzz/`).
 

@@ -2302,6 +2302,44 @@ fn veyra_and_git_running_at_the_same_time_stay_consistent() {
     assert_eq!(env.git(&["rev-list", "--count", "HEAD"]).trim(), "9");
 }
 
+#[test]
+fn status_reads_files_another_program_is_rewriting_without_failing() {
+    require_git!();
+    // An editor or build tool saving a tracked file truncates it and writes it again. Status
+    // `stat`s the file and then hashes that many bytes; a rewrite in between used to fail the
+    // whole command with "failed to fill whole buffer" (seen on Windows CI).
+    let env = std::sync::Arc::new(Env::new());
+    let (a, b) = ("a".repeat(4096), "b".repeat(4096));
+    env.commit_file("busy.txt", &a, "base");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (env, stop) = (env.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                env.write("busy.txt", if i.is_multiple_of(2) { &a } else { &b });
+                // Hundreds of saves a second: far busier than any editor, but not a spin that
+                // could outrun every retry on a loaded CI runner.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+    };
+    let mut failures = Vec::new();
+    for _ in 0..20 {
+        for args in [&["status"][..], &["diff", "--stat"][..]] {
+            let out = env.veyra(args).output().unwrap();
+            if !out.status.success() {
+                failures.push(format!("veyra {args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(failures.is_empty(), "{failures:#?}");
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
 /// Three commits on main, an annotated tag on the first and a lightweight one on the second.
 fn tagged_history(env: &Env) {
     env.commit_file("a.txt", "one\ntwo\nthree\n", "feat: first");

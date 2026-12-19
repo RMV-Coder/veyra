@@ -304,6 +304,11 @@ impl Repo {
 
     /// Compare index and worktree. Uses gix's stat cache, so unchanged files are not re-read.
     pub fn worktree_changes(&self) -> Result<WorktreeChanges> {
+        retry_while_files_change(SCAN_ATTEMPTS, || self.scan_worktree_changes())
+    }
+
+    /// One pass of [`Self::worktree_changes`].
+    fn scan_worktree_changes(&self) -> Result<WorktreeChanges> {
         use gix::status::index_worktree::Item;
         use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 
@@ -322,7 +327,7 @@ impl Repo {
         let mut iter = platform.into_index_worktree_iter(Vec::<BString>::new())?;
         let mut refreshed: Vec<(usize, gix::index::entry::Stat)> = Vec::new();
         for item in iter.by_ref() {
-            let item = item.map_err(|e| anyhow!("status failed: {e}"))?;
+            let item = item.map_err(scan_error)?;
             match item {
                 Item::Modification { rela_path, status, entry_index, .. } => match status {
                     EntryStatus::Conflict { .. } => {
@@ -778,9 +783,136 @@ fn create_symlink(target: &Path, link: &Path) -> Result<()> {
         .with_context(|| format!("could not create symlink {}", link.display()))
 }
 
+/// How many times a worktree scan is attempted when files keep changing while it reads them.
+const SCAN_ATTEMPTS: usize = 10;
+
+/// A worktree scan read a file while another program was rewriting it.
+///
+/// gix's status `stat`s a tracked file and later hashes exactly the length that `stat` reported.
+/// A writer that truncates and rewrites the file in between (as most programs do when they save
+/// a file) makes that read end early ("failed to fill whole buffer"); one that deletes or renames
+/// it makes the open fail with "not found". Neither means anything is wrong: the scan just has to
+/// look again, the way `git status` would on its next run.
+#[derive(Debug)]
+struct ChangedWhileRead(String);
+
+impl std::fmt::Display for ChangedWhileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangedWhileRead {}
+
+/// Turn an error from gix's status iterator into Veyra's: a file that changed under the scan
+/// becomes [`ChangedWhileRead`] (so the scan is retried), anything else is reported as before.
+fn scan_error(e: gix::Error) -> anyhow::Error {
+    let raced = e
+        .iter_errors()
+        .filter_map(|err| err.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound));
+    if raced { anyhow::Error::new(ChangedWhileRead(e.to_string())) } else { anyhow!("status failed: {e}") }
+}
+
+/// Run `scan` until it finishes without racing a writer, at most `attempts` times, pausing a
+/// little longer each time (up to 100 ms) so the writer can finish. Other errors are returned
+/// at once.
+fn retry_while_files_change<T>(attempts: usize, mut scan: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = String::new();
+    for attempt in 0..attempts {
+        match scan() {
+            Err(err) => last = err.downcast::<ChangedWhileRead>()?.0,
+            done => return done,
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis((10u64 << attempt).min(100)));
+        }
+    }
+    bail!(
+        "status failed: files in the working tree kept changing while Veyra read them ({last})\n  \
+         hint: another program is writing to the working tree; run the command again"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error gix's status produces when a file shrinks between its `stat` and its read: it
+    /// hashes exactly the length the `stat` reported, and the stream ends early. This is the very
+    /// function gix-status uses, fed a stream that is shorter than the length it was promised.
+    fn shrunk_while_hashing() -> gix::Error {
+        let mut now_shorter: &[u8] = b"1";
+        gix::objs::compute_stream_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            &mut now_shorter,
+            2,
+            &mut gix::progress::Discard,
+            &std::sync::atomic::AtomicBool::default(),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn a_file_that_shrinks_while_status_hashes_it_is_a_concurrent_change() {
+        let err = scan_error(shrunk_while_hashing());
+        assert!(err.downcast_ref::<ChangedWhileRead>().is_some(), "not recognised as a race: {err:#}");
+    }
+
+    #[test]
+    fn a_file_that_vanishes_while_status_reads_it_is_a_concurrent_change() {
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let err = scan_error(gix::hash::io::from_std_io(gone));
+        assert!(err.downcast_ref::<ChangedWhileRead>().is_some(), "not recognised as a race: {err:#}");
+    }
+
+    #[test]
+    fn other_status_errors_are_reported_as_before() {
+        let denied = std::io::Error::other("disk on fire");
+        let err = scan_error(gix::hash::io::from_std_io(denied));
+        assert!(err.downcast_ref::<ChangedWhileRead>().is_none());
+        assert_eq!(err.to_string(), "status failed: disk on fire");
+    }
+
+    #[test]
+    fn a_scan_that_raced_a_writer_is_run_again() {
+        let mut calls = 0;
+        let out = retry_while_files_change(SCAN_ATTEMPTS, || {
+            calls += 1;
+            if calls < 3 { Err(scan_error(shrunk_while_hashing())) } else { Ok(calls) }
+        });
+        assert_eq!(out.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_scan_that_keeps_racing_gives_up_with_a_clear_error() {
+        let mut calls = 0;
+        let err = retry_while_files_change(SCAN_ATTEMPTS, || -> Result<()> {
+            calls += 1;
+            Err(scan_error(shrunk_while_hashing()))
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls, SCAN_ATTEMPTS);
+        assert!(
+            err.starts_with("status failed: files in the working tree kept changing while Veyra read them"),
+            "{err}"
+        );
+        assert!(err.contains("run the command again"), "{err}");
+    }
+
+    #[test]
+    fn other_scan_errors_are_not_retried() {
+        let mut calls = 0;
+        let err = retry_while_files_change(SCAN_ATTEMPTS, || -> Result<()> {
+            calls += 1;
+            Err(anyhow!("status failed: corrupt index"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(err.to_string(), "status failed: corrupt index");
+    }
 
     #[test]
     fn rejects_paths_that_escape_or_touch_git_dir() {

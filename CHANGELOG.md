@@ -3,6 +3,20 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.18
+
+- **Fixed:** `status` (and every command that scans the working tree first: `diff`, `add`,
+  `commit -a`, `checkpoint`, the automatic checkpoints, `stash`, …) could fail with
+  `status failed: failed to fill whole buffer` when another program saved a tracked file while
+  Veyra was reading it. The scan looks at a file's size and then hashes that many bytes; an
+  editor, build tool or test that truncates and rewrites the file in between made the read come
+  up short (and one that deleted it, `not found`). Git's index and refs were never the problem:
+  Veyra reads those through the handle it opened, which Git's rename-into-place doesn't touch.
+  A scan that races a writer now looks again, up to ten times with a short pause, and only if
+  the files never hold still does it stop, with
+  `files in the working tree kept changing while Veyra read them` and a hint to run the command
+  again. Other errors are reported at once, as before.
+
 ## 1.3.17
 
 - **Fixed:** a signed annotated tag (`veyra tag -s`, `-a` / `-m` / `-F` with `tag.gpgSign`, and
