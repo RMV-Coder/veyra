@@ -3,6 +3,21 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.23
+
+- **Fixed:** an edit could be hidden from `status`, and left out of `commit -a`, in both Veyra and
+  Git. It happened to a file that was edited without changing its size, in the same second as it was
+  checked out or staged, when Veyra then wrote the index for something else (`veyra add other`).
+  Every command that writes the index now does what Git's documentation (`racy-git`) asks for: it
+  reads the files that the size and time say too little about, and marks those that were edited.
+  Other files aren't read. To find edits that are hidden already, make the index look old
+  (`touch -t 200001010000 .git/index`) and run `git status`, which then reads every file.
+- **Fixed:** `veyra undo` (or `redo`) that brought back an unstaged edit could record the file as
+  unchanged, which hid the edit in the same way. The same went for an undo that restores a conflicted
+  index.
+- **Fixed:** `veyra status` missed that a file was emptied, if Git had marked its entry for that
+  reason before.
+
 ## 1.3.22
 
 - **Fixed:** naming a symbolic link on the command line acted on what the link leads to. `veyra add

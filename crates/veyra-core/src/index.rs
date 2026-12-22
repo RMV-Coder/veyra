@@ -9,6 +9,7 @@ use gix::index::entry::{Flags, Stat};
 
 use crate::Repo;
 use crate::flat::{self, FlatEntry, FlatTree};
+use crate::racy;
 use crate::worktree::Pathspec;
 
 /// What `add` did.
@@ -30,7 +31,8 @@ impl AddOutcome {
 
 impl Repo {
     /// Replace the index with `flat`. Entries whose `(mode, id)` are unchanged keep their cached
-    /// stat information; `fresh_stats` supplies stats for files that were just written.
+    /// stat information; `fresh_stats` supplies stats for files that were just written with the
+    /// content that `flat` has for them.
     pub fn write_index_from_flat(&self, flat: &FlatTree, fresh_stats: &BTreeMap<BString, Stat>) -> Result<()> {
         let old = self.load_index()?;
         let base = old.checksum();
@@ -45,8 +47,12 @@ impl Repo {
         }
         let sparse = self.sparse()?;
         let mut state = gix::index::State::new(self.object_hash());
+        // The kept stats are as trustworthy as they were in the index they come from.
+        state.set_timestamp(old.timestamp());
         for (path, entry) in flat {
+            let mut flags = Flags::empty();
             let stat = if let Some(stat) = fresh_stats.get(path) {
+                flags |= Flags::UPTODATE;
                 *stat
             } else if let Some((old_entry, old_flat)) = old_entries.get(path.as_bstr())
                 && old_flat == entry
@@ -55,11 +61,9 @@ impl Repo {
             } else {
                 Stat::default()
             };
-            let flags = if sparse.as_ref().is_some_and(|s| !s.includes(path.as_ref())) {
-                Flags::SKIP_WORKTREE | Flags::EXTENDED
-            } else {
-                Flags::empty()
-            };
+            if sparse.as_ref().is_some_and(|s| !s.includes(path.as_ref())) {
+                flags |= Flags::SKIP_WORKTREE | Flags::EXTENDED;
+            }
             state.dangerously_push_entry(stat, entry.id, flags, entry.index_mode(), path.as_ref());
         }
         state.sort_entries();
@@ -72,10 +76,63 @@ impl Repo {
     /// none). Git holds `index.lock` for its whole read-modify-write; Veyra checks the file under
     /// that same lock instead, so a concurrent `git add` makes Veyra fail loudly rather than
     /// silently dropping what Git staged.
+    ///
+    /// The timestamp of `index` must be that of the index its entries come from. Entries that were
+    /// racy in it (see [`crate::racy`]) are compared with the worktree. Flag those whose content was
+    /// looked at just now with [`Flags::UPTODATE`] to save reading their files again.
     pub fn write_index_checked(&self, index: &mut gix::index::File, base: Option<ObjectId>) -> Result<()> {
         index.remove_tree();
+        self.replace_index(base, |out, now| {
+            let hidden = self.newly_hidden_edits(index, now);
+            racy::distrust(index, &hidden);
+            for entry in index.entries_mut() {
+                entry.flags.remove(Flags::UPTODATE);
+            }
+            index
+                .write_to(out, gix::index::write::Options::default())
+                .map_err(|e| anyhow!("could not write the index: {e}"))?;
+            Ok(())
+        })
+    }
+
+    /// Replace the index by a copy of an index file saved earlier, as it is. Only if an edit would be
+    /// hidden by the copy being newer than the original, its entry is changed.
+    pub fn restore_index_file(&self, bytes: &[u8]) -> Result<()> {
+        let current = self.load_index()?;
+        let (state, _) =
+            gix::index::State::from_bytes(bytes, current.timestamp(), self.object_hash(), Default::default())
+                .map_err(|e| anyhow!("could not read the saved index: {e}"))?;
+        let mut saved = gix::index::File::from_state(state, self.index_path());
+        self.replace_index(current.checksum(), |mut out, now| {
+            let mut hidden = self.newly_hidden_edits(&saved, now);
+            // How old the saved index was isn't known. An entry that the current index has too is as
+            // racy as it is there; any other one may have been racy.
+            hidden.extend(self.hidden_edits(&saved, |entry, path| {
+                !current.entry_by_path(path).is_some_and(|e| e.id == entry.id && e.stat == entry.stat)
+            }));
+            // (A split index has only some of the entries, and can't be written from those.)
+            if hidden.is_empty() || saved.link().is_some() {
+                out.write_all(bytes).context("could not write the index")?;
+                return Ok(());
+            }
+            racy::distrust(&mut saved, &hidden);
+            saved.remove_tree();
+            saved
+                .write_to(&mut out, gix::index::write::Options::default())
+                .map_err(|e| anyhow!("could not write the index: {e}"))?;
+            Ok(())
+        })
+    }
+
+    /// Replace the index file by what `write` puts out, under the lock and if the file is still the
+    /// one `base` describes. `write` is given the modification time that the new file will have.
+    fn replace_index(
+        &self,
+        base: Option<ObjectId>,
+        write: impl FnOnce(&mut dyn std::io::Write, racy::Tick) -> Result<()>,
+    ) -> Result<()> {
         let path = self.index_path();
-        let lock = gix::lock::File::acquire_to_update_resource(
+        let mut lock = gix::lock::File::acquire_to_update_resource(
             &path,
             gix::lock::acquire::Fail::AfterDurationWithBackoff(std::time::Duration::from_secs(2)),
             None,
@@ -89,11 +146,14 @@ impl Repo {
                  hint: run the command again"
             );
         }
+        // The new index vouches for what the files contained when `write` looked at them, not for
+        // edits since then. So it gets the time from before that, by the filesystem's clock.
+        let now = lock.with_mut(|f| f.metadata()?.modified()).context("could not lock the index")?;
         let mut out = std::io::BufWriter::with_capacity(64 * 1024, lock);
-        index
-            .write_to(&mut out, gix::index::write::Options::default())
-            .map_err(|e| anyhow!("could not write the index: {e}"))?;
-        let lock = out.into_inner().map_err(|e| anyhow!("could not write the index: {}", e.error()))?;
+        write(&mut out, now.into())?;
+        let mut lock = out.into_inner().map_err(|e| anyhow!("could not write the index: {}", e.error()))?;
+        // Where the time can't be set, the index is as good as one from Git.
+        let _ = lock.with_mut(|f| f.set_modified(now));
         lock.commit().map_err(|e| anyhow!("could not replace the index: {e}"))?;
         Ok(())
     }
@@ -188,7 +248,7 @@ impl Repo {
             removal_set.contains(&path) || upsert_paths.contains(&path)
         });
         for (path, entry, stat, is_new) in &upserts {
-            index.dangerously_push_entry(*stat, entry.id, Flags::empty(), entry.index_mode(), path.as_ref());
+            index.dangerously_push_entry(*stat, entry.id, Flags::UPTODATE, entry.index_mode(), path.as_ref());
             if *is_new {
                 outcome.added.push(path.clone());
             } else {

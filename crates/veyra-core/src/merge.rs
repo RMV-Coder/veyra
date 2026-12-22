@@ -414,7 +414,7 @@ impl Repo {
                 index.dangerously_push_entry(
                     stat,
                     entry.id,
-                    gix::index::entry::Flags::empty(),
+                    gix::index::entry::Flags::UPTODATE,
                     entry.index_mode(),
                     path.as_ref(),
                 );

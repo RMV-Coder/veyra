@@ -168,13 +168,13 @@ fn apply_views(
 
     // --- perform, worktree first so index stats are fresh ------------------------------
     let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(&index_to), &index_to, &current_wt)?;
-    let stats: BTreeMap<BString, _> = repo.write_worktree(&worktree_writes, AttributeSource::Target(&attributes))?;
+    let mut stats: BTreeMap<BString, _> =
+        repo.write_worktree(&worktree_writes, AttributeSource::Target(&attributes))?;
+    // What was written may differ from what is staged. The index must not say that it's the same.
+    let written: BTreeMap<&BString, _> = worktree_writes.iter().map(|(p, e)| (p, *e)).collect();
+    stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.get(p).copied());
     if let Some(blob) = raw_index {
-        let bytes = repo.read_blob(parse_id(&blob)?)?;
-        let path = repo.index_path();
-        let tmp = path.with_extension("veyra-tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path).context("could not restore the index")?;
+        repo.restore_index_file(&repo.read_blob(parse_id(&blob)?)?).context("could not restore the index")?;
     } else if !index_change.applied.is_empty() || !stats.is_empty() {
         repo.write_index_from_flat(&index_change.result, &stats)?;
     }

@@ -33,6 +33,7 @@ pub mod patches;
 pub mod pick;
 pub mod promisor;
 pub mod push;
+mod racy;
 pub mod refs;
 pub mod release;
 pub mod remote;

@@ -512,6 +512,7 @@ impl Repo {
         }
         // Persist refreshed stat information like `git status` does, so the next scan is fast —
         // but only onto the exact index the scan read (checked under the lock); it's just a cache.
+        let marked = iter.outcome_mut().map(|o| self.emptied_files_marked_as_edited(&o.worktree_index));
         let scanned = iter.outcome_mut().and_then(|o| match &o.worktree_index {
             gix::worktree::IndexPersistedOrInMemory::Persisted(f) => f.checksum(),
             _ => None,
@@ -525,8 +526,14 @@ impl Repo {
             if refreshed.iter().all(|(i, _)| *i < entries.len()) {
                 for (i, stat) in refreshed {
                     entries[i].stat = stat;
+                    entries[i].flags |= gix::index::entry::Flags::UPTODATE;
                 }
                 let _ = self.write_index_checked(&mut fresh, Some(base));
+            }
+        }
+        for path in marked.unwrap_or_default() {
+            if !out.modified.contains(&path) && !out.deleted.contains(&path) {
+                out.modified.push(path);
             }
         }
         out.conflicted = conflicted.into_iter().collect();
@@ -536,6 +543,26 @@ impl Repo {
         out.deleted.dedup();
         out.untracked.sort();
         Ok(out)
+    }
+
+    /// A size of 0 in the index marks the file as edited, unless what is staged is empty (see
+    /// [`crate::racy`]). gitoxide takes a file that was emptied after that for unchanged.
+    fn emptied_files_marked_as_edited(&self, index: &gix::index::State) -> Vec<BString> {
+        use gix::index::entry::{Flags, Mode};
+        let Ok(workdir) = self.workdir() else { return Vec::new() };
+        let is_empty = |path: &BStr| {
+            crate::repo::fs_path(path)
+                .is_ok_and(|p| std::fs::symlink_metadata(workdir.join(p)).is_ok_and(|md| md.is_file() && md.len() == 0))
+        };
+        let emptied = self.hidden_edits(index, |entry, path| {
+            entry.stat.size == 0
+                && entry.stat.mtime.secs != 0
+                && !entry.id.is_empty_blob()
+                && entry.mode != Mode::SYMLINK
+                && !entry.flags.intersects(Flags::ASSUME_VALID | Flags::SKIP_WORKTREE)
+                && is_empty(path)
+        });
+        emptied.into_iter().map(|i| index.entries()[i].path(index).to_owned()).collect()
     }
 
     /// Where an untracked link took the place of a directory with tracked files, the scan looks at the
@@ -593,6 +620,10 @@ impl Repo {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("could not read {path}")),
         };
+        // Taken before the content is read: an edit in between must not look like it was read.
+        let meta = gix::index::fs::Metadata::from_path_no_follow(&fs_path)
+            .with_context(|| format!("could not stat {path}"))?;
+        let stat = gix::index::entry::Stat::from_fs(&meta).unwrap_or_default();
         let (data, kind) = if md.is_symlink() {
             let target = crate::repo::read_link_as_git(&fs_path).with_context(|| format!("could not read {path}"))?;
             (target, EntryKind::Link)
@@ -620,9 +651,6 @@ impl Repo {
         let id = batch.add(data)?;
         let caps = self.git.filesystem_options()?;
         let kind = adjust_kind(previous_kind, kind, &caps);
-        let meta = gix::index::fs::Metadata::from_path_no_follow(&fs_path)
-            .with_context(|| format!("could not stat {path}"))?;
-        let stat = gix::index::entry::Stat::from_fs(&meta).unwrap_or_default();
         Ok(Some((FlatEntry { kind, id }, stat)))
     }
 
@@ -712,6 +740,17 @@ impl Repo {
     /// Read a worktree file and convert it to its git-internal form (clean filter) without
     /// writing it to the object database. Used for diffs.
     pub fn read_worktree_as_git(&self, path: &BStr) -> Result<Option<Vec<u8>>> {
+        let (mut pipeline, index) = self.git.filter_pipeline(None)?;
+        self.read_worktree_with(&mut pipeline, &index, path)
+    }
+
+    /// [`Self::read_worktree_as_git`] for reading many files.
+    pub(crate) fn read_worktree_with(
+        &self,
+        pipeline: &mut gix::filter::Pipeline<'_>,
+        index: &gix::index::State,
+        path: &BStr,
+    ) -> Result<Option<Vec<u8>>> {
         let workdir = self.workdir()?;
         let fs_path = workdir.join(crate::repo::fs_path(path)?);
         if crate::repo::is_beyond_symlink(workdir, path)? {
@@ -728,12 +767,11 @@ impl Repo {
         if !md.is_file() {
             return Ok(None);
         }
-        let (mut pipeline, index) = self.git.filter_pipeline(None)?;
         let file = std::fs::File::open(&fs_path)?;
         let rela = crate::repo::fs_path(path)?;
         let mut out = Vec::new();
         use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
-        match pipeline.convert_to_git(file, &rela, &index)? {
+        match pipeline.convert_to_git(file, &rela, index)? {
             ToGitOutcome::Unchanged(mut f) => {
                 f.read_to_end(&mut out)?;
             }

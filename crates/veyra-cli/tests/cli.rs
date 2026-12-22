@@ -5406,3 +5406,255 @@ fn a_junction_is_a_link_that_is_not_followed_out_of_the_repository() {
     assert!(!env.repo.join("out").exists());
     assert_eq!(exact_files(&outside), before);
 }
+
+/// 2001-09-09, long before any index the tests write.
+fn long_ago() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+}
+
+fn set_mtime(path: &std::path::Path, mtime: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+}
+
+/// `git status` that doesn't refresh the index.
+fn git_status(env: &Env) -> String {
+    env.git(&["--no-optional-locks", "status", "--porcelain"])
+}
+
+impl Env {
+    /// Write `content` to `path` with the modification time [`long_ago`].
+    fn write_long_ago(&self, path: &str, content: &str) {
+        self.write(path, content);
+        set_mtime(&self.repo.join(path), long_ago());
+    }
+
+    /// Make the index as old as the files written with [`Env::write_long_ago`], so that their
+    /// entries are racy: they could have been edited since, in the same tick of the clock.
+    fn make_index_racy(&self) {
+        set_mtime(&self.repo.join(".git/index"), long_ago());
+    }
+}
+
+/// `f` was edited without changing its size or modification time, right after it was staged. Only
+/// the index being no newer than `f` gives that away.
+fn racily_clean_env() -> Env {
+    let env = Env::new();
+    // The change time can't be set, and must not give the edit away.
+    env.git(&["config", "core.trustCTime", "false"]);
+    for path in ["old", "staged", "gone"] {
+        env.write(path, &format!("{path}\n"));
+    }
+    env.write_long_ago("f", "aaaa\n");
+    env.write_long_ago("same", "same\n");
+    env.write_long_ago("empty", "");
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "one"]);
+    env.git(&["switch", "-qc", "side"]);
+    env.write("onside", "side\n");
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "two"]);
+    env.git(&["switch", "-q", "main"]);
+    env.write("staged", "changed\n");
+    env.ok(&["add", "staged"]);
+    env.write("new", "new\n");
+    env.make_index_racy();
+    env.write_long_ago("f", "cccc\n");
+    assert!(git_status(&env).contains(" M f\n"), "{}", git_status(&env));
+    env
+}
+
+/// The size recorded in the index for `path`.
+fn index_size(env: &Env, path: &str) -> String {
+    let debug = env.git(&["ls-files", "--debug", "--", path]);
+    let size = debug.lines().find_map(|l| l.trim().strip_prefix("size: ")).unwrap();
+    size.split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn writing_the_index_does_not_hide_a_racily_clean_edit() {
+    require_git!();
+    let writers: &[&[&str]] = &[
+        &["add", "new"],
+        &["restore", "--staged", "staged"],
+        &["unstage", "staged"],
+        &["reset", "HEAD"],
+        &["rm", "--cached", "gone"],
+        &["mv", "old", "moved"],
+        &["switch", "side"],
+        &["merge", "side"],
+        &["undo"],
+    ];
+    let mut hidden = Vec::new();
+    for args in writers {
+        let env = racily_clean_env();
+        if args[0] == "merge" {
+            env.git(&["reset", "-q", "staged"]);
+            env.write("staged", "staged\n");
+            // Git has marked the entry of `f`. Start over.
+            env.write_long_ago("f", "aaaa\n");
+            env.git(&["status"]);
+            env.make_index_racy();
+            env.write_long_ago("f", "cccc\n");
+        }
+        env.ok(args);
+        let index_time = std::fs::metadata(env.repo.join(".git/index")).unwrap().modified().unwrap();
+        assert!(index_time > long_ago(), "{args:?} should write the index");
+        assert_eq!(env.read("f").as_deref(), Some("cccc\n"), "{args:?}");
+        if !git_status(&env).contains(" M f\n") {
+            hidden.push(format!("git status after {args:?}"));
+        }
+        // An unchanged racy file is not marked: a content check finds nothing to mark.
+        assert_eq!(index_size(&env, "same"), "5", "{args:?}");
+        assert_eq!(env.git(&["diff-files", "--name-only", "--", "same", "empty"]), "", "{args:?}");
+        if !env.ok(&["status", "--short"]).lines().any(|l| l.ends_with("M f")) {
+            hidden.push(format!("veyra status after {args:?}"));
+        }
+        env.ok(&["commit", "-a", "-m", "all"]);
+        if env.git(&["show", "HEAD:f"]) != "cccc\n" {
+            hidden.push(format!("commit -a after {args:?}"));
+        }
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+    }
+    assert!(hidden.is_empty(), "the edit of f is hidden from:\n{}", hidden.join("\n"));
+}
+
+#[test]
+fn only_racy_entries_are_read_again_when_the_index_is_written() {
+    require_git!();
+    let env = Env::new();
+    env.git(&["config", "core.trustCTime", "false"]);
+    // A clean filter shows which files are read.
+    let log = env.home.join("cleaned").to_string_lossy().replace('\\', "/");
+    env.git(&["config", "filter.log.clean", &format!("echo %f >> '{log}'; cat")]);
+    env.git(&["config", "filter.log.smudge", "cat"]);
+    env.write(".gitattributes", "*.x filter=log\n");
+    env.write("settled.x", "settled\n");
+    set_mtime(&env.repo.join("settled.x"), long_ago() - std::time::Duration::from_secs(100));
+    env.write_long_ago("racy.x", "racy\n");
+    env.git(&["add", "."]);
+    env.make_index_racy();
+    std::fs::remove_file(&log).unwrap();
+    env.write("new", "new\n");
+    env.ok(&["add", "new"]);
+    let cleaned = std::fs::read_to_string(&log).unwrap();
+    assert!(cleaned.contains("racy.x"), "{cleaned}");
+    assert!(!cleaned.contains("settled.x"), "{cleaned}");
+    // Now nothing is racy any more.
+    std::fs::remove_file(&log).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    env.write("new2", "new2\n");
+    env.ok(&["add", "new2"]);
+    assert!(!std::path::Path::new(&log).exists(), "{:?}", std::fs::read_to_string(&log));
+}
+
+/// Git marks an entry whose edit would be hidden with the size 0. If the file is then emptied, the
+/// size matches again, but it isn't clean.
+#[test]
+fn an_emptied_file_is_not_mistaken_for_an_entry_git_marked() {
+    require_git!();
+    let env = racily_clean_env();
+    env.git(&["add", "new"]);
+    assert_eq!(index_size(&env, "f"), "0");
+    env.write_long_ago("f", "");
+    assert!(git_status(&env).contains(" M f\n"), "{}", git_status(&env));
+    let status = env.ok(&["status", "--short"]);
+    assert!(status.lines().any(|l| l.ends_with("M f")), "{status}");
+    assert!(!status.contains("empty"), "{status}");
+    env.ok(&["commit", "-a", "-m", "all"]);
+    assert_eq!(env.git(&["show", "HEAD:f"]), "");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn writing_the_index_keeps_entries_that_are_not_plain_files() {
+    require_git!();
+    let env = racily_clean_env();
+    // A submodule, and entries Git was told not to look at.
+    env.git(&["init", "-q", "sub"]);
+    env.git(&["-C", "sub", "commit", "-q", "--allow-empty", "-m", "sub"]);
+    env.git(&["-c", "advice.addEmbeddedRepo=false", "add", "sub"]);
+    env.git(&["update-index", "--assume-unchanged", "old"]);
+    env.git(&["update-index", "--skip-worktree", "gone"]);
+    std::fs::remove_file(env.repo.join("gone")).unwrap();
+    let before = (env.git(&["ls-files", "-v"]), env.git(&["ls-files", "-s"]));
+    env.make_index_racy();
+    env.write_long_ago("f", "dddd\n");
+    env.write("new", "new\n");
+    env.ok(&["add", "new"]);
+    env.git(&["rm", "-q", "--cached", "new"]);
+    assert_eq!((env.git(&["ls-files", "-v"]), env.git(&["ls-files", "-s"])), before);
+    assert!(git_status(&env).contains(" M f\n"), "{}", git_status(&env));
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+/// The same for a symbolic link that was replaced by one with a target of the same length.
+#[cfg(unix)]
+#[test]
+fn writing_the_index_does_not_hide_a_racily_clean_link() {
+    require_git!();
+    let env = Env::new();
+    env.git(&["config", "core.trustCTime", "false"]);
+    // The new link has another inode.
+    env.git(&["config", "core.checkStat", "minimal"]);
+    let link = |target: &str| {
+        let path = env.repo.join("link");
+        let _ = std::fs::remove_file(&path);
+        symlink(target, &path).unwrap();
+        assert!(Command::new("touch").args(["-h", "-t", "200109090000.00"]).arg(&path).status().unwrap().success());
+    };
+    link("aaaa");
+    env.git(&["add", "link"]);
+    env.git(&["commit", "-qm", "one"]);
+    set_mtime(&env.repo.join(".git/index"), long_ago() - std::time::Duration::from_secs(7 * 86400));
+    link("cccc");
+    assert_eq!(git_status(&env), " M link\n");
+    env.write("new", "new\n");
+    env.ok(&["add", "new"]);
+    assert!(git_status(&env).contains(" M link\n"), "{}", git_status(&env));
+}
+
+/// Undo puts back an edit that wasn't staged: the index must not say that the file it just wrote is
+/// what is staged. (An index much newer than the file rules out that only the time saves it.)
+#[test]
+fn undo_does_not_record_an_unstaged_edit_as_staged() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("f", "aaaa\n", "one");
+    env.write("f", "cccc\n");
+    env.ok(&["restore", "f"]);
+    // Undo writes the file in another second, so its time differs from the one in the index.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    env.ok(&["undo"]);
+    assert_eq!(env.read("f").as_deref(), Some("cccc\n"));
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(1000);
+    set_mtime(&env.repo.join(".git/index"), future);
+    assert_eq!(git_status(&env), " M f\n");
+    let status = env.ok(&["status", "--short"]);
+    assert!(status.lines().any(|l| l.ends_with("M f")), "{status}");
+}
+
+/// Undo of an operation in a conflicted merge restores a saved copy of the index, which makes it
+/// newer than the entries in it.
+#[test]
+fn undo_to_a_conflicted_index_does_not_hide_a_racily_clean_edit() {
+    require_git!();
+    let env = Env::new();
+    env.git(&["config", "core.trustCTime", "false"]);
+    env.write("c", "base\n");
+    env.write_long_ago("f", "aaaa\n");
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["switch", "-qc", "side"]);
+    env.commit_file("c", "side\n", "side");
+    env.git(&["switch", "-q", "main"]);
+    env.commit_file("c", "main\n", "main");
+    env.veyra(&["merge", "side"]).assert().failure();
+    env.make_index_racy();
+    env.write_long_ago("f", "cccc\n");
+    let before = (git_status(&env), env.git(&["ls-files", "-s"]));
+    assert_eq!(before.0, "UU c\n M f\n");
+    env.write("c", "resolved\n");
+    env.ok(&["add", "c"]);
+    env.ok(&["undo"]);
+    assert_eq!((git_status(&env), env.git(&["ls-files", "-s"])), before);
+}
