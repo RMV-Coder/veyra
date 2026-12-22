@@ -3,6 +3,25 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.21
+
+- **Fixed:** on Windows, a path whose directories no longer exist was refused with
+  `… is outside the repository`. After `d` was deleted, `veyra add d/e/f` couldn't stage the
+  deletion and `veyra restore d/e/f` (also with `--source`) couldn't bring the file back, because
+  Veyra looked only one directory up for a part of the path that exists. It now goes up as far as
+  needed, as Git does. This covers every command that takes paths: `add`, `restore`, `unstage`,
+  `checkout --`, `rm`, `reset`, `diff`, `grep`, `clean`, `blame`, `mv`, `checkpoint diff` and
+  `checkpoint restore`. On Linux and macOS it only happened when the path (or `-C`) went to the
+  repository through a symbolic link.
+- **Fixed:** a missing path below a link (a symbolic link, or a junction on Windows) that leads out
+  of the repository, such as `link/missing/x`, was taken for a path inside it on Linux and macOS.
+  It is refused now, and so is a path below a link that leads nowhere.
+- **Fixed:** with a relative `-C` directory, such as `veyra -C . add ../k`, a path outside the
+  repository was taken for the one of the same name inside, and a deleted file at the top was
+  refused.
+- **Fixed:** the `outside the repository` message no longer shows the repository's path with a
+  `\\?\` in front on Windows.
+
 ## 1.3.20
 
 - **Fixed:** files were written with the wrong line endings when a checkout brought in, changed or

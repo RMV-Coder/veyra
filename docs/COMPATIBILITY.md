@@ -55,6 +55,11 @@ and what is not supported yet.
   `add -u` and `commit -a` with such files changed. One deliberate difference: for an ignored
   file or directory with such a name, `veyra add` stops with the usual message, while Git skips
   it silently.
+* **Paths in deleted directories.** The suite deletes a directory and gives Git and Veyra the same
+  paths below it (plain, `./`, `..`, a wildcard, absolute, and from another directory) for `add`,
+  `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
+  and compares the results. Paths outside the repository stay refused, also when they are missing
+  or lead out through a symbolic link or junction.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

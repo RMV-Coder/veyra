@@ -4875,3 +4875,177 @@ fn undo_and_checkpoint_restore_bring_back_the_exact_line_endings() {
     assert_eq!(env.read("other/o.txt").as_deref(), Some("dos\r\nedit\r\n"));
     assert_eq!(env.read(".gitattributes").as_deref(), Some("* text eol=lf\n"), "only the named file is restored");
 }
+
+/// Tracked: `d/e/f`, `d/e/g`, `d/h`, `k` and `sub/s` in `base`; `gone` is a commit later, without
+/// `d`. `ROOT` in the arguments stands for the repository's directory.
+fn missing_parents_env() -> Env {
+    let env = Env::new();
+    for path in ["d/e/f", "d/e/g", "d/h", "k", "sub/s"] {
+        env.write(path, &format!("{path}\n"));
+    }
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["tag", "base"]);
+    env.git(&["switch", "-qc", "gone"]);
+    env.git(&["rm", "-qr", "d"]);
+    env.git(&["commit", "-qm", "gone"]);
+    env.git(&["switch", "-q", "main"]);
+    env
+}
+
+/// Run `args` with Git and with Veyra in `dir`, each time after `setup`, and check that both give
+/// the same success, output of `git status` and files (and output, if `args` is a `diff`).
+fn assert_same_as_git(env: &Env, dir: &str, args: &[&str], setup: &dyn Fn(&Env)) {
+    let root = env.repo.to_str().unwrap();
+    let results = [false, true].map(|veyra| {
+        env.git(&["reset", "-q", "--hard"]);
+        env.git(&["clean", "-qfdx"]);
+        env.git(&["switch", "-q", "main"]);
+        setup(env);
+        // `veyra rm` and `veyra reset` have no -q.
+        let args: Vec<String> =
+            args.iter().filter(|a| !(veyra && **a == "-q")).map(|a| a.replace("ROOT", root)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = tool(env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
+        let stdout = if args[0] == "diff" { String::from_utf8(out.stdout).unwrap() } else { String::new() };
+        let status = env.git(&["status", "--porcelain", "-uall"]);
+        (
+            out.status.success(),
+            status,
+            exact_files(&env.repo),
+            stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    });
+    let [git, veyra] = &results;
+    assert_eq!(
+        (veyra.0, &veyra.1, &veyra.2, &veyra.3),
+        (git.0, &git.1, &git.2, &git.3),
+        "left: veyra, right: git, for {args:?} in {dir:?}\nveyra said: {}\ngit said: {}",
+        veyra.4,
+        git.4
+    );
+}
+
+/// A path keeps its meaning when the directories it is in no longer exist, however it is spelled.
+#[test]
+fn paths_in_deleted_directories_work_like_in_git() {
+    require_git!();
+    let env = missing_parents_env();
+    let deleted = |env: &Env| std::fs::remove_dir_all(env.repo.join("d")).unwrap();
+    let staged = |env: &Env| drop(env.git(&["rm", "-rq", "d"]));
+    let gone = |env: &Env| drop(env.git(&["switch", "-q", "gone"]));
+    let spellings = [
+        ("", "d/e/f"),
+        ("", "./d/e/f"),
+        ("", "sub/../d/x/../e/f"),
+        ("", "d/e"),
+        ("", "d/e/"),
+        ("", "d/e/*"),
+        ("", "ROOT/d/e/f"),
+        ("sub", "../d/e/f"),
+        ("sub", "ROOT/d/e"),
+    ];
+    for (dir, path) in spellings {
+        assert_same_as_git(&env, dir, &["add", path], &deleted);
+        assert_same_as_git(&env, dir, &["restore", "--source=HEAD~1", path], &gone);
+    }
+    for (dir, path) in [("", "d/e/f"), ("sub", "../d/e")] {
+        assert_same_as_git(&env, dir, &["restore", path], &deleted);
+        assert_same_as_git(&env, dir, &["checkout", "--", path], &deleted);
+        assert_same_as_git(&env, dir, &["rm", "-q", "-r", "--cached", path], &deleted);
+        assert_same_as_git(&env, dir, &["diff", "--name-only", "--", path], &deleted);
+        assert_same_as_git(&env, dir, &["diff", "--cached", "--name-only", "--", path], &staged);
+        assert_same_as_git(&env, dir, &["restore", "--staged", path], &staged);
+        assert_same_as_git(&env, dir, &["reset", "-q", "--", path], &staged);
+        assert_same_as_git(&env, dir, &["restore", "--source=HEAD~1", "--staged", path], &gone);
+    }
+    // Without `--`, and with Veyra's `-C` (here relative, like the paths).
+    assert_same_as_git(&env, "", &["checkout", "d/e/f"], &deleted);
+    assert_same_as_git(&env, "", &["-C", ".", "add", "d/e/f"], &deleted);
+    assert_same_as_git(&env, "", &["-C", "sub", "restore", "../d/e/f"], &deleted);
+    // A file in the place of one of the directories.
+    let replaced = |env: &Env| {
+        std::fs::remove_dir_all(env.repo.join("d")).unwrap();
+        env.write("d", "now a file\n");
+    };
+    assert_same_as_git(&env, "", &["rm", "-q", "--cached", "d/e/f"], &replaced);
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+
+    // Commands Git has no counterpart for, or that need no file on disk.
+    env.git(&["reset", "-q", "--hard", "base"]);
+    env.ok(&["checkpoint", "-m", "all there"]);
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["checkpoint", "list", "--json"])).unwrap();
+    let id = list[0]["id"].as_str().unwrap().to_owned();
+    deleted(&env);
+    assert!(env.ok(&["blame", "d/e/f"]).contains("d/e/f"));
+    env.ok(&["checkpoint", "restore", &id, "d/e/f"]);
+    assert_eq!(env.git(&["status", "--porcelain"]), " D d/e/g\n D d/h\n");
+    // A restore can be undone, and leaves no directory behind that wasn't there.
+    deleted(&env);
+    env.ok(&["restore", "d/e/f"]);
+    assert_eq!(env.read("d/e/f").as_deref(), Some("d/e/f\n"));
+    env.ok(&["undo"]);
+    assert!(!env.repo.join("d").exists());
+}
+
+/// Make `link` a link to the directory `target` (a junction on Windows, which needs no privilege).
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+}
+
+/// The other side of it: missing directories don't make a path outside the repository look as if
+/// it were inside.
+#[test]
+fn paths_outside_the_repository_are_refused_also_if_missing() {
+    require_git!();
+    let env = missing_parents_env();
+    let outside = env.home.join("outside");
+    std::fs::create_dir_all(outside.join("dir")).unwrap();
+    link_dir(&outside, &env.repo.join("link"));
+    let dangling = env.home.join("dangling");
+    std::fs::create_dir_all(&dangling).unwrap();
+    link_dir(&dangling, &env.repo.join("broken"));
+    std::fs::remove_dir(&dangling).unwrap();
+    let before = env.git(&["status", "--porcelain"]);
+
+    let home = env.home.to_str().unwrap();
+    let sibling = format!("{}-other/d/e/f", env.repo.to_str().unwrap());
+    let absolute = format!("{home}/missing/tools/x");
+    for (dir, path) in [
+        ("", "../missing/tools/x"),
+        ("", "../x"),
+        ("", "d/../../missing/tools/x"),
+        ("", "missing/../../tools/x"),
+        ("sub", "../../missing/tools/x"),
+        ("", &absolute),
+        ("", &sibling),
+        ("", "link/x"),
+        ("", "link/dir/x"),
+        ("", "link/missing/tools/x"),
+        ("sub", "../link/missing/tools/x"),
+        ("", "broken/x"),
+        ("", "broken/missing/tools/x"),
+    ] {
+        for command in [&["add"] as &[&str], &["restore"], &["checkout", "--"], &["rm", "--cached"], &["mv", "k"]] {
+            let args = [command, &[path]].concat();
+            let out = env.veyra(&args).current_dir(env.repo.join(dir)).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?} in {dir:?}");
+            let why = if path.starts_with("broken") { "through a broken link" } else { "outside the repository" };
+            assert!(err.contains(why), "{args:?} in {dir:?}: {err}");
+            assert!(err.contains(path) && !err.contains(r"\\?\"), "{args:?} in {dir:?}: {err}");
+        }
+    }
+    // `-C .` makes the paths relative to a relative directory.
+    env.veyra(&["-C", ".", "add", "../k"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("outside the repository"));
+    assert_eq!(env.git(&["status", "--porcelain"]), before);
+    assert_eq!(exact_files(&outside), Default::default());
+    assert!(!dangling.exists());
+}

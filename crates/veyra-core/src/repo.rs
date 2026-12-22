@@ -322,26 +322,18 @@ impl Repo {
     }
 
     /// Convert a user-supplied filesystem path (relative to `cwd`) into a repository-relative path.
+    /// Neither the path nor the directories it is in have to exist. Fails if it is outside the
+    /// repository, also when it gets there through a link.
     pub fn to_repo_path(&self, cwd: &Path, user_path: &str) -> Result<BString> {
         let workdir = std::fs::canonicalize(self.workdir()?)?;
-        let joined = cwd.join(user_path);
-        let abs = normalize_lexically(&joined);
-        let abs = match std::fs::canonicalize(&abs) {
-            Ok(p) => p,
-            Err(_) => {
-                // The path may not exist (deleted file). Canonicalise its parent instead.
-                let parent = abs.parent().map(Path::to_path_buf).unwrap_or_default();
-                let name = abs.file_name().map(|n| n.to_owned());
-                let parent = std::fs::canonicalize(&parent).unwrap_or(parent);
-                match name {
-                    Some(n) => parent.join(n),
-                    None => parent,
-                }
-            }
-        };
+        let mut abs = cwd.join(user_path);
+        if abs.is_relative() {
+            abs = std::env::current_dir()?.join(abs);
+        }
+        let abs = canonicalize_existing(&normalize_lexically(&abs), user_path)?;
         let rel = abs
             .strip_prefix(&workdir)
-            .map_err(|_| anyhow!("'{user_path}' is outside the repository at {}", workdir.display()))?;
+            .map_err(|_| anyhow!("'{user_path}' is outside the repository at {}", without_verbatim_prefix(&workdir)))?;
         let mut out = String::new();
         for (i, comp) in rel.components().enumerate() {
             if i > 0 {
@@ -350,6 +342,36 @@ impl Repo {
             out.push_str(&comp.as_os_str().to_string_lossy());
         }
         Ok(out.into())
+    }
+}
+
+/// Canonicalise the part of `path` that exists, and append the rest as it is. `path` is absolute and
+/// has no `.` or `..`; `user_path` is how the user wrote it.
+fn canonicalize_existing(path: &Path, user_path: &str) -> Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            return Ok(match path.strip_prefix(ancestor) {
+                Ok(missing) if !missing.as_os_str().is_empty() => real.join(missing),
+                _ => real,
+            });
+        }
+        // The path itself may be a broken link, which can be tracked. But what is below one is
+        // wherever the link points, not here.
+        if ancestor != path && std::fs::symlink_metadata(ancestor).is_ok_and(|md| md.is_symlink()) {
+            bail!("'{user_path}' goes through a broken link: {}", ancestor.display());
+        }
+    }
+    Ok(path.to_owned())
+}
+
+/// A canonical path for display. On Windows those start with `\\?\` (or `\\?\UNC\`), which nobody
+/// types.
+fn without_verbatim_prefix(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
     }
 }
 
@@ -387,4 +409,61 @@ fn check_supported(git: &gix::Repository) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(&dir.path().join("repo"), Some("main")).unwrap();
+        std::fs::create_dir_all(dir.path().join("repo/sub")).unwrap();
+        std::fs::write(dir.path().join("repo/file"), "").unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn a_path_in_missing_directories_is_still_a_path_in_the_repository() {
+        let (dir, repo) = repo();
+        let root = dir.path().join("repo");
+        for (cwd, path) in [
+            ("", "a/b/c/d"),
+            ("", "./a/b/./c/d"),
+            ("", "a/b/x/../c/d"),
+            ("", "missing/../a/b/c/d"),
+            ("sub", "../a/b/c/d"),
+            ("sub", "../../repo/a/b/c/d"),
+        ] {
+            assert_eq!(repo.to_repo_path(&root.join(cwd), path).unwrap(), "a/b/c/d", "{path} in {cwd:?}");
+        }
+        let absolute = root.join("a/b/c/d");
+        assert_eq!(repo.to_repo_path(&root, absolute.to_str().unwrap()).unwrap(), "a/b/c/d");
+        assert_eq!(repo.to_repo_path(&root.join("sub"), "a/b").unwrap(), "sub/a/b");
+        // A file where a directory was.
+        assert_eq!(repo.to_repo_path(&root, "file/a/b").unwrap(), "file/a/b");
+    }
+
+    #[test]
+    fn a_path_outside_the_repository_is_refused_also_if_missing() {
+        let (dir, repo) = repo();
+        let root = dir.path().join("repo");
+        let sibling = dir.path().join("repo-2/a/b");
+        for path in ["..", "../x", "../missing/a/b", "a/../../missing/b", sibling.to_str().unwrap()] {
+            let err = repo.to_repo_path(&root, path).unwrap_err().to_string();
+            assert!(err.contains("outside the repository"), "{path}: {err}");
+            assert!(!err.contains(r"\\?\"), "{err}");
+        }
+    }
+
+    #[test]
+    fn canonical_paths_are_shown_as_people_write_them() {
+        for (path, shown) in [
+            (r"\\?\C:\work\repo", r"C:\work\repo"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+            ("/work/repo", "/work/repo"),
+        ] {
+            assert_eq!(without_verbatim_prefix(Path::new(path)), shown);
+        }
+    }
 }
