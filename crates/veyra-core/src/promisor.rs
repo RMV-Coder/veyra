@@ -21,6 +21,7 @@ use gix::protocol::fetch::{Arguments, Negotiate, negotiate};
 
 use crate::Repo;
 use crate::flat::FlatTree;
+use crate::worktree::AttributeSource;
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -411,7 +412,7 @@ impl Repo {
             .filter(|(p, _)| sparse.as_ref().is_none_or(|s| s.includes(p.as_ref())))
             .map(|(p, e)| (p.clone(), Some(*e)))
             .collect();
-        let stats = repo.write_worktree(&writes)?;
+        let stats = repo.write_worktree(&writes, AttributeSource::Target(&flat))?;
         repo.write_index_from_flat(&flat, &stats)?;
         Ok((repo, sparse.map(|s| s.dirs)))
     }

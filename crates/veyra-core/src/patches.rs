@@ -15,6 +15,7 @@ use crate::Repo;
 use crate::commit::CommitRequest;
 use crate::diff::NewSide;
 use crate::flat::{self, FlatEntry, FlatTree};
+use crate::worktree::AttributeSource;
 
 /// One hunk: lines tagged ' ' (context), '-' (removed) or '+' (added), with their line endings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,7 +450,8 @@ impl Repo {
             }
         }
         if to != ApplyTo::Index {
-            self.write_worktree(&worktree_writes)?;
+            // Git applies a patch with the attributes from before it, even when it changes them.
+            self.write_worktree(&worktree_writes, AttributeSource::Worktree)?;
         }
         if to != ApplyTo::Worktree {
             self.write_index_from_flat(&new_index, &Default::default())?;

@@ -21,7 +21,7 @@ use gix::bstr::{BString, ByteSlice};
 
 use crate::Repo;
 use crate::flat::{self, FlatTree};
-use crate::worktree::SnapshotOptions;
+use crate::worktree::{AttributeSource, SnapshotOptions};
 
 pub const STASH_REF: &str = "refs/stash";
 
@@ -202,7 +202,7 @@ impl Repo {
         if has_untracked {
             current.extend(untracked.iter().map(|(p, e)| (p.clone(), *e)));
         }
-        let stats = self.apply_worktree(&current, &target_index)?;
+        let stats = self.apply_worktree(&current, &target_index, &target_index)?;
         self.write_index_from_flat(&target_index, &stats)?;
         Ok(Some(w))
     }
@@ -281,7 +281,7 @@ impl Repo {
 
         if !untracked.is_empty() {
             let writes: Vec<_> = untracked.iter().map(|(p, e)| (p.clone(), Some(*e))).collect();
-            self.write_worktree(&writes)?;
+            self.write_worktree(&writes, AttributeSource::Target(&untracked))?;
         }
         Ok(StashApply::Applied { paths: changed + untracked.len() })
     }

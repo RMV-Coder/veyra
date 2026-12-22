@@ -3,6 +3,25 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.20
+
+- **Fixed:** files were written with the wrong line endings when a checkout brought in, changed or
+  removed the `.gitattributes` that governs them. Veyra read the attributes on disk, which still
+  belonged to the state being left, so with `core.autocrlf=true` and a branch that adds
+  `gen/** text eol=lf` together with `gen/a.txt`, `veyra switch` wrote CRLF where Git writes LF
+  (and in some cases left files that `git status` shows as modified). `ident`, `-text` and
+  external filters were affected in the same way, in every directory's `.gitattributes`. Veyra now
+  reads them from the state being checked out, and from disk only where that state has none, as Git
+  does. This covers `switch`, `checkout`, `merge` (also fast-forward and conflicted), `pull`,
+  `reset --hard`, `cherry-pick`, `revert`, `rebase`, `stash`, `sparse` and `clone --scope` /
+  `--filter`. `restore` follows the attributes on disk as they are once it is done, and `apply` /
+  `am` those from before the patch, both as in Git. Files already written with the wrong line
+  endings stay as they are until they are checked out again (`git add --renormalize` isn't
+  needed: what was committed is correct).
+- **Fixed:** `undo`, `redo` and `checkpoint restore` had the same problem and could bring files
+  back with other line endings than they had. They now use the attributes that were in effect when
+  the snapshot was taken, also when only some of its files are restored.
+
 ## 1.3.19
 
 - **Fixed:** files and directories with `[`, `]`, `*` or `?` in their names, such as every Next.js

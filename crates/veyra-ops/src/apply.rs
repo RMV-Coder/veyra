@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use veyra_core::gix::bstr::BString;
-use veyra_core::{FlatTree, ObjectId, Repo, flat};
+use veyra_core::gix::objs::tree::EntryKind;
+use veyra_core::worktree::{AttributeSource, is_attributes_file};
+use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, flat};
 
 use crate::log::{OpLog, Operation, Transaction};
 use crate::view::{HeadView, View, parse_id};
@@ -56,6 +58,26 @@ impl std::error::Error for ApplyConflict {}
 
 fn flat_of(repo: &Repo, tree_hex: &str) -> Result<FlatTree> {
     repo.flat_from_tree(parse_id(tree_hex)?)
+}
+
+/// The `.gitattributes` that were in effect when a snapshot was taken: those in the snapshot, and
+/// the index's where the snapshot has none (the order in which they were read then). Snapshots
+/// hold files in their Git form, so writing them out with these same rules is what brings back
+/// the line endings the user had. A `.gitattributes` that is in the worktree now (`current`) but
+/// wasn't then must not take part, so it is masked by an empty one.
+fn attributes_then(repo: &Repo, snapshot: &FlatTree, index: &FlatTree, current: &FlatTree) -> Result<FlatTree> {
+    let mut out = FlatTree::new();
+    for (path, entry) in snapshot.iter().chain(index) {
+        if is_attributes_file(path.as_ref()) {
+            out.entry(path.clone()).or_insert(*entry);
+        }
+    }
+    for path in current.keys() {
+        if is_attributes_file(path.as_ref()) && !out.contains_key(path) {
+            out.insert(path.clone(), FlatEntry::new(EntryKind::Blob, repo.write_blob(b"")?));
+        }
+    }
+    Ok(out)
 }
 
 /// Apply `from → to` onto the current state captured in `tx.before`.
@@ -113,10 +135,11 @@ fn apply_views(
 
     // --- worktree ---------------------------------------------------------------------
     let current_wt = tx.before.worktree_flat.clone().unwrap_or_default();
-    let mut worktree_writes: Vec<(BString, Option<veyra_core::FlatEntry>)> = Vec::new();
-    match (&from.worktree, &to.worktree) {
+    let mut worktree_writes: Vec<(BString, Option<FlatEntry>)> = Vec::new();
+    let worktree_to = to.worktree.as_deref().map(|t| flat_of(repo, t)).transpose()?;
+    match (&from.worktree, &worktree_to) {
         (Some(f), Some(t)) => {
-            let change = flat::three_way(&flat_of(repo, f)?, &flat_of(repo, t)?, &current_wt, force);
+            let change = flat::three_way(&flat_of(repo, f)?, t, &current_wt, force);
             for p in &change.conflicts {
                 report.conflicts.push(format!("file {p}"));
             }
@@ -144,7 +167,8 @@ fn apply_views(
     }
 
     // --- perform, worktree first so index stats are fresh ------------------------------
-    let stats: BTreeMap<BString, _> = repo.write_worktree(&worktree_writes)?;
+    let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(&index_to), &index_to, &current_wt)?;
+    let stats: BTreeMap<BString, _> = repo.write_worktree(&worktree_writes, AttributeSource::Target(&attributes))?;
     if let Some(blob) = raw_index {
         let bytes = repo.read_blob(parse_id(&blob)?)?;
         let path = repo.index_path();
@@ -285,17 +309,13 @@ impl OpLog<'_> {
         command: &str,
     ) -> Result<(Operation, Operation, Vec<String>)> {
         let target = self.find(id)?;
-        let tree = if before {
-            target.before.worktree.clone()
-        } else {
-            target.after.worktree.clone().or(target.before.worktree.clone())
-        };
-        let Some(tree) = tree else {
+        let view = if before || target.after.worktree.is_none() { &target.before } else { &target.after };
+        let Some(tree) = &view.worktree else {
             bail!("operation {} has no worktree snapshot", target.short_id());
         };
         let tx = self.begin("checkpoint-restore", command, true)?;
         let repo = self.repo;
-        let wanted = flat_of(repo, &tree)?;
+        let wanted = flat_of(repo, tree)?;
         let current = tx.before.worktree_flat.clone().unwrap_or_default();
         let selected =
             |p: &BString| paths.is_empty() || paths.iter().any(|q| flat::path_is_within(p.as_ref(), q.as_ref()));
@@ -311,7 +331,8 @@ impl OpLog<'_> {
             );
         }
         let changed: Vec<String> = flat::diff(&cur, &want).into_iter().map(|c| c.path.to_string()).collect();
-        repo.apply_worktree(&cur, &want)?;
+        let attributes = attributes_then(repo, &wanted, &flat_of(repo, &view.index_tree)?, &current)?;
+        repo.apply_worktree(&cur, &want, &attributes)?;
         let op = tx.commit(&format!("restore {} file(s) from checkpoint {}", changed.len(), target.short_id()))?;
         Ok((target, op, changed))
     }

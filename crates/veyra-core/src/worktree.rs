@@ -50,6 +50,19 @@ pub struct Status {
     pub worktree: WorktreeChanges,
 }
 
+/// Where the `.gitattributes` that decide a file's line endings and filters are read from while
+/// files are written to the worktree. `.git/info/attributes` and the global files always apply.
+#[derive(Debug, Clone, Copy)]
+pub enum AttributeSource<'a> {
+    /// The state being checked out (what the index holds afterwards), and the file on disk for
+    /// directories where it has none. This is what Git does in a checkout: the `.gitattributes`
+    /// on disk still belong to the state that is being replaced.
+    Target(&'a FlatTree),
+    /// The files on disk as they are before anything is written, then the index: for commands
+    /// that patch the current files in place, like `git apply`.
+    Worktree,
+}
+
 /// A captured snapshot of the working tree.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -672,13 +685,53 @@ impl Repo {
 
     /// Write the given entries into the worktree (through the smudge filter), or delete the
     /// path when the entry is `None`. Deletions happen first so that file↔directory swaps work.
+    /// `attributes` says which `.gitattributes` govern the written files.
     /// Returns fresh stat information for every written file.
     pub fn write_worktree(
         &self,
         changes: &[(BString, Option<FlatEntry>)],
+        attributes: AttributeSource<'_>,
     ) -> Result<BTreeMap<BString, gix::index::entry::Stat>> {
         let sparse = self.sparse()?;
-        self.write_worktree_with(changes, sparse.as_ref())
+        self.write_worktree_with(changes, attributes, sparse.as_ref())
+    }
+
+    /// Delete the given files from the worktree, along with directories this leaves empty.
+    pub fn delete_from_worktree(&self, paths: &[BString]) -> Result<()> {
+        let deletions: Vec<_> = paths.iter().map(|p| (p.clone(), None)).collect();
+        self.write_worktree(&deletions, AttributeSource::Worktree)?;
+        Ok(())
+    }
+
+    /// The filter pipeline for writing `paths` to the worktree, reading `.gitattributes` from
+    /// `attributes`.
+    fn checkout_pipeline<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p BString>,
+        attributes: AttributeSource<'_>,
+    ) -> Result<gix::filter::Pipeline<'_>> {
+        let AttributeSource::Target(tree) = attributes else {
+            return Ok(self.git.filter_pipeline(None)?.0);
+        };
+        let governing = governing_attributes(paths, tree);
+        // Partial clones: they may not be among the files being written.
+        if self.is_partial() {
+            self.ensure_objects(governing.iter().map(|(_, e)| e.id))?;
+        }
+        let mut index = gix::index::State::new(self.object_hash());
+        for (path, entry) in governing {
+            index.dangerously_push_entry(
+                Default::default(),
+                entry.id,
+                gix::index::entry::Flags::empty(),
+                gix::index::entry::Mode::FILE,
+                path.as_ref(),
+            );
+        }
+        index.sort_entries();
+        let source = gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree;
+        let stack = self.git.attributes_only(&index, source)?.detach();
+        Ok(gix::filter::Pipeline::new(&self.git, stack)?)
     }
 
     /// Like [`Repo::write_worktree`], with an explicit sparse cone: paths outside it are never
@@ -686,6 +739,7 @@ impl Repo {
     pub fn write_worktree_with(
         &self,
         changes: &[(BString, Option<FlatEntry>)],
+        attributes: AttributeSource<'_>,
         sparse: Option<&crate::sparse::Sparse>,
     ) -> Result<BTreeMap<BString, gix::index::entry::Stat>> {
         let workdir = self.workdir()?.to_owned();
@@ -723,7 +777,8 @@ impl Repo {
         }
 
         // 2) Writes.
-        let (mut pipeline, _index) = self.git.filter_pipeline(None)?;
+        let written = changes.iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p);
+        let mut pipeline = self.checkout_pipeline(written, attributes)?;
         for (path, entry) in changes {
             let Some(entry) = entry else { continue };
             if sparse.is_some_and(|s| !s.includes(path.as_ref())) {
@@ -785,15 +840,51 @@ impl Repo {
     }
 
     /// Make the worktree match `target` for the paths where `current` and `target` differ.
-    /// Returns stats for written files.
+    /// `attributes` is the state whose `.gitattributes` apply: usually `target` itself, but
+    /// `target` may hold only the paths being changed. Returns stats for written files.
     pub fn apply_worktree(
         &self,
         current: &FlatTree,
         target: &FlatTree,
+        attributes: &FlatTree,
     ) -> Result<BTreeMap<BString, gix::index::entry::Stat>> {
         let changes: Vec<_> = flat::diff(current, target).into_iter().map(|c| (c.path, c.new)).collect();
-        self.write_worktree(&changes)
+        self.write_worktree(&changes, AttributeSource::Target(attributes))
     }
+}
+
+/// Is `path` a `.gitattributes` file, in any directory?
+pub fn is_attributes_file(path: &BStr) -> bool {
+    path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes")
+}
+
+/// The `.gitattributes` files in `tree` that apply to any of `paths`: those in the root and in
+/// each directory above a path.
+fn governing_attributes<'p>(paths: impl Iterator<Item = &'p BString>, tree: &FlatTree) -> Vec<(BString, FlatEntry)> {
+    let mut dirs: BTreeSet<&[u8]> = BTreeSet::new();
+    for path in paths {
+        let mut dir: &[u8] = path.as_ref();
+        // Parents of a known directory are known too.
+        while let Some(slash) = dir.rfind_byte(b'/') {
+            dir = &dir[..slash];
+            if !dirs.insert(dir) {
+                break;
+            }
+        }
+        dirs.insert(b"");
+    }
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let mut file = BString::from(dir);
+            if !dir.is_empty() {
+                file.push(b'/');
+            }
+            file.extend_from_slice(b".gitattributes");
+            // Git doesn't follow a `.gitattributes` that is a symbolic link.
+            let entry = tree.get(&file).filter(|e| matches!(e.kind, EntryKind::Blob | EntryKind::BlobExecutable))?;
+            Some((file, *entry))
+        })
+        .collect()
 }
 
 /// Keep an existing index mode when the filesystem can't express it.
@@ -1030,6 +1121,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert_eq!(err.to_string(), "status failed: corrupt index");
+    }
+
+    #[test]
+    fn attributes_that_govern_a_path_are_those_above_it() {
+        let id = ObjectId::null(gix::hash::Kind::Sha1);
+        let files = [".gitattributes", "a/.gitattributes", "a/b/c/.gitattributes", "x/.gitattributes", "a/b/f.txt"];
+        let tree: FlatTree = files.iter().map(|p| (BString::from(*p), FlatEntry::new(EntryKind::Blob, id))).collect();
+        let governing = |paths: &[&str]| -> Vec<String> {
+            let paths: Vec<BString> = paths.iter().map(|p| BString::from(*p)).collect();
+            governing_attributes(paths.iter(), &tree).into_iter().map(|(p, _)| p.to_string()).collect()
+        };
+        assert_eq!(governing(&["f.txt"]), [".gitattributes"]);
+        assert_eq!(governing(&["a/b/f.txt", "a/b/g.txt"]), [".gitattributes", "a/.gitattributes"]);
+        assert_eq!(governing(&["a/b/c/f", "x/y/f"]).len(), 4);
+        assert!(governing(&[]).is_empty());
+        assert!(is_attributes_file("a/.gitattributes".into()) && is_attributes_file(".gitattributes".into()));
+        assert!(!is_attributes_file("a.gitattributes".into()));
     }
 
     #[test]

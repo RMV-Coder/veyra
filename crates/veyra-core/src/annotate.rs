@@ -128,8 +128,7 @@ impl Repo {
             .cloned()
             .collect();
         if !dry_run && !doomed.is_empty() {
-            let deletions: Vec<_> = doomed.iter().map(|p| (p.clone(), None)).collect();
-            self.write_worktree(&deletions)?;
+            self.delete_from_worktree(&doomed)?;
         }
         Ok(doomed)
     }

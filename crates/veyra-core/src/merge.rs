@@ -8,6 +8,7 @@ use crate::Repo;
 use crate::commit::CommitRequest;
 use crate::flat::FlatEntry;
 use crate::semantic::StructuralPass;
+use crate::worktree::AttributeSource;
 
 /// The merge strategy (`-s`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -406,7 +407,7 @@ impl Repo {
         if !resolved.is_empty() {
             let changes: Vec<(BString, Option<FlatEntry>)> =
                 resolved.iter().map(|(p, e)| (p.clone(), Some(*e))).collect();
-            let stats = self.write_worktree(&changes)?;
+            let stats = self.write_worktree(&changes, AttributeSource::Target(&self.flat_from_tree(merged_tree)?))?;
             index.remove_entries(|_, path, _| resolved.iter().any(|(p, _)| p.as_bstr() == path));
             for (path, entry) in resolved {
                 let stat = stats.get(path).copied().unwrap_or_default();

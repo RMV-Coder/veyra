@@ -15,6 +15,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use serde::Deserialize;
 
 use crate::Repo;
+use crate::worktree::AttributeSource;
 
 /// The selected cone directories (slash-separated, no leading or trailing slash), or — in
 /// non-cone mode — the patterns.
@@ -345,7 +346,7 @@ impl Repo {
         }
         let written = writes.iter().filter(|(_, e)| e.is_some()).count();
         // Deletions of excluded paths must happen even though write_worktree skips excluded writes.
-        let stats = self.write_worktree_with(&writes, None)?;
+        let stats = self.write_worktree_with(&writes, AttributeSource::Target(&index), None)?;
         self.write_index_from_flat(&index, &stats)?;
         Ok((written, removed))
     }
@@ -392,7 +393,7 @@ impl Repo {
         let flat = repo.flat_from_commit(head)?;
         let writes: Vec<_> =
             flat.iter().filter(|(p, _)| sparse.includes(p.as_ref())).map(|(p, e)| (p.clone(), Some(*e))).collect();
-        let stats = repo.write_worktree(&writes)?;
+        let stats = repo.write_worktree(&writes, AttributeSource::Target(&flat))?;
         repo.write_index_from_flat(&flat, &stats)?;
         Ok((repo, sparse.dirs))
     }

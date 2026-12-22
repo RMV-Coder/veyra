@@ -13,7 +13,7 @@ use gix::bstr::{BString, ByteSlice};
 
 use crate::Repo;
 use crate::flat::{self, FlatTree};
-use crate::worktree::{Pathspec, SnapshotOptions};
+use crate::worktree::{AttributeSource, Pathspec, SnapshotOptions, is_attributes_file};
 
 /// Why a path blocks a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +116,7 @@ impl Repo {
             }
         }
         let count = writes.len();
-        let stats = self.write_worktree(&writes)?;
+        let stats = self.write_worktree(&writes, AttributeSource::Target(&new_index))?;
         self.write_index_from_flat(&new_index, &stats)?;
         Ok(count)
     }
@@ -155,7 +155,7 @@ impl Repo {
             let relevant: BTreeSet<&BString> = index.keys().chain(target.keys()).collect();
             let current: FlatTree =
                 snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
-            let stats = self.apply_worktree(&current, &target)?;
+            let stats = self.apply_worktree(&current, &target, &target)?;
             self.write_index_from_flat(&target, &stats)?;
         } else if mode == ResetMode::Mixed {
             self.write_index_from_flat(&target, &BTreeMap::new())?;
@@ -191,7 +191,17 @@ impl Repo {
             bail!("pathspec '{}' did not match any tracked file", arg.text);
         }
         let changed: Vec<BString> = flat::diff(&current, &target).into_iter().map(|c| c.path).collect();
-        let stats = self.apply_worktree(&current, &target)?;
+        // Unlike a checkout, a restore follows the `.gitattributes` on disk (as they are once it
+        // is done, so including restored ones), then those in the index.
+        let mut attributes: FlatTree = index
+            .iter()
+            .filter(|(p, _)| {
+                is_attributes_file(p.as_ref()) && (!snapshot.flat.contains_key(*p) || current.contains_key(*p))
+            })
+            .map(|(p, e)| (p.clone(), *e))
+            .collect();
+        attributes.extend(target.iter().filter(|(p, _)| is_attributes_file(p.as_ref())).map(|(p, e)| (p.clone(), *e)));
+        let stats = self.apply_worktree(&current, &target, &attributes)?;
         // Refresh stat info for files that now match the index exactly.
         if source_tree.is_none() && !stats.is_empty() {
             self.write_index_from_flat(&index, &stats)?;

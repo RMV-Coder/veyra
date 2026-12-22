@@ -1039,7 +1039,7 @@ impl Repo {
             index.entries().iter().map(|e| e.path(&index).to_owned()).collect();
         relevant.extend(target.keys().cloned());
         let current: crate::FlatTree = snapshot.flat.into_iter().filter(|(p, _)| relevant.contains(p)).collect();
-        let stats = self.apply_worktree(&current, &target)?;
+        let stats = self.apply_worktree(&current, &target, &target)?;
         self.write_index_from_flat(&target, &stats)
     }
 

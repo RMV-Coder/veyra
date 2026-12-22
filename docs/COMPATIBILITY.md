@@ -100,7 +100,7 @@ hooks that call `git`.
 | Packed refs, loose refs, symbolic refs, reflogs | ✅ | |
 | Reftable (`extensions.refStorage=reftable`) | ❌ | Not supported by gitoxide yet. Veyra refuses such repositories with the fix: `git refs migrate --ref-format=files` (Git 2.46+) |
 | Index v2/v3/v4, split index off | ✅ | Split index and untracked cache are not written |
-| `.gitattributes` filters (`text`, `eol`, `ident`, external drivers) | ✅ | Through gitoxide's filter pipeline |
+| `.gitattributes` filters (`text`, `eol`, `ident`, external drivers) | ✅ | Through gitoxide's filter pipeline. A checkout reads them from the state being checked out, then from disk, as Git does |
 | Git LFS | ✅ | The filter process stores pointers on `add`, the `pre-push` hook uploads content on `push`, and checkouts smudge it back (tested with git-lfs 3.7) |
 | Sparse checkout (cone mode) | ✅ | Same files and skip-worktree bits as Git |
 | Non-cone sparse patterns | ✅ | `veyra sparse set --no-cone`; gitignore-style patterns, last match wins, shared with Git |

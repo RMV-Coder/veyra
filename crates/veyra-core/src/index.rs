@@ -276,8 +276,7 @@ impl Repo {
         }
         self.write_index_from_flat(&flat, &BTreeMap::new())?;
         if !cached {
-            let deletions: Vec<_> = targets.iter().map(|p| (p.clone(), None)).collect();
-            self.write_worktree(&deletions)?;
+            self.delete_from_worktree(&targets)?;
         }
         Ok(targets)
     }

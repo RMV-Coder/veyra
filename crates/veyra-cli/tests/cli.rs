@@ -4525,3 +4525,353 @@ fn an_ignored_file_named_twice_is_added_once() {
     env.ok(&["commit", "-m", "logs"]);
     env.assert_git_clean_and_valid();
 }
+
+/// Every file in `dir` (without `.git`) with its exact bytes, line endings visible.
+fn exact_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().unwrap() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let bytes = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+                out.insert(name, bytes.replace('\r', "<CR>"));
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// A repository with `core.autocrlf=true` whose branches differ in their `.gitattributes`:
+/// - `main`: none, `side`: none, plus a file
+/// - `feat`: adds a root `.gitattributes` together with the files it governs
+/// - `changed`: on top of `feat`, different rules (and changed files)
+/// - `removed`: on top of `feat`, `.gitattributes` deleted (and a changed file)
+/// - `nested`: `sub/.gitattributes` governing `sub/` only
+fn attributes_env() -> Env {
+    let env = Env::new();
+    env.git(&["config", "core.autocrlf", "true"]);
+    let commit = |msg: &str| {
+        env.git(&["-c", "core.safecrlf=false", "add", "-A"]);
+        env.git(&["commit", "-qm", msg]);
+    };
+    env.write("sub/s.txt", "s1\ns2\n");
+    env.write("other/o.txt", "o1\no2\n");
+    commit("base");
+    env.git(&["switch", "-qc", "side"]);
+    env.write("side.txt", "a\nb\n");
+    commit("side");
+    env.git(&["switch", "-qc", "feat", "main"]);
+    env.write(".gitattributes", "gen/** text eol=lf\n");
+    env.write("gen/a.txt", "one\ntwo\n");
+    env.write("plain.txt", "x\ny\n");
+    commit("feat");
+    env.git(&["switch", "-qc", "changed"]);
+    env.write(".gitattributes", "gen/** text eol=crlf\n*.txt text eol=lf\n");
+    env.write("gen/a.txt", "one\ntwo\nthree\n");
+    env.write("plain.txt", "x\ny\nz\n");
+    env.write("new.txt", "n\nm\n");
+    commit("changed");
+    env.git(&["switch", "-qc", "removed", "feat"]);
+    env.git(&["rm", "-q", ".gitattributes"]);
+    env.write("gen/a.txt", "one\nTWO\n");
+    commit("removed");
+    env.git(&["switch", "-qc", "nested", "main"]);
+    env.write("sub/.gitattributes", "*.txt text eol=lf\n");
+    env.write("sub/deep/d.txt", "d\ne\n");
+    env.write("sub/s.txt", "s1\nS2\n");
+    env.write("other/o.txt", "o1\nO2\n");
+    commit("nested");
+    env.git(&["switch", "-q", "main"]);
+    env
+}
+
+/// Check out a new branch `work` at `from`, with every file written afresh by Git: a file that is
+/// the same in two branches isn't rewritten between them, so it can keep earlier line endings.
+fn fresh_work_branch(env: &Env, from: &str) {
+    env.git(&["reset", "-q", "--hard"]); // also ends a `revert --no-commit`
+    env.git(&["switch", "-q", "-f", "--detach", from]);
+    env.git(&["clean", "-qfdx"]);
+    env.git(&["rm", "-rqf", "."]);
+    env.git(&["reset", "-q", "--hard"]);
+    env.git(&["switch", "-q", "-C", "work"]);
+}
+
+/// One command that writes the working tree, run on a branch by Git and by Veyra.
+struct Checkout {
+    from: &'static str,
+    /// Uncommitted files written before the command runs.
+    edits: &'static [(&'static str, &'static str)],
+    /// Run by Git in both cases, after `edits`.
+    before: &'static [&'static [&'static str]],
+    /// Git's spelling; `sparse-checkout` is `sparse` in Veyra.
+    command: &'static [&'static str],
+}
+
+/// Run `case` with Git and with Veyra from the same state; both must leave the same bytes in
+/// every file and the same `git status`.
+fn assert_writes_the_files_git_writes(env: &Env, case: &Checkout) {
+    let mut results = Vec::new();
+    for veyra in [false, true] {
+        fresh_work_branch(env, case.from);
+        for (path, content) in case.edits {
+            env.write(path, content);
+        }
+        for args in case.before {
+            env.git(args);
+        }
+        let mut command = case.command.to_vec();
+        if veyra && command[0] == "sparse-checkout" {
+            command[0] = "sparse";
+        }
+        run_ok(tool(env, veyra, &command), &format!("{:?} on {} (veyra: {veyra})", case.command, case.from));
+        results.push((exact_files(&env.repo), env.git(&["status", "--porcelain"])));
+    }
+    assert_eq!(
+        results[1], results[0],
+        "left: veyra, right: git, for {:?} on {} with {:?}",
+        case.command, case.from, case.edits
+    );
+}
+
+#[test]
+fn checkout_uses_the_attributes_of_the_tree_being_checked_out() {
+    require_git!();
+    let env = attributes_env();
+    let cases: &[(&str, &[&str])] = &[
+        // `.gitattributes` arrives together with the files it governs …
+        ("main", &["switch", "feat"]),
+        ("main", &["switch", "--detach", "feat"]),
+        ("main", &["checkout", "feat"]),
+        ("main", &["merge", "--ff-only", "feat"]),
+        ("side", &["merge", "-m", "true merge", "feat"]),
+        ("main", &["reset", "--hard", "feat"]),
+        ("side", &["cherry-pick", "feat"]),
+        ("removed", &["revert", "--no-commit", "HEAD"]),
+        ("feat", &["rebase", "side"]),
+        ("side", &["rebase", "feat"]),
+        // … changes between the branches …
+        ("feat", &["switch", "changed"]),
+        ("changed", &["switch", "feat"]),
+        ("feat", &["reset", "--hard", "changed"]),
+        ("changed", &["rebase", "side"]),
+        // … goes away …
+        ("feat", &["switch", "removed"]),
+        ("feat", &["merge", "--ff-only", "removed"]),
+        ("feat", &["switch", "side"]),
+        // … or sits in a subdirectory.
+        ("main", &["switch", "nested"]),
+        ("nested", &["switch", "main"]),
+        ("side", &["merge", "-m", "true merge", "nested"]),
+        ("main", &["reset", "--hard", "nested"]),
+    ];
+    for (from, command) in cases {
+        assert_writes_the_files_git_writes(&env, &Checkout { from, edits: &[], before: &[], command });
+    }
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+#[test]
+fn uncommitted_attributes_matter_to_a_checkout_as_much_as_in_git() {
+    require_git!();
+    let env = attributes_env();
+    const LF_EVERYWHERE: (&str, &str) = (".gitattributes", "*.txt text eol=lf\n");
+    const DIRTY: (&str, &str) = (".gitattributes", "gen/** text eol=crlf\n");
+    const STASH: &[&[&str]] = &[&["add", "-A"], &["-c", "core.safecrlf=false", "stash", "-q"]];
+    let cases = [
+        // An untracked `.gitattributes` is a fall-back where the checked-out state has none.
+        Checkout { from: "main", edits: &[LF_EVERYWHERE], before: &[], command: &["switch", "side"] },
+        // A changed or deleted one is not consulted: the index's is.
+        Checkout { from: "feat", edits: &[DIRTY, ("gen/a.txt", "z\n")], before: &[], command: &["reset", "--hard"] },
+        Checkout { from: "feat", edits: &[DIRTY, ("gen/a.txt", "z\n")], before: &[], command: &["stash"] },
+        // A stash that holds both the attributes and files they govern.
+        Checkout {
+            from: "main",
+            edits: &[LF_EVERYWHERE, ("gen/a.txt", "1\n2\n"), ("sub/s.txt", "s\ns\n")],
+            before: STASH,
+            command: &["stash", "pop"],
+        },
+        Checkout {
+            from: "main",
+            edits: &[LF_EVERYWHERE, ("gen/a.txt", "1\n2\n")],
+            before: &[&["stash", "-q", "-u"]],
+            command: &["stash", "pop"],
+        },
+        // `restore` follows the files on disk, as they are once it is done, then the index.
+        Checkout { from: "main", edits: &[], before: &[], command: &["restore", "--source=feat", "."] },
+        Checkout { from: "main", edits: &[], before: &[], command: &["restore", "--source=nested", "."] },
+        Checkout { from: "feat", edits: &[], before: &[], command: &["restore", "--source=changed", "."] },
+        Checkout {
+            from: "feat",
+            edits: &[],
+            before: &[],
+            command: &["restore", "--source=changed", "gen/a.txt", "plain.txt"],
+        },
+        Checkout { from: "feat", edits: &[], before: &[], command: &["restore", "--source=removed", "."] },
+        Checkout { from: "feat", edits: &[DIRTY, ("gen/a.txt", "z\n")], before: &[], command: &["restore", "."] },
+        Checkout {
+            from: "feat",
+            edits: &[DIRTY, ("gen/a.txt", "z\n")],
+            before: &[],
+            command: &["restore", "gen/a.txt"],
+        },
+        Checkout {
+            from: "feat",
+            edits: &[("gen/a.txt", "z\n")],
+            before: &[&["-c", "alias.remove=!rm .gitattributes", "remove"]],
+            command: &["restore", "gen/a.txt"],
+        },
+        // Files that come back into a sparse checkout.
+        Checkout {
+            from: "feat",
+            edits: &[],
+            before: &[&["sparse-checkout", "set", "sub"]],
+            command: &["sparse-checkout", "disable"],
+        },
+    ];
+    for case in &cases {
+        assert_writes_the_files_git_writes(&env, case);
+        let _ = git_cmd(&env, &["stash", "clear"]).output();
+    }
+}
+
+#[test]
+fn conflicted_attributes_are_read_the_way_git_reads_them() {
+    require_git!();
+    let env = attributes_env();
+    for (name, eol) in [("ours", "lf"), ("theirs", "crlf")] {
+        env.git(&["switch", "-q", "-f", "-c", name, "main"]);
+        env.write(".gitattributes", &format!("gen/** text eol={eol}\n"));
+        env.write(&format!("gen/{name}.txt"), "one\ntwo\n");
+        env.git(&["add", "-A"]);
+        env.git(&["commit", "-qm", name]);
+    }
+    for (from, other) in [("ours", "theirs"), ("theirs", "ours")] {
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            fresh_work_branch(&env, from);
+            let out = tool(&env, veyra, &["merge", other]).output().unwrap();
+            assert!(!out.status.success(), "conflicts (veyra: {veyra})");
+            let mut files = exact_files(&env.repo);
+            // The conflict markers name our side by its branch in Veyra, and `HEAD` in Git.
+            let attributes = files.get_mut(".gitattributes").unwrap();
+            *attributes = attributes.replace("<<<<<<< work", "<<<<<<< HEAD");
+            results.push((files, env.git(&["status", "--porcelain"])));
+            env.git(&["merge", "--abort"]);
+        }
+        assert_eq!(results[1], results[0], "left: veyra, right: git, for merging {other} into {from}");
+    }
+}
+
+#[test]
+fn pull_clone_and_worktree_add_use_the_checked_out_attributes() {
+    require_git!();
+    let env = attributes_env();
+    // `origin/feat` is one commit ahead of `work`.
+    let origin = env.home.join("origin");
+    git_in(&env, &env.home, &["clone", "-q", "--bare", env.repo.to_str().unwrap(), origin.to_str().unwrap()]);
+    git_in(&env, &origin, &["config", "uploadpack.allowFilter", "true"]);
+    env.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    let pull: &[&[&str]] = &[&["fetch", "-q", "origin"], &["branch", "-q", "--set-upstream-to=origin/feat", "work"]];
+    assert_writes_the_files_git_writes(
+        &env,
+        &Checkout { from: "main", edits: &[], before: pull, command: &["pull", "--ff-only"] },
+    );
+
+    // The clones take `core.autocrlf` from the user's configuration.
+    env.git(&["config", "--global", "core.autocrlf", "true"]);
+    for branch in ["feat", "nested"] {
+        git_in(&env, &origin, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]);
+        let expected = env.home.join(format!("git-{branch}"));
+        git_in(&env, &env.home, &["clone", "-q", origin.to_str().unwrap(), expected.to_str().unwrap()]);
+        let expected = exact_files(&expected);
+
+        let cloned = env.home.join(format!("veyra-{branch}"));
+        env.ok(&["clone", origin.to_str().unwrap(), cloned.to_str().unwrap()]);
+        assert_eq!(exact_files(&cloned), expected, "clone of {branch}");
+
+        // Partial and sparse clones write their files along another path.
+        let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
+        let partial = env.home.join(format!("partial-{branch}"));
+        env.ok(&["clone", "--filter=blob:none", &url, partial.to_str().unwrap()]);
+        assert_eq!(exact_files(&partial), expected, "partial clone of {branch}");
+        let governed = if branch == "feat" { "gen" } else { "sub" };
+        let sparse = env.home.join(format!("sparse-{branch}"));
+        env.ok(&["clone", "--sparse", governed, &url, sparse.to_str().unwrap()]);
+        let mut in_scope = expected.clone();
+        in_scope.retain(|path, _| !path.contains('/') || path.starts_with(governed));
+        assert_eq!(exact_files(&sparse), in_scope, "sparse clone of {branch}");
+
+        let linked = env.home.join(format!("linked-{branch}"));
+        env.ok(&["worktree", "add", linked.to_str().unwrap(), branch]);
+        assert_eq!(exact_files(&linked), expected, "worktree add of {branch}");
+    }
+}
+
+#[test]
+fn undo_and_checkpoint_restore_bring_back_the_exact_line_endings() {
+    require_git!();
+    let env = attributes_env();
+    // Undo and redo across every kind of `.gitattributes` change.
+    for (from, command) in [
+        ("main", &["switch", "feat"] as &[&str]),
+        ("feat", &["switch", "changed"]),
+        ("changed", &["switch", "feat"]),
+        ("feat", &["switch", "removed"]),
+        ("removed", &["switch", "feat"]),
+        ("main", &["switch", "nested"]),
+        ("nested", &["switch", "main"]),
+        ("feat", &["reset", "--hard", "changed"]),
+        ("main", &["merge", "--ff-only", "feat"]),
+    ] {
+        fresh_work_branch(&env, from);
+        let before = exact_files(&env.repo);
+        env.ok(command);
+        let after = exact_files(&env.repo);
+        assert_ne!(after, before);
+        env.ok(&["undo"]);
+        assert_eq!(exact_files(&env.repo), before, "undo {command:?} on {from}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "undo {command:?} on {from}");
+        env.ok(&["redo"]);
+        assert_eq!(exact_files(&env.repo), after, "redo {command:?} on {from}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "redo {command:?} on {from}");
+    }
+
+    // Uncommitted attributes, and files written under them, that a reset throws away.
+    fresh_work_branch(&env, "feat");
+    env.write(".gitattributes", "gen/** text eol=crlf\r\nnotes/** text eol=lf\r\n");
+    env.write("gen/a.txt", "my\r\nedit\r\n");
+    env.write("notes/n.txt", "unix\nnotes\n");
+    let before = exact_files(&env.repo);
+    env.ok(&["reset", "--hard"]);
+    assert_eq!(env.read("gen/a.txt").as_deref(), Some("one\ntwo\n"));
+    env.ok(&["undo"]);
+    assert_eq!(exact_files(&env.repo), before);
+
+    // Attributes deleted from disk but still in the index governed the files, too.
+    fresh_work_branch(&env, "feat");
+    std::fs::remove_file(env.repo.join(".gitattributes")).unwrap();
+    env.write("gen/a.txt", "unix\nedit\n");
+    let before = exact_files(&env.repo);
+    env.ok(&["reset", "--hard", "main"]);
+    env.ok(&["undo"]);
+    assert_eq!(exact_files(&env.repo), before);
+
+    // One file from a checkpoint, taken when there were other attributes (or none) than now.
+    fresh_work_branch(&env, "main");
+    env.write("other/o.txt", "dos\r\nedit\r\n");
+    env.ok(&["checkpoint", "-m", "before the damage"]);
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["checkpoint", "list", "--json"])).unwrap();
+    let id = list[0]["id"].as_str().unwrap().to_owned();
+    env.write(".gitattributes", "* text eol=lf\n");
+    env.write("other/o.txt", "ruined\n");
+    env.ok(&["checkpoint", "restore", &id, "other/o.txt"]);
+    assert_eq!(env.read("other/o.txt").as_deref(), Some("dos\r\nedit\r\n"));
+    assert_eq!(env.read(".gitattributes").as_deref(), Some("* text eol=lf\n"), "only the named file is restored");
+}
