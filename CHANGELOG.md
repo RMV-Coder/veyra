@@ -3,6 +3,26 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.19
+
+- **Fixed:** files and directories with `[`, `]`, `*` or `?` in their names, such as every Next.js
+  dynamic route (`src/[id]/page.tsx`), couldn't be named on the command line. Veyra read the
+  argument only as a wildcard, where `[id]` stands for one of the letters `i` and `d`. So
+  `veyra add "src/[id]/page.tsx"` stopped with `the following paths are ignored by .gitignore`
+  although nothing was ignored, `restore`, `checkout --`, `rm` and `restore --staged` / `reset`
+  found nothing, and `diff`, `grep`, `clean` and `checkpoint diff` silently showed nothing. As in
+  Git, such an argument now selects the file or directory of that name as well as what the
+  wildcard matches. Also as in Git, wildcards work after `./` and `../` and in absolute paths,
+  and wildcard characters in the current directory's own path are just part of its name.
+- **Fixed:** `commit -a` left changes to such files out of the commit without saying so, and
+  `add -u` refused them. Both could also stage an untracked file whose name happened to match,
+  and both failed with `… is outside the repository` after a directory was deleted. The files
+  Veyra finds by itself are now always taken by name; so are those staged by `add -p` and
+  `ai resolve`.
+- **Fixed:** `veyra checkout "src/[id]/page.tsx"` (without `--`) said the path is not a valid ref
+  name instead of restoring the file, and `veyra rm "src/[ab]/page.tsx"` asked for `-r` although
+  it removes no directory.
+
 ## 1.3.18
 
 - **Fixed:** `status` (and every command that scans the working tree first: `diff`, `add`,

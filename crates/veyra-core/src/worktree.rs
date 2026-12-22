@@ -77,19 +77,67 @@ impl Default for SnapshotOptions {
     }
 }
 
-/// Paths selected by the user: directory/file prefixes, or globs like `*.rs`.
-#[derive(Debug, Clone, Default)]
+/// Paths selected by the user: files, directories, or wildcards like `*.rs`.
+#[derive(Debug, Clone)]
 pub struct Pathspec {
-    prefixes: Vec<BString>,
-    globs: Option<globset_lite::GlobSet>,
-    /// The original arguments, for "did not match" errors.
-    pub args: Vec<(String, BString)>,
+    /// Select everything, whatever `args` says.
+    all: bool,
+    /// The individual arguments, also for "did not match" errors.
+    pub args: Vec<PathArg>,
+}
+
+/// One path argument. Like in Git, it selects the file or directory of that very name and, if it
+/// has wildcard characters, every path the pattern matches: `src/[id]/page.tsx` is a file name as
+/// well as a pattern (which also matches `src/i/page.tsx`).
+#[derive(Debug, Clone)]
+pub struct PathArg {
+    /// The argument as the user wrote it.
+    pub text: String,
+    /// The argument as a repository path.
+    pub path: BString,
+    wildcard: Option<Wildcard>,
+}
+
+#[derive(Debug, Clone)]
+struct Wildcard {
+    /// The directory the pattern is relative to, with its trailing slash (or empty). It comes from
+    /// the current directory, so it is a name even if it has wildcard characters.
+    dir: BString,
+    pattern: BString,
+}
+
+impl PathArg {
+    pub fn matches(&self, path: &BStr) -> bool {
+        flat::path_is_within(path, self.path.as_ref())
+            || self.wildcard.as_ref().is_some_and(|w| {
+                path.strip_prefix(w.dir.as_bytes()).is_some_and(|rest| glob::matches(&w.pattern, rest))
+            })
+    }
+
+    /// Does this argument have wildcard characters?
+    pub fn is_wildcard(&self) -> bool {
+        self.wildcard.is_some()
+    }
+}
+
+fn has_wildcards(text: &str) -> bool {
+    text.contains(['*', '?', '['])
 }
 
 impl Pathspec {
     /// Match everything.
     pub fn all() -> Self {
-        Pathspec { prefixes: vec![BString::default()], globs: None, args: Vec::new() }
+        Pathspec { all: true, args: Vec::new() }
+    }
+
+    /// Match exactly these repository paths (and what is below them). They are names, never
+    /// wildcards, so this is the one to use for paths that don't come from the user.
+    pub fn literal<'a>(paths: impl IntoIterator<Item = &'a BString>) -> Self {
+        let args = paths
+            .into_iter()
+            .map(|p| PathArg { text: p.to_str_lossy().into_owned(), path: p.clone(), wildcard: None })
+            .collect();
+        Pathspec { all: false, args }
     }
 
     /// Build a pathspec from user arguments relative to `cwd`.
@@ -97,77 +145,81 @@ impl Pathspec {
         if args.is_empty() {
             return Ok(Self::all());
         }
-        let mut prefixes = Vec::new();
-        let mut patterns = Vec::new();
-        let mut originals = Vec::new();
-        for arg in args {
-            if arg.contains(['*', '?', '[']) {
-                // Glob: resolve relative to cwd's position inside the repo.
-                let base = repo.to_repo_path(cwd, ".")?;
-                let pattern =
-                    if base.is_empty() { arg.replace('\\', "/") } else { format!("{base}/{}", arg.replace('\\', "/")) };
-                patterns.push(pattern.clone());
-                originals.push((arg.clone(), BString::from(pattern)));
-            } else {
-                let path = repo.to_repo_path(cwd, arg)?;
-                originals.push((arg.clone(), path.clone()));
-                prefixes.push(path);
-            }
-        }
-        let globs = if patterns.is_empty() { None } else { Some(globset_lite::GlobSet::new(&patterns)) };
-        Ok(Pathspec { prefixes, globs, args: originals })
+        let args = args
+            .iter()
+            .map(|arg| {
+                if has_wildcards(arg) {
+                    wildcard_arg(repo, cwd, arg)
+                } else {
+                    Ok(PathArg { text: arg.clone(), path: repo.to_repo_path(cwd, arg)?, wildcard: None })
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Pathspec { all: false, args })
     }
 
     pub fn is_all(&self) -> bool {
-        self.globs.is_none() && self.prefixes.iter().any(|p| p.is_empty())
+        self.all || self.args.iter().any(|a| a.path.is_empty())
     }
 
     pub fn matches(&self, path: &BStr) -> bool {
-        self.prefixes.iter().any(|p| flat::path_is_within(path, p.as_ref()))
-            || self.globs.as_ref().is_some_and(|g| g.is_match(path))
-    }
-
-    /// Does the single user argument `arg` match `path`?
-    pub fn arg_matches(arg: &BStr, path: &BStr) -> bool {
-        if arg.contains_str("*") || arg.contains_str("?") || arg.contains_str("[") {
-            globset_lite::GlobSet::new(&[arg.to_str_lossy().into_owned()]).is_match(path)
-        } else {
-            flat::path_is_within(path, arg)
-        }
+        self.all || self.args.iter().any(|a| a.matches(path))
     }
 }
 
+/// A user argument with wildcard characters, relative to `cwd`.
+fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str) -> Result<PathArg> {
+    let slashed = arg.replace('\\', "/");
+    let typed = Path::new(&slashed);
+    // An absolute path starts from the part of it that exists, a relative one from `cwd`.
+    let (base, rest) = if typed.has_root() {
+        let base = typed.ancestors().find(|p| p.exists()).unwrap_or(typed);
+        let rest = typed.strip_prefix(base).unwrap_or(typed).to_string_lossy().replace('\\', "/");
+        (repo.to_repo_path(cwd, &base.to_string_lossy())?, rest)
+    } else {
+        (repo.to_repo_path(cwd, ".")?, slashed.clone())
+    };
+    let base = base.to_str_lossy().into_owned();
+    let mut parts: Vec<&str> = base.split('/').filter(|c| !c.is_empty()).collect();
+    let mut dir_len = if typed.has_root() { 0 } else { parts.len() };
+    for comp in rest.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    bail!("'{arg}' is outside the repository at {}", repo.workdir()?.display());
+                }
+                dir_len = dir_len.min(parts.len());
+            }
+            name => parts.push(name),
+        }
+    }
+    let name = BString::from(parts.join("/"));
+    // If it names something that exists, take the spelling on disk, as for any other path.
+    let path = if cwd.join(&slashed).exists() { repo.to_repo_path(cwd, &slashed).unwrap_or(name) } else { name };
+    let pattern = parts[dir_len..].join("/");
+    let wildcard = has_wildcards(&pattern).then(|| {
+        let mut dir = parts[..dir_len].join("/");
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        Wildcard { dir: dir.into(), pattern: pattern.into() }
+    });
+    Ok(PathArg { text: arg.to_owned(), path, wildcard })
+}
+
+/// Does a configured `pattern` (a file, a directory, or a wildcard; relative to the repository's
+/// root) select `path`?
+fn pattern_selects(pattern: &str, path: &BStr) -> bool {
+    flat::path_is_within(path, pattern.into()) || (has_wildcards(pattern) && glob::matches(pattern.as_bytes(), path))
+}
+
 /// A tiny glob matcher (`*`, `**`, `?`, `[...]`) so the core crate stays dependency-light.
-mod globset_lite {
-    use gix::bstr::BStr;
-
-    #[derive(Debug, Clone)]
-    pub struct GlobSet {
-        patterns: Vec<Vec<u8>>,
-    }
-
-    impl GlobSet {
-        pub fn new(patterns: &[String]) -> Self {
-            GlobSet { patterns: patterns.iter().map(|p| p.as_bytes().to_vec()).collect() }
-        }
-
-        pub fn is_match(&self, path: &BStr) -> bool {
-            self.patterns.iter().any(|p| matches(p, path))
-        }
-    }
-
-    /// Match `path` against `pattern`. A pattern without `/` matches the file name anywhere
-    /// below the pattern's directory, like Git pathspecs (`*.rs` matches `src/a.rs`).
-    pub fn matches(pattern: &[u8], path: &[u8]) -> bool {
-        if wildmatch(pattern, path) {
-            return true;
-        }
-        // Allow `dir/*.rs` to match `dir/sub/x.rs` as git's pathspec glob does (`*` crosses `/`).
-        false
-    }
-
-    fn wildmatch(p: &[u8], s: &[u8]) -> bool {
-        // Classic backtracking matcher; in pathspec globs `*` may match `/` (git's default, non-`:(glob)` mode).
+mod glob {
+    /// Match `path` against `pattern`. `*` and `?` also match `/`, like in Git pathspecs
+    /// (`*.rs` matches `src/a.rs`).
+    pub fn matches(p: &[u8], s: &[u8]) -> bool {
+        // Classic backtracking matcher.
         let (mut pi, mut si) = (0, 0);
         let (mut star_p, mut star_s) = (usize::MAX, 0);
         while si < s.len() {
@@ -264,6 +316,73 @@ mod globset_lite {
             assert!(!matches(b"[!ab].txt", b"a.txt"));
             assert!(matches(b"docs/**", b"docs/a/b.md"));
         }
+    }
+}
+
+#[cfg(test)]
+mod pathspec_tests {
+    use super::*;
+
+    /// Which of these paths does `arg`, typed in the directory `cwd`, select?
+    fn selected(cwd: &str, arg: &str) -> Vec<&'static str> {
+        const PATHS: [&str; 7] = [
+            "src/[id]/page.tsx",
+            "src/[id]/deep/q.tsx",
+            "src/[idx]",
+            "src/i/page.tsx",
+            "src/a/page.tsx",
+            "src/b/x.rs",
+            "k",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        for path in PATHS {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let arg = arg.replace("ROOT", &dir.path().to_string_lossy());
+        let spec = Pathspec::new(&repo, &dir.path().join(cwd), &[arg]).unwrap();
+        PATHS.into_iter().filter(|p| spec.matches((*p).into())).collect()
+    }
+
+    #[test]
+    fn a_name_with_wildcard_characters_is_also_a_name() {
+        let page = ["src/[id]/page.tsx", "src/i/page.tsx"];
+        assert_eq!(selected("", "src/[id]/page.tsx"), page);
+        assert_eq!(selected("", "./src/x/../[id]/page.tsx"), page);
+        assert_eq!(selected("", "ROOT/src/[id]/page.tsx"), page);
+        assert_eq!(selected("src/i", "../[id]/page.tsx"), page);
+        let below = ["src/[id]/page.tsx", "src/[id]/deep/q.tsx"];
+        for arg in ["src/[id]", "src/[id]/", "./src/[id]", "src\\[id]"] {
+            assert_eq!(selected("", arg), below, "{arg}");
+        }
+    }
+
+    #[test]
+    fn wildcards() {
+        assert_eq!(selected("", "src/[ab]/page.tsx"), ["src/a/page.tsx"]);
+        assert_eq!(selected("", "./src/[ab]/*"), ["src/a/page.tsx", "src/b/x.rs"]);
+        assert_eq!(selected("", "*.rs"), ["src/b/x.rs"]);
+        assert_eq!(selected("", "ROOT/src/b/*.rs"), ["src/b/x.rs"]);
+        assert!(selected("", "src/[xy]").is_empty());
+        // The current directory is a name, not part of the pattern.
+        assert_eq!(selected("src/[id]", "*.tsx"), ["src/[id]/page.tsx", "src/[id]/deep/q.tsx"]);
+    }
+
+    #[test]
+    fn literal_paths_are_never_wildcards() {
+        let spec = Pathspec::literal([&BString::from("src/[id]/page.tsx")]);
+        assert!(spec.matches("src/[id]/page.tsx".into()) && !spec.matches("src/i/page.tsx".into()));
+        assert!(!Pathspec::literal([]).matches("a".into()), "no paths select nothing");
+    }
+
+    #[test]
+    fn a_wildcard_cannot_leave_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let err = Pathspec::new(&repo, dir.path(), &["../*.rs".into()]).unwrap_err();
+        assert!(err.to_string().contains("outside the repository"), "{err}");
     }
 }
 
@@ -440,8 +559,7 @@ impl Repo {
         let changes = self.worktree_changes()?;
         let index = self.load_index()?;
         let mut flat = flat::flat_from_index_state(&index);
-        let excluded =
-            |path: &BStr| options.exclude.iter().any(|p| Pathspec::arg_matches(p.as_bytes().as_bstr(), path));
+        let excluded = |path: &BStr| options.exclude.iter().any(|p| pattern_selects(p, path));
 
         let mut skipped = Vec::new();
         let mut changed = 0usize;

@@ -324,7 +324,8 @@ pub fn checkout(
     }
     let target = target.context("usage: veyra checkout <branch> | -b <new> | -- <paths>")?;
     let repo = ctx.repo()?;
-    if repo.ref_target(&format!("refs/heads/{target}"))?.is_some() {
+    // A name no branch can have (`src/[id]/page.tsx`) is an error here; it can still be a path.
+    if repo.ref_target(&format!("refs/heads/{target}")).is_ok_and(|t| t.is_some()) {
         return switch(ctx, Some(target), None, false, force);
     }
     if repo.rev_parse_commit(&target).is_ok() {

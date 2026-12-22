@@ -108,8 +108,8 @@ impl Repo {
         let mut outcome = AddOutcome::default();
         let mut matched_args = vec![false; spec.args.len()];
         let mut note_match = |path: &BStr| {
-            for (i, (_, arg)) in spec.args.iter().enumerate() {
-                if Pathspec::arg_matches(arg.as_ref(), path) {
+            for (i, arg) in spec.args.iter().enumerate() {
+                if arg.matches(path) {
                     matched_args[i] = true;
                 }
             }
@@ -149,8 +149,15 @@ impl Repo {
         }
 
         // Explicitly named, ignored files: only with --force.
-        for (i, (arg, rela)) in spec.args.iter().enumerate() {
-            if matched_args[i] {
+        for (i, arg) in spec.args.iter().enumerate() {
+            let (text, rela) = (&arg.text, &arg.path);
+            // A wildcard that matched other files can still name an ignored one: `[id]` and `i`.
+            let names_unseen_file = || {
+                arg.is_wildcard()
+                    && index.entry_by_path(rela.as_ref()).is_none()
+                    && !upserts.iter().any(|(p, ..)| p == rela)
+            };
+            if matched_args[i] && !(force && names_unseen_file()) {
                 continue;
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
@@ -158,19 +165,19 @@ impl Repo {
                 if force {
                     match self.hash_worktree_file(&mut pipeline, &index, rela.as_ref(), None, &mut batch)? {
                         Some((entry, stat)) => upserts.push((rela.clone(), entry, stat, true)),
-                        None => bail!("cannot add '{arg}'"),
+                        None => bail!("cannot add '{text}'"),
                     }
                 } else {
-                    outcome.ignored.push(arg.to_string());
+                    outcome.ignored.push(text.clone());
                 }
             } else if fs_path.is_dir() {
                 // Ignored files inside a named directory are skipped silently, like git; only a
                 // directory that is itself ignored is reported.
                 if !force && self.path_is_ignored(&index, rela.as_ref(), true)? {
-                    outcome.ignored.push(arg.to_string());
+                    outcome.ignored.push(text.clone());
                 }
-            } else {
-                bail!("pathspec '{arg}' did not match any files");
+            } else if !matched_args[i] {
+                bail!("pathspec '{text}' did not match any files");
             }
         }
 
@@ -221,20 +228,11 @@ impl Repo {
     /// Stage modifications and deletions of tracked files only — `git add -u` / `commit -a`.
     pub fn add_tracked(&self) -> Result<AddOutcome> {
         let changes = self.worktree_changes()?;
-        let mut paths: Vec<String> = changes
-            .modified
-            .iter()
-            .chain(&changes.deleted)
-            .chain(&changes.conflicted)
-            .map(|p| p.to_str_lossy().into_owned())
-            .collect();
+        let paths = changes.dirty_tracked();
         if paths.is_empty() {
             return Ok(AddOutcome::default());
         }
-        paths.sort();
-        let workdir = self.workdir()?.to_owned();
-        let spec = Pathspec::new(self, &workdir, &paths)?;
-        self.add(&spec, false)
+        self.add(&Pathspec::literal(&paths), false)
     }
 
     /// Remove paths from the index (and the worktree unless `cached`).
@@ -247,14 +245,15 @@ impl Repo {
         let dirty = changes.dirty_tracked();
 
         let mut targets = Vec::new();
-        for (arg, rela) in &spec.args {
-            let matches: Vec<BString> =
-                staged.keys().filter(|p| Pathspec::arg_matches(rela.as_ref(), p.as_ref())).cloned().collect();
+        for arg in &spec.args {
+            let (text, rela) = (&arg.text, &arg.path);
+            let matches: Vec<BString> = staged.keys().filter(|p| arg.matches(p.as_ref())).cloned().collect();
             if matches.is_empty() {
-                bail!("pathspec '{arg}' did not match any tracked files");
+                bail!("pathspec '{text}' did not match any tracked files");
             }
-            if !recursive && matches.iter().any(|m| m != rela) && !rela.contains_str("*") {
-                bail!("not removing '{arg}' recursively without -r");
+            // Files a wildcard matches are named by it; files in a named directory need -r.
+            if !recursive && matches.iter().any(|m| m != rela && flat::path_is_within(m.as_ref(), rela.as_ref())) {
+                bail!("not removing '{text}' recursively without -r");
             }
             targets.extend(matches);
         }

@@ -186,9 +186,9 @@ impl Repo {
         if current.is_empty()
             && target.is_empty()
             && !spec.is_all()
-            && let Some((arg, _)) = spec.args.first()
+            && let Some(arg) = spec.args.first()
         {
-            bail!("pathspec '{arg}' did not match any tracked file");
+            bail!("pathspec '{}' did not match any tracked file", arg.text);
         }
         let changed: Vec<BString> = flat::diff(&current, &target).into_iter().map(|c| c.path).collect();
         let stats = self.apply_worktree(&current, &target)?;

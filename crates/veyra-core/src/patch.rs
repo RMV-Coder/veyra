@@ -291,9 +291,7 @@ impl Repo {
 
     /// Stage the whole worktree version of `path` (binary files, mode changes).
     pub fn stage_whole(&self, path: &BString) -> Result<()> {
-        let workdir = self.workdir()?.to_owned();
-        let spec = Pathspec::new(self, &workdir, &[path.to_str_lossy().into_owned()])?;
-        self.add(&spec, false)?;
+        self.add(&Pathspec::literal([path]), false)?;
         Ok(())
     }
 }

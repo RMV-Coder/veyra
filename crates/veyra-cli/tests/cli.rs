@@ -4336,3 +4336,177 @@ fn rebase_messages_and_todo_follow_core_comment_char() {
     env.git(&["checkout", "-q", "main"]);
     env.assert_git_clean_and_valid();
 }
+
+/// Tracked and edited: `src/[id]`, `src/i`, `src/a`, `src/b`. Untracked: the same under `new/`,
+/// plus `new/[id]/deep/q.tsx`. Every tool under test starts from here.
+fn bracket_worktree(env: &Env) {
+    env.git(&["reset", "-q", "--hard", "base"]);
+    env.git(&["clean", "-qfdx"]);
+    for dir in ["[id]", "i", "a", "b"] {
+        env.write(&format!("src/{dir}/page.tsx"), "edited\n");
+        env.write(&format!("new/{dir}/page.tsx"), "new\n");
+    }
+    env.write("new/[id]/deep/q.tsx", "new\n");
+}
+
+fn bracket_env() -> Env {
+    let env = Env::new();
+    for dir in ["[id]", "i", "a", "b"] {
+        env.write(&format!("src/{dir}/page.tsx"), "original\n");
+    }
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["tag", "base"]);
+    env
+}
+
+/// `src/[id]/page.tsx` is a file name (every Next.js dynamic route) as well as a wildcard: Git
+/// matches a pathspec literally (a file, or a directory and all below it) or as a pattern.
+#[test]
+fn bracketed_paths_match_literally_and_as_wildcards_like_git() {
+    require_git!();
+    let env = bracket_env();
+    let cases: &[&[&str]] = &[
+        // Literal names, also matching the wildcard's `src/i/page.tsx`.
+        &["add", "src/[id]/page.tsx"],
+        &["add", "./src/[id]/page.tsx"],
+        &["add", "src/../src/[id]/page.tsx"],
+        &["add", "new/[id]/page.tsx"],
+        // Directories.
+        &["add", "src/[id]"],
+        &["add", "src/[id]/"],
+        &["add", "new/[id]"],
+        // Real wildcards.
+        &["add", "src/[ab]/page.tsx"],
+        &["add", "new/[ab]/*.tsx"],
+        &["add", "./src/[!i]/*.tsx"],
+        &["add", "*.tsx"],
+        // The other commands that take paths.
+        &["restore", "src/[id]/page.tsx"],
+        &["restore", "src/[id]"],
+        &["restore", "src/[ab]/page.tsx"],
+        &["checkout", "--", "src/[id]"],
+        &["checkout", "src/[id]"],
+        &["rm", "-q", "--cached", "-f", "src/[id]/page.tsx"],
+        &["rm", "-q", "--cached", "-f", "src/[ab]/page.tsx"],
+        &["rm", "-q", "--cached", "-f", "-r", "src/[id]"],
+        &["rm", "-q", "--cached", "-f", "src/[id]"], // refused without -r
+        &["clean", "-f", "-d", "new/[id]"],
+        // Nothing matches.
+        &["add", "src/[xy]/page.tsx"],
+        &["add", "src/[ab]"],
+        &["add", "src/nope"],
+        &["restore", "src/[xy]/page.tsx"],
+        &["rm", "-q", "--cached", "src/[xy]/page.tsx"],
+    ];
+    for args in cases {
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            bracket_worktree(&env);
+            // `veyra rm` has no -q.
+            let args: Vec<&str> = args.iter().copied().filter(|a| !(veyra && *a == "-q")).collect();
+            let out = tool(&env, veyra, &args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!err.contains(".gitignore"), "nothing is ignored here, {args:?}: {err}");
+            if !out.status.success() && !args.contains(&"--cached") {
+                assert!(err.contains("did not match any"), "{args:?} (veyra: {veyra}): {err}");
+            }
+            results.push((out.status.success(), env.git(&["status", "--porcelain", "-uall"])));
+        }
+        assert_eq!(results[1], results[0], "{args:?}");
+    }
+
+    // From inside a bracketed directory.
+    for args in [["add", "page.tsx"], ["add", "*.tsx"], ["add", "../[id]/page.tsx"], ["add", "../[ab]/*.tsx"]] {
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            bracket_worktree(&env);
+            run_ok(
+                {
+                    let mut cmd = tool(&env, veyra, &args);
+                    cmd.current_dir(env.repo.join("src").join("[id]"));
+                    cmd
+                },
+                &format!("{args:?} in src/[id] (veyra: {veyra})"),
+            );
+            results.push(env.git(&["status", "--porcelain", "-uall"]));
+        }
+        assert_eq!(results[1], results[0], "{args:?} in src/[id]");
+    }
+
+    // An absolute path.
+    bracket_worktree(&env);
+    env.ok(&["add", env.repo.join("src").join("[id]").to_str().unwrap()]);
+    assert_eq!(env.git(&["diff", "--cached", "--name-only"]), "src/[id]/page.tsx\n");
+
+    // Unstaging, and the read-only commands.
+    bracket_worktree(&env);
+    env.git(&["add", "-A"]);
+    env.ok(&["restore", "--staged", "src/[id]"]);
+    assert_eq!(env.git(&["diff", "--name-only"]), "src/[id]/page.tsx\n");
+    env.ok(&["reset", "new/[id]"]);
+    assert_eq!(env.git(&["ls-files", "new"]), "new/a/page.tsx\nnew/b/page.tsx\nnew/i/page.tsx\n");
+    for args in [["diff", "--name-only", "--", "src/[id]"], ["diff", "--name-only", "--", "src/[ab]/page.tsx"]] {
+        bracket_worktree(&env);
+        assert_eq!(env.ok(&args), env.git(&args), "{args:?}");
+    }
+    assert_eq!(env.ok(&["grep", "-l", "edited", "--", "src/[id]"]), "src/[id]/page.tsx\n");
+    bracket_worktree(&env);
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+/// Paths Veyra finds itself (here: every tracked change) are names, never wildcards.
+#[test]
+fn commit_a_and_add_u_stage_bracketed_paths() {
+    require_git!();
+    let env = bracket_env();
+    // `[id]` read as a wildcard would take these untracked files along.
+    env.git(&["rm", "-q", "-r", "src/i", "src/a"]);
+    env.git(&["commit", "-qm", "fewer files"]);
+    env.git(&["tag", "-f", "base"]);
+
+    for args in [&["add", "-u"][..], &["commit", "-qam", "edit"][..]] {
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            bracket_worktree(&env);
+            std::fs::remove_dir_all(env.repo.join("src/b")).unwrap();
+            run_ok(tool(&env, veyra, args), &format!("{args:?} (veyra: {veyra})"));
+            results.push((env.git(&["status", "--porcelain", "-uall"]), env.git(&["rev-parse", "HEAD^{tree}"])));
+        }
+        assert_eq!(results[1], results[0], "{args:?}");
+        assert!(results[1].0.contains("?? src/i/page.tsx"), "untracked files stay untracked: {}", results[1].0);
+    }
+}
+
+#[test]
+fn ignored_bracketed_paths_are_refused_unless_forced() {
+    require_git!();
+    let env = bracket_env();
+    let ignore = || {
+        bracket_worktree(&env);
+        std::fs::remove_dir_all(env.repo.join("new/i")).unwrap();
+        env.write(".git/info/exclude", "/new/\\[id\\]/\n");
+    };
+    for path in ["new/[id]/page.tsx", "new/[id]"] {
+        ignore();
+        env.veyra(&["add", path])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("are ignored by .gitignore").and(predicate::str::contains(path)));
+        assert_eq!(env.git(&["diff", "--cached", "--name-only"]), "", "{path}");
+    }
+    // Forced, also when the name matches another file as a wildcard.
+    for sibling in [false, true] {
+        let mut results = Vec::new();
+        for veyra in [false, true] {
+            ignore();
+            if sibling {
+                env.write("new/i/page.tsx", "new\n");
+            }
+            run_ok(tool(&env, veyra, &["add", "-f", "new/[id]/page.tsx"]), "add -f");
+            results.push(env.git(&["diff", "--cached", "--name-only"]));
+        }
+        assert_eq!(results[1], results[0], "sibling: {sibling}");
+        assert!(results[1].contains("new/[id]/page.tsx"), "{}", results[1]);
+    }
+}

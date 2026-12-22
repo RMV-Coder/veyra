@@ -48,6 +48,13 @@ and what is not supported yet.
   the config or Veyra's journal; the exit codes must agree, and so must the listed sections and
   paths. `push --dry-run` / `-n` (plain, `-u`, `--tags`, `--delete`, `--force`) is checked the
   same way against `git push --dry-run`, including the remote's refs.
+* **Paths with wildcard characters.** The suite gives Git and Veyra the same arguments for a
+  directory called `[id]` next to `i`, `a` and `b` (the file, the directory, `./`, `..`, real
+  wildcards such as `src/[ab]/page.tsx`, from inside the directory, and patterns that match
+  nothing) and compares the result of `add`, `restore`, `checkout`, `rm` and `clean`, and of
+  `add -u` and `commit -a` with such files changed. One deliberate difference: for an ignored
+  file or directory with such a name, `veyra add` stops with the usual message, while Git skips
+  it silently.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and
