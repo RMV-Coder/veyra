@@ -22,6 +22,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 - **Fixed:** `veyra checkout "src/[id]/page.tsx"` (without `--`) said the path is not a valid ref
   name instead of restoring the file, and `veyra rm "src/[ab]/page.tsx"` asked for `-r` although
   it removes no directory.
+- **Fixed:** `veyra add -f` with the same ignored file named twice wrote two index entries for it,
+  which Git refuses to read (`multiple stage entries for merged file`). It is added once now.
 
 ## 1.3.18
 

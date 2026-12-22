@@ -4510,3 +4510,18 @@ fn ignored_bracketed_paths_are_refused_unless_forced() {
         assert!(results[1].contains("new/[id]/page.tsx"), "{}", results[1]);
     }
 }
+
+#[test]
+fn an_ignored_file_named_twice_is_added_once() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    env.write(".git/info/exclude", "*.log\n");
+    for (name, other) in [("x.log", "./x.log"), ("[x].log", "./[x].log")] {
+        env.write(name, "log\n");
+        env.ok(&["add", "-f", name, other, name]);
+    }
+    assert_eq!(env.git(&["ls-files"]), "[x].log\na.txt\nx.log\n");
+    env.ok(&["commit", "-m", "logs"]);
+    env.assert_git_clean_and_valid();
+}

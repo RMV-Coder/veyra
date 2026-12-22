@@ -152,12 +152,9 @@ impl Repo {
         for (i, arg) in spec.args.iter().enumerate() {
             let (text, rela) = (&arg.text, &arg.path);
             // A wildcard that matched other files can still name an ignored one: `[id]` and `i`.
-            let names_unseen_file = || {
-                arg.is_wildcard()
-                    && index.entry_by_path(rela.as_ref()).is_none()
-                    && !upserts.iter().any(|(p, ..)| p == rela)
-            };
-            if matched_args[i] && !(force && names_unseen_file()) {
+            let done = matched_args[i] && !(force && arg.is_wildcard() && index.entry_by_path(rela.as_ref()).is_none());
+            // An entry must be added only once, even if the file is named twice.
+            if done || upserts.iter().any(|(p, ..)| p == rela) {
                 continue;
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
