@@ -287,7 +287,9 @@ pub fn rm(ctx: &Ctx, paths: Vec<String>, cached: bool, force: bool, recursive: b
 
 pub fn mv(ctx: &Ctx, source: &str, destination: &str, force: bool) -> Result<()> {
     let repo = ctx.repo()?;
-    let from = repo.to_repo_path(&ctx.cwd, source)?;
+    // `mv link/ new` moves the link, like in Git.
+    let named = source.trim_end_matches(std::path::is_separator);
+    let from = repo.to_repo_path(&ctx.cwd, if named.is_empty() { source } else { named })?;
     let to = repo.to_repo_path(&ctx.cwd, destination)?;
     journal(ctx, &repo, "mv", true, || {
         repo.rename_path(from.as_ref(), to.as_ref(), force)?;

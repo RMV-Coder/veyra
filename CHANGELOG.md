@@ -3,6 +3,32 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.22
+
+- **Fixed:** naming a symbolic link on the command line acted on what the link leads to. `veyra add
+  link` staged nothing for the link and said nothing, so it was left out of the commit;
+  `veyra rm link` and `veyra mv link new` removed or moved the *target*; and a link that leads
+  outside the repository was refused. As in Git, the link itself is meant now, also if it leads
+  nowhere or outside the repository. This covers every command that takes paths: `add` (also with
+  `-f`, and for ignored links), `restore`, `unstage`, `checkout --`, `rm`, `reset`, `diff`, `mv`,
+  `clean`, `grep`, `blame` and `checkpoint restore` / `diff`.
+- **Fixed:** a path through a link in the repository, such as `linkdir/x`, silently stood for the
+  file in the directory the link leads to. It is refused now (`beyond a symbolic link`), as in
+  Git. Working from inside a linked directory still works, and `..` there means the parent of the
+  real directory, as in Git.
+- **Fixed:** `veyra mv f link` moved `f` into the directory the link leads to, or replaced a broken
+  link without asking. A link in the way now needs `--force`, which replaces the link.
+- **Fixed:** on Windows, links were stored with `\` in their targets, so Git showed them as modified
+  right after the commit and they didn't work on other systems. They were also written back in a
+  form that Windows can't follow when they lead to a directory or through one. To correct
+  a link that was committed with `\`, stage it again with `veyra rm --cached link` and
+  `veyra add link`.
+- **Fixed:** when a directory with tracked files was replaced by a symbolic link, Veyra took the files
+  the link leads to for the tracked ones, and `rm`, `reset --hard` or `switch` could delete those,
+  even outside the repository. The tracked files now count as deleted, as in Git, and Veyra never
+  deletes anything through a link. Replacing a link by a file no longer changes the permissions of
+  the file it leads to, and `grep` doesn't search what links lead to.
+
 ## 1.3.21
 
 - **Fixed:** on Windows, a path whose directories no longer exist was refused with

@@ -975,7 +975,8 @@ pub fn hash_object(ctx: &Ctx, write: bool, files: Vec<std::path::PathBuf>) -> Re
         let full = if file.is_absolute() { file.clone() } else { ctx.cwd.join(&file) };
         // Inside a worktree, apply the clean filter like `git hash-object <path>` does.
         let data = match &repo {
-            Some(r) => match r.to_repo_path(&ctx.cwd, &file.to_string_lossy()) {
+            // It is the content that is hashed, so a link stands for the file it leads to.
+            Some(r) => match r.to_repo_path(&ctx.cwd, &full.canonicalize().unwrap_or(file.clone()).to_string_lossy()) {
                 Ok(rel) => {
                     r.read_worktree_as_git(rel.as_ref())?.with_context(|| format!("cannot read {}", file.display()))?
                 }

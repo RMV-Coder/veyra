@@ -322,18 +322,58 @@ impl Repo {
     }
 
     /// Convert a user-supplied filesystem path (relative to `cwd`) into a repository-relative path.
-    /// Neither the path nor the directories it is in have to exist. Fails if it is outside the
-    /// repository, also when it gets there through a link.
+    /// Neither the path nor the directories it is in have to exist. A path that names a link is the
+    /// link, wherever that leads. Fails if the path is outside the repository or goes through a link
+    /// in it: what is below a link is somewhere else.
     pub fn to_repo_path(&self, cwd: &Path, user_path: &str) -> Result<BString> {
         let workdir = std::fs::canonicalize(self.workdir()?)?;
-        let mut abs = cwd.join(user_path);
+        let outside = || anyhow!("'{user_path}' is outside the repository at {}", without_verbatim_prefix(&workdir));
+        // `..` is relative to where the current directory really is.
+        let mut abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned()).join(user_path);
         if abs.is_relative() {
             abs = std::env::current_dir()?.join(abs);
         }
-        let abs = canonicalize_existing(&normalize_lexically(&abs), user_path)?;
-        let rel = abs
-            .strip_prefix(&workdir)
-            .map_err(|_| anyhow!("'{user_path}' is outside the repository at {}", without_verbatim_prefix(&workdir)))?;
+        let abs = normalize_lexically(&abs);
+
+        if let Some(below) = path_below(&abs, &workdir) {
+            let mut dir = workdir.clone();
+            let mut names = below.components().peekable();
+            while let Some(name) = names.next() {
+                dir.push(name);
+                // `link/` asks for the directory it leads to.
+                if names.peek().is_none() && !names_a_directory(user_path) {
+                    break;
+                }
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(md) if md.is_symlink() => match std::fs::canonicalize(&dir) {
+                        Err(_) => bail!("'{user_path}' goes through a broken link: {}", without_verbatim_prefix(&dir)),
+                        Ok(target) if !target.starts_with(&workdir) => return Err(outside()),
+                        Ok(_) => bail!(
+                            "'{user_path}' is beyond a symbolic link: {}\n  hint: name the file by the path it really has",
+                            without_verbatim_prefix(&dir)
+                        ),
+                    },
+                    Ok(_) => {}
+                    Err(_) => break, // nothing there, so nothing below it either
+                }
+            }
+        }
+
+        // The link itself, if it is one in the repository. (One elsewhere may lead into it.)
+        let link = match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) if std::fs::symlink_metadata(&abs).is_ok_and(|md| md.is_symlink()) => {
+                std::fs::canonicalize(parent)
+                    .ok()
+                    .filter(|dir| dir.starts_with(&workdir))
+                    .map(|dir| dir.join(name_on_disk(&dir, name)))
+            }
+            _ => None,
+        };
+        let real = match link {
+            Some(link) => link,
+            None => canonicalize_existing(&abs, user_path)?,
+        };
+        let rel = real.strip_prefix(&workdir).map_err(|_| outside())?;
         let mut out = String::new();
         for (i, comp) in rel.components().enumerate() {
             if i > 0 {
@@ -343,6 +383,57 @@ impl Repo {
         }
         Ok(out.into())
     }
+}
+
+/// The part of `path` (absolute, without `.` or `..`) that is below `workdir` (canonical), as it is
+/// written, also if the way to `workdir` leads through links. `None` if `path` doesn't pass `workdir`.
+fn path_below<'p>(path: &'p Path, workdir: &Path) -> Option<&'p Path> {
+    if let Ok(below) = path.strip_prefix(workdir) {
+        return Some(below);
+    }
+    let passes = path.ancestors().filter(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *workdir));
+    path.strip_prefix(passes.last()?).ok()
+}
+
+/// Is `path` written in a way (`dir/`, `dir/.`) that only a directory can have?
+fn names_a_directory(path: &str) -> bool {
+    let path = path.strip_suffix('.').unwrap_or(path);
+    path.ends_with(std::path::is_separator)
+}
+
+/// How the file `name`, which exists in `dir`, is spelled there: file systems that ignore case also
+/// find it by another spelling.
+fn name_on_disk(dir: &Path, name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let names: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    let folded = name.to_string_lossy().to_lowercase();
+    if names.iter().any(|n| n == name) {
+        return name.to_owned();
+    }
+    names.into_iter().find(|n| n.to_string_lossy().to_lowercase() == folded).unwrap_or_else(|| name.to_owned())
+}
+
+/// Is `path` below a symbolic link in the working tree at `workdir`? Such a path isn't what is
+/// tracked under that name: Git takes a tracked file there as deleted.
+///
+/// Windows also has junctions, which Git takes as directories. They can't be told from symbolic links
+/// with an absolute target, so those are not counted here.
+pub(crate) fn is_beyond_symlink(workdir: &Path, path: &gix::bstr::BStr) -> Result<bool> {
+    let path = fs_path(path)?;
+    let mut parents: Vec<&Path> = path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).collect();
+    parents.reverse();
+    Ok(parents.into_iter().any(|dir| is_certainly_symlink(&workdir.join(dir))))
+}
+
+/// Is `path` a symbolic link and, on Windows, certainly not a junction? See [`is_beyond_symlink`].
+pub(crate) fn is_certainly_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|md| md.is_symlink())
+        && (cfg!(not(windows)) || std::fs::read_link(path).is_ok_and(|target| target.is_relative()))
+}
+
+/// The target of the link at `path` as Git stores it, with `/` on every platform.
+pub(crate) fn read_link_as_git(path: &Path) -> Result<Vec<u8>> {
+    let target = gix::path::into_bstr(std::fs::read_link(path)?)?;
+    Ok(gix::path::to_unix_separators_on_windows(target).into_owned().into())
 }
 
 /// Canonicalise the part of `path` that exists, and append the rest as it is. `path` is absolute and
@@ -454,6 +545,75 @@ mod tests {
             assert!(err.contains("outside the repository"), "{path}: {err}");
             assert!(!err.contains(r"\\?\"), "{err}");
         }
+    }
+
+    /// Make a symbolic link, or return false if that isn't permitted (Windows without developer mode).
+    fn symlink(target: &str, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = if link.parent().unwrap().join(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target.replace('/', "\\"), link)
+        } else {
+            std::os::windows::fs::symlink_file(target.replace('/', "\\"), link)
+        };
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_link_is_itself_and_what_is_below_it_is_refused() {
+        let (dir, repo) = repo();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(dir.path().join("outside")).unwrap();
+        for (link, target) in
+            [("sub/File", "../file"), ("sub/dir", "../sub"), ("sub/broken", "no/where"), ("sub/out", "../../outside")]
+        {
+            if !symlink(target, &root.join(link)) {
+                return;
+            }
+            for (cwd, path) in [("", link.to_owned()), ("sub", format!("../{link}")), ("sub/dir", format!("../{link}"))]
+            {
+                if cwd == "sub/dir" && !root.join(cwd).exists() {
+                    continue;
+                }
+                assert_eq!(repo.to_repo_path(&root.join(cwd), &path).unwrap(), link, "{path} in {cwd:?}");
+            }
+            let absolute = root.join(link);
+            assert_eq!(repo.to_repo_path(&root, absolute.to_str().unwrap()).unwrap(), link);
+        }
+        for (path, why) in [
+            ("sub/dir/x", "beyond a symbolic link"),
+            ("sub/dir/", "beyond a symbolic link"),
+            ("sub/dir/.", "beyond a symbolic link"),
+            ("sub/broken/x", "through a broken link"),
+            ("sub/out/", "outside the repository"),
+            ("sub/out/x/y", "outside the repository"),
+        ] {
+            let err = repo.to_repo_path(&root, path).unwrap_err().to_string();
+            assert!(err.contains(why) && !err.contains(r"\\?\"), "{path}: {err}");
+        }
+        // The spelling on disk counts, as for other files.
+        if root.join("sub/FILE").is_symlink() {
+            assert_eq!(repo.to_repo_path(&root, "sub/FILE").unwrap(), "sub/File");
+        }
+
+        // Links outside the repository that lead into it are only a way to get there.
+        assert!(symlink("repo", &dir.path().join("alias")) && symlink("repo/sub", &dir.path().join("inner")));
+        for (path, expected) in [
+            ("alias", ""),
+            ("alias/", ""),
+            ("alias/file", "file"),
+            ("alias/sub/File", "sub/File"),
+            ("alias/missing/x", "missing/x"),
+            ("inner", "sub"),
+            ("inner/broken", "sub/broken"),
+        ] {
+            let path = dir.path().join(path);
+            assert_eq!(repo.to_repo_path(&root, path.to_str().unwrap()).unwrap(), expected, "{}", path.display());
+            assert_eq!(repo.to_repo_path(&dir.path().join("alias/sub"), path.to_str().unwrap()).unwrap(), expected);
+        }
+        let through = dir.path().join("alias/sub/dir/x");
+        assert!(repo.to_repo_path(&root, through.to_str().unwrap()).is_err());
     }
 
     #[test]

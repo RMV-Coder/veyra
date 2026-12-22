@@ -120,15 +120,23 @@ impl Repo {
         };
         let mut out = Vec::new();
         for (path, entry) in &flat {
-            if !spec.matches(path.as_ref()) || entry.kind == gix::objs::tree::EntryKind::Commit {
+            use gix::objs::tree::EntryKind;
+            // Like Git, search files only: not the targets of links, nor what they lead to.
+            if !spec.matches(path.as_ref()) || matches!(entry.kind, EntryKind::Commit | EntryKind::Link) {
                 continue;
             }
             let data = match source {
-                GrepSource::Worktree => match std::fs::read(self.workdir()?.join(crate::repo::fs_path(path.as_ref())?))
-                {
-                    Ok(d) => d,
-                    Err(_) => continue, // deleted or skip-worktree
-                },
+                GrepSource::Worktree => {
+                    let workdir = self.workdir()?;
+                    let file = workdir.join(crate::repo::fs_path(path.as_ref())?);
+                    if file.is_symlink() || crate::repo::is_beyond_symlink(workdir, path.as_ref())? {
+                        continue;
+                    }
+                    match std::fs::read(file) {
+                        Ok(d) => d,
+                        Err(_) => continue, // deleted or skip-worktree
+                    }
+                }
                 _ => self.read_blob(entry.id)?,
             };
             if crate::diff::is_binary(&data) {

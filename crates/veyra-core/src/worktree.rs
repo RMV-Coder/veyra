@@ -167,7 +167,10 @@ impl Pathspec {
                     Ok(PathArg { text: arg.clone(), path: repo.to_repo_path(cwd, arg)?, wildcard: None })
                 }
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<PathArg>>>()?;
+        for arg in &args {
+            refuse_directory_elsewhere(repo, arg)?;
+        }
         Ok(Pathspec { all: false, args })
     }
 
@@ -180,6 +183,24 @@ impl Pathspec {
     }
 }
 
+/// Git tracks the files below a junction. Veyra takes it as a link, so it names files that are
+/// outside the repository if that is where it leads. See [`crate::repo::is_beyond_symlink`].
+fn refuse_directory_elsewhere(repo: &Repo, arg: &PathArg) -> Result<()> {
+    if arg.path.is_empty() || cfg!(not(windows)) {
+        return Ok(());
+    }
+    let workdir = std::fs::canonicalize(repo.workdir()?)?;
+    let full = workdir.join(crate::repo::fs_path(arg.path.as_ref())?);
+    if std::fs::symlink_metadata(&full).is_ok_and(|md| md.is_symlink())
+        && !crate::repo::is_certainly_symlink(&full)
+        && std::fs::canonicalize(&full).is_ok_and(|target| !target.starts_with(&workdir))
+        && repo.flat_index()?.keys().any(|p| p != &arg.path && flat::path_is_within(p.as_ref(), arg.path.as_ref()))
+    {
+        bail!("'{}' has tracked files, but leads outside the repository at {}", arg.text, repo.workdir()?.display());
+    }
+    Ok(())
+}
+
 /// A user argument with wildcard characters, relative to `cwd`.
 fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str) -> Result<PathArg> {
     let slashed = arg.replace('\\', "/");
@@ -188,7 +209,9 @@ fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str) -> Result<PathArg> {
     let (base, rest) = if typed.has_root() {
         let base = typed.ancestors().find(|p| p.exists()).unwrap_or(typed);
         let rest = typed.strip_prefix(base).unwrap_or(typed).to_string_lossy().replace('\\', "/");
-        (repo.to_repo_path(cwd, &base.to_string_lossy())?, rest)
+        // What the rest is in has to be a directory, not a link to one.
+        let slash = if rest.is_empty() { "" } else { "/" };
+        (repo.to_repo_path(cwd, &format!("{}{slash}", base.to_string_lossy()))?, rest)
     } else {
         (repo.to_repo_path(cwd, ".")?, slashed.clone())
     };
@@ -458,6 +481,7 @@ impl Repo {
             });
         let mut iter = platform.into_index_worktree_iter(Vec::<BString>::new())?;
         let mut refreshed: Vec<(usize, gix::index::entry::Stat)> = Vec::new();
+        let mut links: Vec<BString> = Vec::new();
         for item in iter.by_ref() {
             let item = item.map_err(scan_error)?;
             match item {
@@ -477,6 +501,9 @@ impl Repo {
                     if entry.status == gix::dir::entry::Status::Untracked
                         && matches!(entry.disk_kind, Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink))
                     {
+                        if entry.disk_kind == Some(gix::dir::entry::Kind::Symlink) {
+                            links.push(entry.rela_path.clone());
+                        }
                         out.untracked.push(entry.rela_path);
                     }
                 }
@@ -503,10 +530,38 @@ impl Repo {
             }
         }
         out.conflicted = conflicted.into_iter().collect();
+        self.take_files_beyond_links_as_deleted(&links, &mut out)?;
         out.modified.sort();
         out.deleted.sort();
+        out.deleted.dedup();
         out.untracked.sort();
         Ok(out)
+    }
+
+    /// Where an untracked link took the place of a directory with tracked files, the scan looks at the
+    /// files the link leads to. Those are other files: the tracked ones are gone, as Git has it.
+    fn take_files_beyond_links_as_deleted(&self, links: &[BString], changes: &mut WorktreeChanges) -> Result<()> {
+        let workdir = self.workdir()?;
+        let mut replaced: Vec<BString> = Vec::new();
+        for link in links {
+            if crate::repo::is_certainly_symlink(&workdir.join(crate::repo::fs_path(link.as_ref())?)) {
+                replaced.push(link.clone());
+            }
+        }
+        if replaced.is_empty() {
+            return Ok(());
+        }
+        let beyond = |path: &BStr| replaced.iter().any(|l| flat::path_is_within(path, l.as_ref()));
+        changes.modified.retain(|p| !beyond(p.as_ref()));
+        let index = self.load_index()?;
+        for entry in index.entries() {
+            let path = entry.path(&index);
+            if entry.stage_raw() == 0 && !entry.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE) && beyond(path)
+            {
+                changes.deleted.push(path.to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// Full status: staged changes (HEAD → index) and worktree changes (index → worktree).
@@ -528,15 +583,19 @@ impl Repo {
     ) -> Result<Option<(FlatEntry, gix::index::entry::Stat)>> {
         use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
         let rela = crate::repo::fs_path(path)?;
-        let fs_path = self.workdir()?.join(&rela);
+        let workdir = self.workdir()?;
+        let fs_path = workdir.join(&rela);
+        if crate::repo::is_beyond_symlink(workdir, path)? {
+            return Ok(None);
+        }
         let md = match std::fs::symlink_metadata(&fs_path) {
             Ok(md) => md,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("could not read {path}")),
         };
         let (data, kind) = if md.is_symlink() {
-            let target = std::fs::read_link(&fs_path).with_context(|| format!("could not read {path}"))?;
-            (gix::path::into_bstr(target)?.as_bytes().to_vec(), EntryKind::Link)
+            let target = crate::repo::read_link_as_git(&fs_path).with_context(|| format!("could not read {path}"))?;
+            (target, EntryKind::Link)
         } else if md.is_file() {
             let file = std::fs::File::open(&fs_path).with_context(|| format!("could not read {path}"))?;
             let mut data = Vec::with_capacity(md.len() as usize);
@@ -653,15 +712,18 @@ impl Repo {
     /// Read a worktree file and convert it to its git-internal form (clean filter) without
     /// writing it to the object database. Used for diffs.
     pub fn read_worktree_as_git(&self, path: &BStr) -> Result<Option<Vec<u8>>> {
-        let fs_path = self.workdir()?.join(crate::repo::fs_path(path)?);
+        let workdir = self.workdir()?;
+        let fs_path = workdir.join(crate::repo::fs_path(path)?);
+        if crate::repo::is_beyond_symlink(workdir, path)? {
+            return Ok(None);
+        }
         let md = match std::fs::symlink_metadata(&fs_path) {
             Ok(md) => md,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("could not read {path}")),
         };
         if md.is_symlink() {
-            let target = std::fs::read_link(&fs_path)?;
-            return Ok(Some(gix::path::into_bstr(target)?.as_bytes().to_vec()));
+            return Ok(Some(crate::repo::read_link_as_git(&fs_path)?));
         }
         if !md.is_file() {
             return Ok(None);
@@ -763,6 +825,10 @@ impl Repo {
         deletions.sort_by(|a, b| b.cmp(a));
         for path in deletions {
             let fs_path = workdir.join(crate::repo::fs_path(path.as_bstr())?);
+            // Below a link are other files than the one to delete, maybe outside the repository.
+            if has_link_above(&workdir, &fs_path) {
+                continue;
+            }
             match std::fs::symlink_metadata(&fs_path) {
                 Ok(md) if md.is_dir() && !md.is_symlink() => {
                     // A submodule directory or an empty dir: only remove if empty.
@@ -779,8 +845,12 @@ impl Repo {
         // 2) Writes.
         let written = changes.iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p);
         let mut pipeline = self.checkout_pipeline(written, attributes)?;
-        for (path, entry) in changes {
-            let Some(entry) = entry else { continue };
+        // Links last: on Windows a link has to be made for a file or for a directory, so what it
+        // leads to should be there.
+        let is_link = |e: &FlatEntry| e.kind == EntryKind::Link;
+        let writes = changes.iter().filter_map(|(p, e)| e.map(|e| (p, e)));
+        let (links, files): (Vec<_>, Vec<_>) = writes.partition(|(_, e)| is_link(e));
+        for (path, entry) in files.into_iter().chain(links) {
             if sparse.is_some_and(|s| !s.includes(path.as_ref())) {
                 continue; // outside the sparse checkout: stays skip-worktree
             }
@@ -905,7 +975,10 @@ fn ensure_dir(workdir: &Path, dir: &Path) -> Result<()> {
         if let Ok(md) = std::fs::symlink_metadata(&full)
             && !md.is_dir()
         {
-            remove_file_force(&full)?;
+            if md.is_symlink() && !crate::repo::is_certainly_symlink(&full) {
+                bail!("cannot write below {}: a link or junction is in the way", full.display());
+            }
+            remove_file_force(&full).with_context(|| format!("could not replace {}", full.display()))?;
         }
     }
     std::fs::create_dir_all(dir).with_context(|| format!("could not create directory {}", dir.display()))
@@ -918,9 +991,16 @@ fn write_file(path: &Path, data: &[u8]) -> Result<()> {
         path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     ));
     std::fs::write(&tmp, data).with_context(|| format!("could not write {}", path.display()))?;
-    if path.exists() {
+    match std::fs::symlink_metadata(path) {
+        // The rename replaces a link, but on Windows not one to a directory.
+        Ok(md) if md.is_symlink() => {
+            if cfg!(windows) {
+                let _ = remove_file_force(path);
+            }
+        }
         // Read-only files (common on Windows) would make the rename fail.
-        let _ = make_writable(path);
+        Ok(_) => drop(make_writable(path)),
+        Err(_) => {}
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -931,6 +1011,7 @@ fn write_file(path: &Path, data: &[u8]) -> Result<()> {
     }
 }
 
+/// Not for links: it changes the file they lead to.
 fn make_writable(path: &Path) -> std::io::Result<()> {
     let mut perms = std::fs::metadata(path)?.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
@@ -938,7 +1019,15 @@ fn make_writable(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, perms)
 }
 
-fn remove_file_force(path: &Path) -> std::io::Result<()> {
+/// Delete the file or link at `path`, never what a link leads to.
+pub(crate) fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|md| md.is_symlink()) {
+        // Windows deletes links to directories as directories.
+        return match std::fs::remove_file(path) {
+            Err(_) if cfg!(windows) => std::fs::remove_dir(path),
+            result => result,
+        };
+    }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -948,6 +1037,14 @@ fn remove_file_force(path: &Path) -> std::io::Result<()> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Is a directory between `workdir` and `path` (which is in it) a link?
+fn has_link_above(workdir: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != workdir)
+        .any(|dir| std::fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink()))
 }
 
 fn prune_empty_parents(workdir: &Path, path: &Path) {
@@ -988,8 +1085,15 @@ fn create_symlink(target: &Path, link: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn create_symlink(target: &Path, link: &Path) -> Result<()> {
-    std::os::windows::fs::symlink_file(target, link)
-        .with_context(|| format!("could not create symlink {}", link.display()))
+    // Windows follows only `\` in a link, and has different links for files and directories.
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let leads_to_directory = link.parent().is_some_and(|dir| dir.join(&target).is_dir());
+    if leads_to_directory {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+    .with_context(|| format!("could not create symlink {}", link.display()))
 }
 
 /// How many times a worktree scan is attempted when files keep changing while it reads them.

@@ -4534,10 +4534,15 @@ fn exact_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Stri
             if path.file_name().unwrap() == ".git" {
                 continue;
             }
-            if path.is_dir() {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            if path.is_symlink() {
+                // Links are not followed, but whether one leads to a directory is part of it: on
+                // Windows that depends on how it was made.
+                let target = std::fs::read_link(&path).unwrap().to_string_lossy().into_owned();
+                out.insert(name, format!("link to {target}{}", if path.is_dir() { " (directory)" } else { "" }));
+            } else if path.is_dir() {
                 walk(root, &path, out);
             } else {
-                let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 let bytes = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
                 out.insert(name, bytes.replace('\r', "<CR>"));
             }
@@ -5048,4 +5053,356 @@ fn paths_outside_the_repository_are_refused_also_if_missing() {
     assert_eq!(env.git(&["status", "--porcelain"]), before);
     assert_eq!(exact_files(&outside), Default::default());
     assert!(!dangling.exists());
+}
+
+/// Make a symbolic link to `target` (with `/`, relative to where the link is), as Git makes it.
+#[cfg(unix)]
+fn symlink(target: &str, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn symlink(target: &str, link: &std::path::Path) -> std::io::Result<()> {
+    let to_directory = link.parent().unwrap().join(target).is_dir();
+    let target = target.replace('/', "\\");
+    if to_directory {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+fn unlink(link: &std::path::Path) {
+    assert!(link.is_symlink());
+    std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link)).unwrap(); // Windows: like directories
+}
+
+/// The links [`links_env`] works with, with what they lead to: a file, a directory, nothing, and a
+/// file and a directory outside the repository.
+const LINKS: [(&str, &str); 5] = [
+    ("to-file", "f"),
+    ("to-dir", "dir"),
+    ("broken", "no/where"),
+    ("to-outside-file", "../home/outside/f"),
+    ("to-outside-dir", "../home/outside/dir"),
+];
+
+fn make_links(env: &Env) {
+    for (link, target) in LINKS {
+        symlink(target, &env.repo.join(link)).unwrap();
+    }
+}
+
+/// Tracked: `f`, `dir/x` and `sub/s` in `main`; the branch `links` adds [`LINKS`]. `None` if this
+/// machine doesn't allow symbolic links (Windows without developer mode).
+fn links_env() -> Option<Env> {
+    let env = Env::new();
+    if symlink("nowhere", &env.home.join("probe")).is_err() {
+        eprintln!("skipping: symbolic links are not permitted here");
+        return None;
+    }
+    env.git(&["config", "core.symlinks", "true"]);
+    std::fs::create_dir_all(env.home.join("outside/dir")).unwrap();
+    std::fs::write(env.home.join("outside/f"), "outside f\n").unwrap();
+    std::fs::write(env.home.join("outside/dir/x"), "outside x\n").unwrap();
+    for path in ["f", "dir/x", "sub/s"] {
+        env.write(path, &format!("{path}\n"));
+    }
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["switch", "-qc", "links"]);
+    make_links(&env);
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "links"]);
+    env.git(&["switch", "-q", "main"]);
+    Some(env)
+}
+
+/// A symbolic link named on the command line is the link, wherever it leads: Git tracks links, it
+/// doesn't follow them.
+#[test]
+fn naming_a_symbolic_link_acts_on_the_link_like_in_git() {
+    require_git!();
+    let Some(env) = links_env() else { return };
+    let outside = exact_files(&env.home.join("outside"));
+    let new = |env: &Env| make_links(env);
+    let tracked = |env: &Env| drop(env.git(&["switch", "-q", "links"]));
+    let deleted = |env: &Env| {
+        tracked(env);
+        for (link, _) in LINKS {
+            unlink(&env.repo.join(link));
+        }
+    };
+    let changed = |env: &Env| {
+        deleted(env);
+        for (link, _) in LINKS {
+            symlink("./sub", &env.repo.join(link)).unwrap();
+        }
+    };
+    let staged = |env: &Env| {
+        new(env);
+        env.git(&["add", "-A"]);
+    };
+    let ignored = |env: &Env| {
+        new(env);
+        env.write(".gitignore", "to-*\nbroken\n");
+    };
+    for (i, (link, _)) in LINKS.into_iter().enumerate() {
+        for (dir, path) in
+            [("", "NAME"), ("", "./sub/../NAME"), ("sub", "../NAME"), ("", "ROOT/NAME"), ("sub", "ROOT/NAME")]
+        {
+            let path = path.replace("NAME", link);
+            assert_same_as_git(&env, dir, &["add", &path], &new);
+            assert_same_as_git(&env, dir, &["restore", &path], &changed);
+        }
+        let up = format!("../{link}");
+        let (dir, path) = if i % 2 == 0 { ("", link) } else { ("sub", up.as_str()) };
+        assert_same_as_git(&env, dir, &["add", path], &changed);
+        assert_same_as_git(&env, dir, &["add", path], &deleted);
+        assert_same_as_git(&env, dir, &["add", path], &ignored);
+        assert_same_as_git(&env, dir, &["add", "-f", path], &ignored);
+        assert_same_as_git(&env, dir, &["restore", path], &deleted);
+        assert_same_as_git(&env, dir, &["restore", "--source=links", path], &staged);
+        assert_same_as_git(&env, dir, &["restore", "--staged", path], &staged);
+        assert_same_as_git(&env, dir, &["checkout", "--", path], &changed);
+        assert_same_as_git(&env, dir, &["checkout", path], &changed);
+        assert_same_as_git(&env, dir, &["reset", "-q", "--", path], &staged);
+        assert_same_as_git(&env, dir, &["diff", "--", path], &changed);
+        assert_same_as_git(&env, dir, &["diff", "--cached", "--", path], &staged);
+        assert_same_as_git(&env, dir, &["rm", "-q", path], &tracked);
+        assert_same_as_git(&env, dir, &["rm", "-q", path], &changed);
+        assert_same_as_git(&env, dir, &["rm", "-q", "--cached", path], &tracked);
+        assert_same_as_git(&env, dir, &["clean", "-q", "-f", "--", path], &new);
+        assert_same_as_git(&env, "", &["mv", link, "moved"], &tracked);
+        assert_same_as_git(&env, "", &["mv", &format!("{link}/"), "moved"], &tracked);
+        assert_same_as_git(&env, "sub", &["mv", &up, "."], &tracked);
+        // A link in the way is one thing that exists, never a directory to move into.
+        assert_same_as_git(&env, "", &["mv", "f", link], &tracked);
+        assert_same_as_git(&env, "", &["mv", "-f", "f", link], &tracked);
+        assert_same_as_git(&env, "", &["mv", "-f", "f", link], &new);
+    }
+    assert_same_as_git(&env, "", &["mv", "-f", "to-dir", "to-outside-dir"], &tracked);
+    // A link with a wildcard in its name, and links a wildcard selects.
+    let odd = |env: &Env| {
+        new(env);
+        symlink("../home/outside/dir", &env.repo.join("[id]")).unwrap();
+    };
+    for pattern in ["[id]", "ROOT/[id]", "to-*", "ROOT/to-*"] {
+        assert_same_as_git(&env, "", &["add", pattern], &odd);
+    }
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+    assert_eq!(exact_files(&env.home.join("outside")), outside);
+
+    // Commands without a counterpart in Git: the same, and a deleted link can be brought back.
+    env.git(&["reset", "-q", "--hard"]);
+    env.git(&["clean", "-qfdx"]);
+    env.git(&["switch", "-q", "links"]);
+    let before = exact_files(&env.repo);
+    for (link, _) in LINKS {
+        env.ok(&["rm", link]);
+        assert!(!env.repo.join(link).is_symlink());
+        env.ok(&["undo"]);
+        assert_eq!(exact_files(&env.repo), before, "{link}");
+        assert!(env.ok(&["blame", link]).contains("Test User"), "{link}");
+    }
+    env.assert_git_clean_and_valid();
+    // Searching doesn't look into the files links lead to, nor at the links.
+    for args in [
+        &["grep", "outside"] as &[&str],
+        &["grep", "outside", "--", "to-outside-file"],
+        &["grep", "--cached", "outside"],
+    ] {
+        assert_eq!(git_cmd(&env, args).output().unwrap().status.code(), Some(1), "{args:?}");
+        env.veyra(args).assert().code(1).stdout("");
+    }
+    // Hashing reads through a link, like in Git.
+    for link in ["to-file", "to-outside-file"] {
+        assert_eq!(env.ok(&["hash-object", link]), env.git(&["hash-object", link]), "{link}");
+    }
+}
+
+/// What is below a link isn't in the repository under that name.
+#[test]
+fn a_path_through_a_symbolic_link_is_refused_like_in_git() {
+    require_git!();
+    let Some(env) = links_env() else { return };
+    env.git(&["switch", "-q", "links"]);
+    env.write("dir/x", "changed\n");
+    env.write("dir/new", "new\n");
+    let (before, status) = (exact_files(&env.repo), env.git(&["status", "--porcelain"]));
+    let outside = exact_files(&env.home.join("outside"));
+    let absolute = format!("{}/to-dir/x", env.repo.to_str().unwrap());
+    for (dir, path, why) in [
+        ("", "to-dir/x", "beyond a symbolic link"),
+        ("", "to-dir/new", "beyond a symbolic link"),
+        ("", "to-dir/missing/x", "beyond a symbolic link"),
+        ("", "to-dir/", "beyond a symbolic link"),
+        ("sub", "../to-dir/x", "beyond a symbolic link"),
+        ("", &absolute, "beyond a symbolic link"),
+        ("", "to-outside-dir/x", "outside the repository"),
+        ("", "to-outside-dir/", "outside the repository"),
+        ("", "to-outside-dir/missing/x", "outside the repository"),
+        ("", "broken/x", "through a broken link"),
+    ] {
+        for command in [
+            &["add"] as &[&str],
+            &["restore"],
+            &["checkout", "--"],
+            &["rm", "--cached", "-r"],
+            &["restore", "--staged"],
+            &["diff", "--"],
+            &["mv", "f"],
+        ] {
+            let args = [command, &[path]].concat();
+            let out = env.veyra(&args).current_dir(env.repo.join(dir)).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(why), "{args:?} in {dir:?}: {err}");
+            assert_eq!(env.git(&["status", "--porcelain"]), status, "{args:?} in {dir:?}");
+        }
+        if command_fails_in_git(&env, dir, path) {
+            continue;
+        }
+        panic!("git add accepts {path}");
+    }
+    assert_eq!(exact_files(&env.repo), before);
+    assert_eq!(exact_files(&env.home.join("outside")), outside);
+
+    // The current directory may be reached through one: it is the directory that counts.
+    let through = |env: &Env| {
+        env.git(&["switch", "-q", "links"]);
+        env.write("dir/x", "changed\n");
+        env.write("dir/new", "new\n");
+        symlink("../dir", &env.repo.join("sub/up")).unwrap();
+        env.write("new", "the parent of dir\n");
+        env.write("sub/new", "the parent of the link\n");
+    };
+    assert_same_as_git(&env, "to-dir", &["add", "x"], &through);
+    assert_same_as_git(&env, "to-dir", &["add", "."], &through);
+    assert_same_as_git(&env, "", &["-C", "sub/up", "add", "../new"], &through);
+}
+
+fn command_fails_in_git(env: &Env, dir: &str, path: &str) -> bool {
+    !git_cmd(env, &["add", path]).current_dir(env.repo.join(dir)).output().unwrap().status.success()
+}
+
+/// The way to the repository may lead through a link: only what is in it counts.
+#[test]
+fn a_repository_reached_through_a_link_works_like_any_other() {
+    require_git!();
+    let Some(env) = links_env() else { return };
+    let alias = env.home.join("alias");
+    link_dir(&env.repo, &alias);
+    for (link, _) in LINKS {
+        for (dir, path) in
+            [("", link.to_owned()), ("sub", format!("../{link}")), ("", format!("{}/{link}", alias.display()))]
+        {
+            env.git(&["reset", "-q", "--hard"]);
+            env.git(&["clean", "-qfdx"]);
+            make_links(&env);
+            env.veyra(&["add", &path]).current_dir(alias.join(dir)).assert().success();
+            let staged = env.git(&["diff", "--cached", "--name-status"]);
+            assert_eq!(staged, format!("A\t{link}\n"), "{path} in {dir:?}");
+            assert_eq!(env.git(&["diff", "--name-only"]), "", "{path} in {dir:?}: not what is on disk");
+        }
+    }
+    let below = format!("{}/to-dir/x", alias.display());
+    env.veyra(&["add", &below]).assert().failure().stderr(predicate::str::contains("beyond a symbolic link"));
+}
+
+/// Tracked files whose directory was replaced by a link are gone. The files the link leads to are
+/// not theirs, so nothing may read, change or delete them.
+#[test]
+fn files_beyond_a_link_in_the_place_of_a_directory_are_left_alone() {
+    require_git!();
+    let Some(env) = links_env() else { return };
+    let outside_dir = env.home.join("outside");
+    let outside = exact_files(&outside_dir);
+    env.git(&["switch", "-qc", "without"]);
+    env.git(&["rm", "-rq", "dir"]);
+    env.git(&["commit", "-qm", "without dir"]);
+    env.git(&["switch", "-q", "main"]);
+    let replaced = |env: &Env| {
+        std::fs::remove_dir_all(env.repo.join("dir")).unwrap();
+        symlink("../home/outside/dir", &env.repo.join("dir")).unwrap();
+    };
+    for args in [
+        &["add", "dir"] as &[&str],
+        &["add", "."],
+        &["add", "-u"],
+        &["rm", "-q", "-r", "--cached", "dir"],
+        &["restore", "dir"],
+        &["restore", "."],
+        &["diff", "--", "dir"],
+        &["mv", "dir", "moved"],
+    ] {
+        assert_same_as_git(&env, "", args, &replaced);
+        assert_eq!(exact_files(&outside_dir), outside, "{args:?}");
+    }
+    for args in [&["rm", "-rf", "dir"] as &[&str], &["reset", "--hard", "without"], &["reset", "--hard"]] {
+        env.git(&["reset", "-q", "--hard"]);
+        env.git(&["clean", "-qfdx"]);
+        replaced(&env);
+        let before = (exact_files(&env.repo), env.git(&["status", "--porcelain"]));
+        let out = env.veyra(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(exact_files(&outside_dir), outside, "{args:?}");
+        env.ok(&["undo"]);
+        assert_eq!((exact_files(&env.repo), env.git(&["status", "--porcelain"])), before, "undo of {args:?}");
+        assert_eq!(exact_files(&outside_dir), outside, "undo of {args:?}");
+    }
+
+    // The same for the permissions of the file a link in the place of a file leads to.
+    env.git(&["reset", "-q", "--hard"]);
+    env.git(&["clean", "-qfdx"]);
+    let secret = outside_dir.join("f");
+    let mut permissions = std::fs::metadata(&secret).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&secret, permissions.clone()).unwrap();
+    std::fs::remove_file(env.repo.join("f")).unwrap();
+    symlink("../home/outside/f", &env.repo.join("f")).unwrap();
+    env.ok(&["restore", "f"]);
+    assert_eq!(env.read("f").as_deref(), Some("f\n"));
+    assert_eq!(std::fs::metadata(&secret).unwrap().permissions(), permissions);
+    env.assert_git_clean_and_valid();
+    // Windows can't delete read-only files, so the temporary directory would stay.
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&secret, permissions).unwrap();
+}
+
+/// Git takes a junction as a directory and tracks the files in it. Veyra takes it as a link: it must
+/// not touch what is outside the repository, and not drop those files without a word either.
+#[cfg(windows)]
+#[test]
+fn a_junction_is_a_link_that_is_not_followed_out_of_the_repository() {
+    require_git!();
+    let env = missing_parents_env();
+    let outside = env.home.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("x"), "outside x\n").unwrap();
+    link_dir(&outside, &env.repo.join("out"));
+    env.git(&["add", "out"]);
+    env.git(&["commit", "-qm", "out/x, as Git has it"]);
+    std::fs::write(outside.join("x"), "changed\n").unwrap();
+    let before = exact_files(&outside);
+    for args in [
+        &["add", "out"] as &[&str],
+        &["restore", "out"],
+        &["diff", "--", "out"],
+        &["rm", "-rf", "out"],
+        &["add", "out/x"],
+    ] {
+        // (Snapshots can't hold `out` and `out/x`, so some commands stop there.)
+        let refused = predicate::str::contains("outside the repository")
+            .or(predicate::str::contains("a parent directory is also a file"));
+        env.veyra(args).assert().failure().stderr(refused);
+        assert_eq!(exact_files(&outside), before, "{args:?}");
+        assert_eq!(env.git(&["status", "--porcelain"]), " M out/x\n", "{args:?}");
+    }
+    // One that Git doesn't track anything in can be removed, but only the junction.
+    env.git(&["rm", "-q", "-r", "--cached", "out"]);
+    env.git(&["commit", "-qm", "without"]);
+    env.ok(&["clean", "-f", "--", "out"]);
+    assert!(!env.repo.join("out").exists());
+    assert_eq!(exact_files(&outside), before);
 }

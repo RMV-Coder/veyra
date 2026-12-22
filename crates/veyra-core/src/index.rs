@@ -158,7 +158,7 @@ impl Repo {
                 continue;
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
-            if fs_path.is_file() {
+            if fs_path.is_file() || fs_path.is_symlink() {
                 if force {
                     match self.hash_worktree_file(&mut pipeline, &index, rela.as_ref(), None, &mut batch)? {
                         Some((entry, stat)) => upserts.push((rela.clone(), entry, stat, true)),
@@ -293,15 +293,23 @@ impl Repo {
         let workdir = self.workdir()?;
         let src = workdir.join(crate::repo::fs_path(from)?);
         let dst = workdir.join(crate::repo::fs_path(to)?);
-        let dst = if dst.is_dir() {
+        // A link in the place of a directory with tracked files is not that directory.
+        if !flat.contains_key(from.as_bstr()) && crate::repo::is_certainly_symlink(&src) {
+            bail!("'{from}' is not tracked");
+        }
+        let dst = if dst.is_dir() && !dst.is_symlink() {
             let name = src.file_name().context("invalid source path")?;
             dst.join(name)
         } else {
             dst
         };
         let to_rel = self.to_repo_path(workdir, &dst.to_string_lossy())?;
-        if dst.exists() && !force {
+        if (dst.exists() || dst.is_symlink()) && !force {
             bail!("destination '{}' exists\n  hint: use --force to overwrite it", to_rel);
+        }
+        // Moving something onto a link replaces the link, except on Windows if it leads to a directory.
+        if cfg!(windows) && dst.is_symlink() && src != dst {
+            crate::worktree::remove_file_force(&dst).with_context(|| format!("could not replace {to_rel}"))?;
         }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;

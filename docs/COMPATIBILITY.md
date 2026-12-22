@@ -60,6 +60,15 @@ and what is not supported yet.
   `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
   and compares the results. Paths outside the repository stay refused, also when they are missing
   or lead out through a symbolic link or junction.
+* **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
+  to a file and a directory outside the repository, by relative and absolute paths and from another
+  directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and
+  compares the results; the same for a link in the place of a directory with tracked files. Two
+  deliberate differences: `reset` and `diff` refuse a path through a link (`linkdir/x`) like the
+  other commands, while Git ignores it silently, and `rm` never deletes a file through a link.
+  Junctions (Windows) are treated as links; Git treats them as directories. A link with an absolute
+  target can't be told from a junction there, so if one that leads outside the repository is in the
+  place of a directory with tracked files, Veyra refuses to work with it.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and
