@@ -29,7 +29,8 @@ pub struct View {
     pub refs: BTreeMap<String, String>,
     /// Stage-0 index entries written as a tree.
     pub index_tree: String,
-    /// Raw `.git/index` bytes, stored only when the index has conflict stages (which a tree can't hold).
+    /// Raw `.git/index` bytes, stored only when the index has conflict stages (which a tree can't hold). They also
+    /// change when Git only refreshes the index, so compare views with [`View::same_repository_state`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_blob: Option<String>,
     /// Id of a blob with the marks of index entries: assume-unchanged, skip-worktree and intent to add
@@ -58,14 +59,35 @@ pub struct View {
 
 impl View {
     /// Do two views describe the same refs, HEAD, index and merge state (ignoring the worktree)?
-    /// The marks of index entries don't count: a change of just those is no operation of its own.
-    pub fn same_repository_state(&self, other: &View) -> bool {
+    /// What Git only remembers for speed doesn't count: every `git status` may write that to the index.
+    /// Neither do the marks of index entries, unless files are in conflict: a change of just those is no
+    /// operation of its own.
+    pub fn same_repository_state(&self, other: &View, repo: &Repo) -> bool {
+        self.same_except_marks(other, repo) && (self.index_blob == other.index_blob || self.same_marks(other))
+    }
+
+    /// [`Self::same_repository_state`] with any marks.
+    pub(crate) fn same_except_marks(&self, other: &View, repo: &Repo) -> bool {
         self.head == other.head
             && self.refs == other.refs
             && self.index_tree == other.index_tree
-            && self.index_blob == other.index_blob
             && self.merge_head == other.merge_head
             && (self.pick_head == other.pick_head || self.pick_head.is_none() || other.pick_head.is_none())
+            && self.same_conflicts(other, repo)
+    }
+
+    /// Do the entries of the index have the same marks, as far as was recorded?
+    pub(crate) fn same_marks(&self, other: &View) -> bool {
+        self.index_flags == other.index_flags || self.index_flags.is_none() || other.index_flags.is_none()
+    }
+
+    /// Are the same files in conflict? If in doubt, such as when a saved index can't be read, they are not.
+    fn same_conflicts(&self, other: &View, repo: &Repo) -> bool {
+        let (Some(a), Some(b)) = (&self.index_blob, &other.index_blob) else {
+            return self.index_blob == other.index_blob;
+        };
+        let read = |hex: &str| repo.read_blob(parse_id(hex)?);
+        a == b || (|| repo.same_saved_conflicts(&read(a)?, &read(b)?))().unwrap_or(false)
     }
 
     /// Is the same merge, cherry-pick or revert in progress, with the same message, as far as was recorded?
@@ -158,12 +180,8 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     let index = repo.load_index()?;
     let has_conflicts = index.entries().iter().any(|e| e.stage_raw() != 0);
     let index_tree = repo.write_flat(&veyra_core::flat::flat_from_index_state(&index))?.to_string();
-    let index_blob = if has_conflicts {
-        let bytes = std::fs::read(repo.index_path()).context("could not read the index file")?;
-        Some(repo.write_blob(&bytes)?.to_string())
-    } else {
-        None
-    };
+    let index_blob =
+        if has_conflicts { Some(repo.write_blob(&repo.index_to_save(&index)?)?.to_string()) } else { None };
     let marks = repo.marks_of(&index)?;
     let index_flags = if marks.is_empty() { String::new() } else { repo.write_blob(&marks.encode())?.to_string() };
     let merge_head = repo.merge_head()?.map(|id| id.to_string());

@@ -62,17 +62,15 @@ impl Operation {
     }
 
     /// An operation that changed nothing restorable (checkpoints, no-op commands).
-    pub fn is_noop(&self) -> bool {
-        let same_flags = match (&self.before.index_flags, &self.after.index_flags) {
-            (Some(before), Some(after)) => before == after,
-            _ => true,
-        };
-        self.before.same_repository_state(&self.after) && self.before.worktree == self.after.worktree && same_flags
+    pub fn is_noop(&self, repo: &Repo) -> bool {
+        self.before.worktree == self.after.worktree
+            && self.before.same_marks(&self.after)
+            && self.before.same_except_marks(&self.after, repo)
     }
 
     /// Can `veyra undo` target this operation?
-    pub fn is_undoable(&self) -> bool {
-        !matches!(self.kind.as_str(), "undo" | "redo" | "checkpoint" | "init" | "push") && !self.is_noop()
+    pub fn is_undoable(&self, repo: &Repo) -> bool {
+        !matches!(self.kind.as_str(), "undo" | "redo" | "checkpoint" | "init" | "push") && !self.is_noop(repo)
     }
 }
 
@@ -219,7 +217,7 @@ impl<'r> OpLog<'r> {
         let Some(last) = self.operations()?.pop() else {
             return Ok(());
         };
-        if last.after.same_repository_state(&current.view) {
+        if last.after.same_repository_state(&current.view, self.repo) {
             return Ok(());
         }
         // Worktree effects of external commands can't be told apart from the user's own

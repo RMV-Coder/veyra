@@ -7017,8 +7017,8 @@ impl Env {
         self.git(&["ls-files", "-u"])
     }
 
-    /// Everything about an operation that stopped: the index, the files, and what Git notes about it. (To
-    /// Veyra, an index that `git status` refreshed has changed, and that would end redo.)
+    /// Everything about an operation that stopped: the index, the files, and what Git notes about it. This
+    /// refreshes the index, as `git status` does for users.
     fn stopped_state(&self) -> String {
         let git = |args: &[&str]| self.git(args);
         let notes: Vec<_> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG"]
@@ -7031,7 +7031,7 @@ impl Env {
             "{}{}{}{}{:?}\n{}",
             git(&["ls-files", "-s"]),
             git(&["ls-files", "-v"]),
-            git(&["--no-optional-locks", "status", "--porcelain"]),
+            git(&["status", "--porcelain"]),
             git(&["log", "-1", "--format=HEAD %T %P"]),
             exact_files(&self.repo),
             notes.join("")
@@ -7599,4 +7599,296 @@ fn assisted_resolution_and_checkpoints_keep_other_conflicts() {
     let newest = checkpoints.lines().nth(1).unwrap().split(' ').next().unwrap();
     env.ok(&["checkpoint", "restore", newest, "g/1"]);
     assert_eq!((env.read("g/1").as_deref(), env.conflicts()), (Some("edited\n"), conflicts));
+}
+
+/// Rewrites of the index that change nothing in it but what Git remembers for speed. Two files have a new
+/// modification time before each.
+const REFRESHES: &[&str] = &[
+    "status",
+    "diff",
+    "update-index -q --unmerged --refresh",
+    "update-index --index-version 4",
+    "update-index --split-index",
+    "update-index --force-untracked-cache",
+    "update-index --fsmonitor",
+];
+
+impl Env {
+    /// Make Git (or Veyra, for `veyra …`) write the index again without changing anything in it.
+    fn refresh(&self, command: &str) {
+        let index = self.git(&["rev-parse", "--absolute-git-dir"]).trim().to_owned() + "/index";
+        let before = std::fs::read(&index).unwrap();
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for file in ["g/2", "d/n"] {
+            set_mtime(&self.repo.join(file), long_ago() + std::time::Duration::from_secs(calls));
+        }
+        // (Git's refresh fails because of the files in conflict.)
+        let _ = git_cmd(self, &command.split(' ').collect::<Vec<_>>()).output().unwrap();
+        assert!(before != std::fs::read(&index).unwrap(), "`git {command}` didn't write the index");
+    }
+
+    fn operations(&self) -> Vec<String> {
+        let log: serde_json::Value = serde_json::from_str(&self.ok(&["op", "log", "--json"])).unwrap();
+        log.as_array().unwrap().iter().map(|op| op["kind"].as_str().unwrap().to_owned()).collect()
+    }
+}
+
+/// `git status`, which editors run all the time, writes the index again to remember when files were changed. That
+/// is no operation: `undo` and `redo` still mean the user's last command.
+#[test]
+fn a_refreshed_index_is_no_operation_during_conflicts() {
+    require_git!();
+    let template = conflicts_env();
+    // What stopped, how the index is written again, and what the index is like before.
+    let mut cases: Vec<(&[&str], &str, &str)> = Vec::new();
+    cases.extend(STOPPED.iter().flat_map(|stop| ["status", "diff"].map(|refresh| (*stop, refresh, ""))));
+    cases.extend(REFRESHES.iter().skip(2).map(|refresh| (STOPPED[0], *refresh, "")));
+    let kinds = [
+        "update-index --skip-worktree g/1", // Version 3.
+        "update-index --index-version 4",
+        "config core.splitIndex true",
+        "config core.untrackedCache true",
+    ];
+    cases.extend(kinds.map(|kind| (STOPPED[0], "status", kind)));
+    let check = |(stop, refresh, kind): &(&[&str], &str, &str)| {
+        let case = format!("{stop:?}, {refresh}, {kind}");
+        let env = template.stopped_copy(stop);
+        if !kind.is_empty() {
+            env.steps(&[kind]);
+        }
+        for (command, undid) in [("mv a z", "mv"), ("add c", "add"), ("reset --hard", "reset")] {
+            // The last operation before also is one that the index changes after.
+            env.ok(&["checkpoint", "-m", "x"]);
+            env.refresh("status");
+            let before = env.stopped_state();
+            env.ok(&command.split(' ').collect::<Vec<_>>());
+            let after = env.stopped_state();
+            // `reset --hard` ends the conflicts, and `git update-index` can fail without them.
+            let refresh = if undid == "reset" { "status" } else { refresh };
+            env.refresh(refresh);
+            let said = env.ok(&["undo"]);
+            assert!(said.starts_with(&format!("Undid {undid} ")), "{case}, {command}: {said}");
+            assert_eq!(env.stopped_state(), before, "{case}, undo {command}");
+            env.refresh("status");
+            let said = env.ok(&["redo"]);
+            assert!(said.starts_with(&format!("Redid {undid} ")), "{case}, {command}: {said}");
+            assert_eq!(env.stopped_state(), after, "{case}, redo {command}");
+            env.refresh("status");
+            env.ok(&["undo"]);
+            assert_eq!(env.stopped_state(), before, "{case}, undo {command} again");
+        }
+        assert!(!env.operations().contains(&"external".to_owned()), "{case}: {:?}", env.operations());
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+    };
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(check));
+        }
+    });
+}
+
+#[test]
+fn a_refreshed_index_is_no_operation_in_a_linked_worktree() {
+    require_git!();
+    let template = conflicts_env();
+    let main = template.copy();
+    main.steps(&["worktree add -q ../linked -b linked main"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env { repo: main._tmp.path().join("linked"), home: main.home.clone(), _tmp: tmp };
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    let state = |env: &Env| (env.git(&["ls-files", "-s"]), git_status(env), exact_files(&env.repo));
+    let before = state(&env);
+    env.ok(&["mv", "a", "z"]);
+    let after = state(&env);
+    env.refresh("status");
+    env.ok(&["undo"]);
+    assert_eq!(state(&env), before);
+    env.refresh("status");
+    env.ok(&["redo"]);
+    assert_eq!(state(&env), after);
+    assert_eq!(env.operations(), ["redo", "undo", "mv", "merge"]);
+}
+
+/// What Git really changes while files are in conflict still is an operation, also if it refreshed the index too.
+#[test]
+fn what_git_does_during_conflicts_can_be_undone() {
+    require_git!();
+    let template = conflicts_env();
+    // Git's commands, and whether undo and redo bring back exactly the state before and after. (Undoing what was
+    // done outside of Veyra leaves the files alone unless HEAD was switched.)
+    let commands: &[(&[&str], bool)] = &[
+        (&["add c"], true),
+        (&["add g/1"], true),
+        (&["add -N un"], true),
+        (&["rm -q --cached c"], true),
+        (&["rm -q --cached a"], true),
+        (&["update-index --chmod=+x a"], true),
+        (&["update-index --assume-unchanged a"], true),
+        (&["update-index --skip-worktree a"], true),
+        (&["update-index --assume-unchanged a", "update-index --skip-worktree g/2"], true),
+        (&["branch b"], true),
+        (&["add -A", "commit -qm x"], true),
+        (&["reset -q"], true),
+        (&["reset -q --hard"], false),
+        (&["checkout -q --theirs -- c", "add c"], false),
+    ];
+    let check = |(stop, steps, exact): &(&[&str], &[&str], bool)| {
+        let case = format!("{stop:?}, {steps:?}");
+        let env = template.stopped_copy(stop);
+        env.ok(&["add", "f"]);
+        env.refresh("status");
+        let state = |env: &Env| {
+            let refs = env.git(&["for-each-ref", "--exclude=refs/veyra", "--exclude=refs/stash"]);
+            if *exact { env.stopped_state() + &refs } else { env.git(&["ls-files", "-s"]) + &refs }
+        };
+        let before = state(&env);
+        env.steps(steps);
+        env.refresh("status");
+        let after = state(&env);
+        assert_ne!(before, after, "{case}");
+        let said = env.ok(&["undo"]);
+        assert!(said.starts_with("Undid external ") && !said.contains("nothing needed"), "{case}: {said}");
+        assert_eq!(state(&env), before, "undo {case}");
+        env.refresh("status");
+        env.ok(&["redo"]);
+        assert_eq!(state(&env), after, "redo {case}");
+    };
+    let mut cases: Vec<(&[&str], &[&str], bool)> = Vec::new();
+    // (A rebase that stopped keeps notes that aren't part of this.)
+    for stop in [STOPPED[0], STOPPED[1], STOPPED[4]] {
+        cases.extend(commands.iter().map(|(steps, exact)| (stop, *steps, *exact)));
+    }
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(check));
+        }
+    });
+
+    // A merge that Git starts.
+    let env = template.copy();
+    env.ok(&["checkpoint", "-m", "x"]);
+    let index = env.git(&["ls-files", "-s"]);
+    assert!(!git_cmd(&env, &["merge", "theirs"]).output().unwrap().status.success());
+    let stopped = env.git(&["ls-files", "-s"]);
+    env.refresh("status");
+    env.ok(&["undo"]);
+    assert_eq!((env.git(&["ls-files", "-s"]), env.repo.join(".git/MERGE_HEAD").exists()), (index, false));
+    env.ok(&["redo"]);
+    assert_eq!((env.git(&["ls-files", "-s"]), env.repo.join(".git/MERGE_HEAD").exists()), (stopped, true));
+
+    // A file that rerere stages, as it was resolved before.
+    let env = template.copy();
+    let rerere = |args: &str| {
+        let args = format!("-c rerere.enabled=true -c rerere.autoupdate=true {args}");
+        git_cmd(&env, &args.split(' ').collect::<Vec<_>>()).output().unwrap()
+    };
+    rerere("merge theirs");
+    env.steps(&["c=resolved", "add c"]);
+    rerere("rerere");
+    env.steps(&["reset -q --hard"]);
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    let conflicts = env.conflicts();
+    rerere("rerere");
+    assert!(conflicts.contains("\tc\n") && !env.conflicts().contains("\tc\n"));
+    env.refresh("status");
+    assert!(env.ok(&["undo"]).starts_with("Undid external "));
+    assert_eq!(env.conflicts(), conflicts);
+}
+
+/// Earlier versions recorded such rewrites of the index. These entries in the journal don't get in the way.
+#[test]
+fn recorded_refreshes_of_the_index_are_passed_over() {
+    require_git!();
+    let template = conflicts_env();
+    let env = template.stopped_copy(STOPPED[0]);
+    let before = env.stopped_state();
+    env.ok(&["mv", "a", "z"]);
+    let after = env.stopped_state();
+    let journal = env.repo.join(".git/veyra/oplog.jsonl");
+    let mut count = 0;
+    let mut record_refresh = || {
+        env.refresh("status");
+        let mut text = std::fs::read_to_string(&journal).unwrap();
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        count += 1;
+        let mut op = serde_json::json!({
+            "id": format!("{count:016x}"), "time": last["time"], "command": "(outside Veyra, e.g. plain git)",
+            "kind": "external", "summary": "repository changed outside Veyra", "worktree_changes": 0,
+            "before": last["after"], "after": last["after"],
+        });
+        for view in ["before", "after"] {
+            op[view].as_object_mut().unwrap().remove("worktree");
+        }
+        op["after"]["index_blob"] = env.git(&["hash-object", "-w", ".git/index"]).trim().into();
+        assert_ne!(op["before"], op["after"]);
+        text.push_str(&format!("{op}\n"));
+        std::fs::write(&journal, text).unwrap();
+    };
+    record_refresh();
+    record_refresh();
+    let log = env.ok(&["op", "log"]);
+    assert!(log.lines().any(|l| l.contains("move a → z") && l.contains("← undo")), "{log}");
+    assert!(env.ok(&["undo"]).starts_with("Undid mv "));
+    assert_eq!(env.stopped_state(), before);
+    record_refresh();
+    let log = env.ok(&["op", "log"]);
+    assert!(log.lines().any(|l| l.contains("move a → z") && l.contains("← redo")), "{log}");
+    assert!(env.ok(&["redo"]).starts_with("Redid mv "));
+    assert_eq!(env.stopped_state(), after);
+    // One can still be named.
+    assert!(env.ok(&["undo", "--op", "0000000000000002"]).contains("nothing needed to change"));
+    assert_eq!(env.stopped_state(), after);
+}
+
+/// Undoing says that nothing changed only if that is so, and doesn't bring back a mark the user took off since.
+#[test]
+fn undo_says_what_it_changed_of_a_stopped_operation() {
+    require_git!();
+    let template = conflicts_env();
+    for (stop, quit, file) in [
+        (STOPPED[0], "merge --quit", "MERGE_HEAD"),
+        (STOPPED[1], "cherry-pick --quit", "CHERRY_PICK_HEAD"),
+        (STOPPED[3], "revert --quit", "REVERT_HEAD"),
+    ] {
+        let env = template.stopped_copy(stop);
+        env.ok(&["checkpoint", "-m", "x"]);
+        let there = || env.repo.join(".git").join(file).exists();
+        env.steps(&[quit]);
+        assert!(!there());
+        let said = env.ok(&["undo"]);
+        assert!(there() && said.contains("in progress") && !said.contains("nothing needed"), "{said}");
+        let said = env.ok(&["redo"]);
+        assert!(!there() && said.contains("in progress") && !said.contains("nothing needed"), "{said}");
+    }
+
+    let env = template.copy();
+    env.steps(&["update-index --assume-unchanged a"]);
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    let conflicts = env.conflicts();
+    env.ok(&["add", "-A"]);
+    env.steps(&["update-index --no-assume-unchanged a"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.conflicts(), conflicts);
+    assert!(env.git(&["ls-files", "-v"]).contains("H a\n"));
+}
+
+/// A split index has most entries in another file. What the journal saves of it must have them all: `undo` made
+/// files in conflict look deleted when it didn't find them there.
+#[test]
+fn undo_keeps_the_conflicts_of_a_split_index() {
+    require_git!();
+    let env = conflicts_env().stopped_copy(STOPPED[0]);
+    env.steps(&["config core.splitIndex true"]);
+    env.refresh("status");
+    let (conflicts, index) = (env.conflicts(), env.git(&["ls-files", "-s"]));
+    assert!(std::fs::read(env.repo.join(".git/index")).unwrap().windows(4).any(|w| w == b"link"));
+    env.ok(&["mv", "a", "z"]);
+    let moved: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    env.steps(&["g/2=later", "add g/2"]);
+    env.refresh("status");
+    env.ok(&["undo", "--op", moved[0]["id"].as_str().unwrap()]);
+    assert_eq!(env.conflicts(), conflicts);
+    env.steps(&["reset -q -- g/2"]);
+    assert_eq!(env.git(&["ls-files", "-s"]), index);
 }

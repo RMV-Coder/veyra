@@ -21,6 +21,11 @@ fn report_lines(report: &ApplyReport) -> Vec<String> {
     if report.index_paths > 0 {
         out.push(format!("index    {}", plural(report.index_paths, "path")));
     }
+    match report.in_progress {
+        Some("") => out.push("state    no longer in progress: a merge, cherry-pick or revert".into()),
+        Some(what) => out.push(format!("state    {what} in progress again")),
+        None => {}
+    }
     for p in report.worktree_paths.iter().take(15) {
         out.push(format!("file     {p}"));
     }
@@ -43,7 +48,7 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
     if let Some(kind) = &what {
         // `veyra undo commit`: make sure the thing being undone is what the user expects.
         let ops = log.operations()?;
-        let target = targets(&ops).0.context("nothing to undo")?;
+        let target = targets(&repo, &ops).0.context("nothing to undo")?;
         let matches = match kind.as_str() {
             "commit" => matches!(target.kind.as_str(), "commit" | "amend" | "merge"),
             other => target.kind == other,
@@ -93,6 +98,9 @@ pub fn redo(ctx: &Ctx, force: bool) -> Result<()> {
     for line in report_lines(&report) {
         anstream::println!("  {line}");
     }
+    if report.is_empty() {
+        anstream::println!("  (nothing needed to change)");
+    }
     Ok(())
 }
 
@@ -102,7 +110,7 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
     match command {
         OpCommand::Log { limit, all } => {
             let ops = log.operations()?;
-            let (undo_target, redo_target) = targets(&ops);
+            let (undo_target, redo_target) = targets(&repo, &ops);
             let undone: std::collections::BTreeSet<&str> = {
                 let mut set = std::collections::BTreeSet::new();
                 for op in &ops {

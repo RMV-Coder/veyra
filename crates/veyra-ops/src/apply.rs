@@ -25,12 +25,18 @@ pub struct ApplyReport {
     pub head_changed: bool,
     pub index_paths: usize,
     pub worktree_paths: Vec<String>,
+    /// What was in progress changed: `Some("merge")`, for example, if it is again, and `Some("")` if nothing is now.
+    pub in_progress: Option<&'static str>,
     pub conflicts: Vec<String>,
 }
 
 impl ApplyReport {
     pub fn is_empty(&self) -> bool {
-        self.refs_changed.is_empty() && !self.head_changed && self.index_paths == 0 && self.worktree_paths.is_empty()
+        self.refs_changed.is_empty()
+            && !self.head_changed
+            && self.index_paths == 0
+            && self.worktree_paths.is_empty()
+            && self.in_progress.is_none()
     }
 }
 
@@ -135,16 +141,18 @@ fn apply_views(
     let mut marks = current_marks.clone();
     if let (Some(marks_from), Some(marks_to)) = (from.index_marks(repo)?, to.index_marks(repo)?) {
         // An `external` operation (one without snapshots) covers everything since the operation before
-        // it. Marks that the user set then on files that stayed the same are not what to undo.
-        let covered = |p: &BString| {
-            from.worktree.is_some() || !index_from.contains_key(p) || index_from.get(p) != index_to.get(p)
-        };
+        // it. Marks that the user set then on files that stayed the same are not what to undo, unless there
+        // is nothing else (which is only recorded while files are in conflict).
+        let everywhere = from.worktree.is_some() || from.same_except_marks(to, repo);
+        let covered = |p: &BString| everywhere || !index_from.contains_key(p) || index_from.get(p) != index_to.get(p);
         marks.apply(&marks_from, &marks_to, force, covered);
         if marks != current_marks && index_change.applied.is_empty() {
             report.index_paths = 1;
         }
     }
-    let raw_index = (to.index_blob.is_some() && content_cur == content_from).then(|| to.index_blob.clone()).flatten();
+    // The saved index has the marks from then. If others are due, it has to be made anew.
+    let has_these_marks = to.index_marks(repo)?.is_none_or(|then| then == marks);
+    let raw_index = to.index_blob.clone().filter(|_| content_cur == content_from && has_these_marks);
 
     // --- worktree ---------------------------------------------------------------------
     let current_wt = tx.before.worktree_flat.clone().unwrap_or_default();
@@ -175,6 +183,13 @@ fn apply_views(
         worktree_writes.retain(|(p, _)| !tx.before.marked.contains_key(p));
     }
     report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
+
+    // --- what is in progress ------------------------------------------------------------
+    let follow_stopped_state = !from.same_stopped_state(to);
+    if follow_stopped_state && (current.merge_head != to.merge_head || current.pick()? != to.pick()?) {
+        let pick = to.pick()?.map(|(kind, _)| kind.name());
+        report.in_progress = Some(if to.merge_head.is_some() { "merge" } else { pick.unwrap_or_default() });
+    }
 
     if !report.conflicts.is_empty() {
         return Err(ApplyConflict(report.conflicts).into());
@@ -214,7 +229,7 @@ fn apply_views(
         }
     }
     // Merge bookkeeping follows the view.
-    if !from.same_stopped_state(to) {
+    if follow_stopped_state {
         repo.clear_stopped_state()?;
         if let Some(hex) = &to.merge_head {
             std::fs::write(repo.git_dir().join("MERGE_HEAD"), format!("{hex}\n"))?;
@@ -229,8 +244,9 @@ fn apply_views(
     Ok(report)
 }
 
-/// Which operation `veyra undo` would undo, and which `veyra redo` would redo.
-pub fn targets(ops: &[Operation]) -> (Option<&Operation>, Option<&Operation>) {
+/// Which operation `veyra undo` would undo, and which `veyra redo` would redo. Operations that changed nothing
+/// don't count. (Earlier versions recorded every refresh of the index during conflicts.)
+pub fn targets<'a>(repo: &Repo, ops: &'a [Operation]) -> (Option<&'a Operation>, Option<&'a Operation>) {
     let mut undone: BTreeSet<&str> = BTreeSet::new();
     let mut redo_stack: Vec<&str> = Vec::new();
     for op in ops {
@@ -245,11 +261,12 @@ pub fn targets(ops: &[Operation]) -> (Option<&Operation>, Option<&Operation>) {
                     redo_stack.pop();
                 }
             }
-            _ if op.is_undoable() => redo_stack.clear(),
+            // (Whether an operation is undoable can take reading two index files.)
+            _ if !redo_stack.is_empty() && op.is_undoable(repo) => redo_stack.clear(),
             _ => {}
         }
     }
-    let undo = ops.iter().rev().find(|op| op.is_undoable() && !undone.contains(op.id.as_str()));
+    let undo = ops.iter().rev().find(|op| !undone.contains(op.id.as_str()) && op.is_undoable(repo));
     let redo = redo_stack.last().and_then(|id| ops.iter().find(|op| op.id == *id));
     (undo, redo)
 }
@@ -267,7 +284,7 @@ impl OpLog<'_> {
         let ops = self.operations()?; // includes any `external` op just recorded
         let target = match which {
             Some(q) => self.find(q)?,
-            None => match targets(&ops).0 {
+            None => match targets(self.repo, &ops).0 {
                 Some(op) => op.clone(),
                 None => bail!("nothing to undo"),
             },
@@ -304,7 +321,7 @@ impl OpLog<'_> {
     pub fn redo(&self, force: bool, command: &str) -> Result<(Operation, Operation, ApplyReport)> {
         let mut tx = self.begin("redo", command, true)?;
         let ops = self.operations()?;
-        let Some(target) = targets(&ops).1.cloned() else {
+        let Some(target) = targets(self.repo, &ops).1.cloned() else {
             bail!("nothing to redo");
         };
         let report = apply_views(self.repo, &target.before, &target.after, &tx, force, false)?;

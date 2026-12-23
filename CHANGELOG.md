@@ -3,6 +3,22 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.31
+
+- **Fixed: `undo` did nothing, and `redo` said "nothing to redo", if `git status` ran while files were in conflict.**
+  `git status` (which many editors run in the background), `git diff` and others write the index again to remember
+  the time and size of files. During a merge, cherry-pick, revert, rebase or stash with conflicts, Veyra took that
+  for a change made outside of it and recorded an `external` operation. `veyra undo` then undid that one, which changed
+  nothing, instead of your last command, and `redo` was over. Now only what really changed counts: the files, their
+  versions in conflict, and their assume-unchanged, skip-worktree and intent-to-add marks. Such entries that
+  earlier versions recorded stay in `op log`, but `undo` and `redo` pass over them.
+- **Fixed:** during conflicts, `undo` of `git update-index --assume-unchanged` or `--skip-worktree` did nothing. It takes
+  the mark back now. And undoing something else no longer brings back a mark that you took off since.
+- **Fixed:** with a split index (`core.splitIndex`), which Veyra reads but doesn't write, `undo` during conflicts could
+  forget which files were in conflict, so that they looked deleted. The journal now has all of them.
+- **Fixed:** `undo` said "nothing needed to change" when it brought back that a merge, cherry-pick or revert was in
+  progress. It says so now, and `redo` says when nothing needed to change.
+
 ## 1.3.30
 
 - **Fixed: files in conflict were also listed as deleted.** While a merge, cherry-pick, revert, rebase or `stash pop` is

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::BString;
 use gix::index::State;
@@ -152,13 +152,41 @@ impl Repo {
         Ok(IndexConflicts::of(&*self.load_index()?))
     }
 
-    /// The files in conflict in the index file with this content, which was saved earlier.
-    pub fn conflicts_in_saved_index(&self, bytes: &[u8]) -> Result<IndexConflicts> {
+    /// The content of an index file to save for later: the file that `index` was just loaded from as it is, but
+    /// with all entries. (A split index has most of them in another file, which Git deletes some time.)
+    pub fn index_to_save(&self, index: &gix::index::File) -> Result<Vec<u8>> {
+        let bytes = std::fs::read(self.index_path()).context("could not read the index file")?;
+        let is_whole = self
+            .parse_saved_index(&bytes)
+            .is_ok_and(|(state, checksum)| state.link().is_none() && checksum == index.checksum());
+        if is_whole {
+            return Ok(bytes);
+        }
+        let mut out = Vec::new();
+        index
+            .write_to(&mut out, gix::index::write::Options::default())
+            .map_err(|e| anyhow!("could not save the index: {e}"))?;
+        Ok(out)
+    }
+
+    fn parse_saved_index(&self, bytes: &[u8]) -> Result<(State, Option<ObjectId>)> {
         // (Only the entries matter, not when they were written.)
         let time = State::new(self.object_hash()).timestamp();
-        let (state, _) = State::from_bytes(bytes, time, self.object_hash(), Default::default())
-            .map_err(|e| anyhow!("could not read the saved index: {e}"))?;
-        Ok(IndexConflicts::of(&state))
+        State::from_bytes(bytes, time, self.object_hash(), Default::default())
+            .map_err(|e| anyhow!("could not read the saved index: {e}"))
+    }
+
+    /// The files in conflict in the index file with this content, which was saved earlier.
+    pub fn conflicts_in_saved_index(&self, bytes: &[u8]) -> Result<IndexConflicts> {
+        Ok(IndexConflicts::of(&self.parse_saved_index(bytes)?.0))
+    }
+
+    /// Are the same files in conflict in these two saved index files, with the same versions? Not if that can't be
+    /// told, because one is a split index that an earlier version saved.
+    pub fn same_saved_conflicts(&self, a: &[u8], b: &[u8]) -> Result<bool> {
+        let (a, b) = (self.parse_saved_index(a)?.0, self.parse_saved_index(b)?.0);
+        let whole = a.link().is_none() && b.link().is_none();
+        Ok(whole && IndexConflicts::of(&a) == IndexConflicts::of(&b))
     }
 
     /// Fail if a file is in conflict. `what` can't be done then: "cannot `what`: …".
@@ -204,6 +232,40 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn saved_conflicts_are_compared_without_what_a_refresh_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let save = |seconds: u32, versions: &[(Stage, Mode, u8)]| {
+            let mut state = State::new(repo.object_hash());
+            let mut stat = Stat::default();
+            stat.mtime.secs = seconds;
+            state.dangerously_push_entry(stat, id(9), Flags::empty(), Mode::FILE, "a".into());
+            for (stage, mode, n) in versions {
+                state.dangerously_push_entry(Stat::default(), id(*n), Flags::from_stage(*stage), *mode, "c".into());
+            }
+            state.sort_entries();
+            let file = gix::index::File::from_state(state, repo.index_path());
+            let mut out = Vec::new();
+            file.write_to(&mut out, Default::default()).unwrap();
+            out
+        };
+        let (ours, theirs) = ((Stage::Ours, Mode::FILE, 2), (Stage::Theirs, Mode::FILE, 3));
+        let saved = save(1, &[ours, theirs]);
+        assert_ne!(saved, save(2, &[ours, theirs]));
+        assert!(repo.same_saved_conflicts(&saved, &save(2, &[ours, theirs])).unwrap());
+        for other in [
+            &[ours] as &[_],
+            &[],
+            &[ours, (Stage::Theirs, Mode::FILE, 4)],
+            &[ours, (Stage::Theirs, Mode::FILE_EXECUTABLE, 3)],
+            &[(Stage::Base, Mode::FILE, 2), theirs],
+        ] {
+            assert!(!repo.same_saved_conflicts(&saved, &save(1, other)).unwrap(), "{other:?}");
+        }
+        assert!(repo.same_saved_conflicts(&saved, b"DIRC").is_err());
     }
 
     #[test]

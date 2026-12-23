@@ -111,11 +111,11 @@ fn a_new_operation_clears_the_redo_stack() {
     fx.commit_all("c2");
     let log = fx.log();
     log.undo(None, false, false, "veyra undo").unwrap();
-    assert!(targets(&log.operations().unwrap()).1.is_some());
+    assert!(targets(&fx.repo, &log.operations().unwrap()).1.is_some());
     let tx = log.begin("branch", "veyra branch x", false).unwrap();
     fx.repo.set_ref("refs/heads/x", fx.branch_tip("main").unwrap(), Some(None), "branch").unwrap();
     tx.commit("create branch x").unwrap();
-    assert!(targets(&log.operations().unwrap()).1.is_none());
+    assert!(targets(&fx.repo, &log.operations().unwrap()).1.is_none());
 }
 
 #[test]

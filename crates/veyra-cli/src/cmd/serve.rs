@@ -266,7 +266,7 @@ fn summary(repo: &Repo) -> Result<Value> {
     let status = repo.status()?;
     let log = veyra_ops::OpLog::open(repo)?;
     let ops = log.operations()?;
-    let (undo, redo) = veyra_ops::targets(&ops);
+    let (undo, redo) = veyra_ops::targets(repo, &ops);
     let op_json = |o: Option<&veyra_ops::Operation>| {
         o.map(|o| json!({"id": o.id, "short": o.short_id(), "kind": o.kind, "summary": o.summary}))
             .unwrap_or(Value::Null)
@@ -462,7 +462,7 @@ fn diff(repo: &Repo, spec: &str, path: &str) -> Result<String> {
 
 fn journal(repo: &Repo) -> Result<Value> {
     let ops = veyra_ops::OpLog::open(repo)?.operations()?;
-    let (undo, redo) = veyra_ops::targets(&ops);
+    let (undo, redo) = veyra_ops::targets(repo, &ops);
     // Which operations are currently undone (same bookkeeping as `targets`).
     let mut undone: BTreeSet<&str> = BTreeSet::new();
     for op in &ops {
@@ -488,7 +488,7 @@ fn journal(repo: &Repo) -> Result<Value> {
                 "summary": o.summary,
                 "command": o.command,
                 "target": o.target,
-                "undoable": o.is_undoable(),
+                "undoable": o.is_undoable(repo),
                 "undone": undone.contains(o.id.as_str()),
                 "files": o.worktree_changes,
                 "snapshot": o.before.worktree.is_some() || o.after.worktree.is_some(),

@@ -151,7 +151,7 @@ A **view** is a full description of repository state at one moment:
   "head": { "symbolic": "refs/heads/main" },          // or { "detached": "<oid>" }
   "refs": { "refs/heads/main": "<oid>", "refs/tags/v1": "<oid>", ... },  // everything except refs/veyra/*
   "index_tree": "<tree oid>",       // stage-0 index entries written as a tree (dedupes subtrees)
-  "index_conflicts": false,         // true → the raw index file is also stored, as index_blob
+  "index_blob": "<blob oid>",       // the raw index file, if files are in conflict (absent → none)
   "index_flags": "<blob oid>",      // entries marked assume-unchanged, skip-worktree or intent-to-add ("" → none)
   "merge_head": "<oid>",            // merge in progress (absent → none)
   "pick_head": "cherry-pick <oid>", // cherry-pick or revert in progress ("" → none)
@@ -184,7 +184,9 @@ Every mutating command runs inside a transaction:
 2. Capture the `before` view, including a worktree snapshot. This is the automatic checkpoint.
 3. **Detect external changes.** If the `before` view's HEAD, refs, index or merge state differ from
    the last operation's `after` view, append an `external` operation first. That keeps undo correct
-   after plain `git` commands.
+   after plain `git` commands. What Git only remembers for speed doesn't count as a difference: `git status`,
+   which many editors run in the background, writes the time and size of files to the index. So index files
+   saved in `index_blob` are compared by the files in conflict and their versions, not by their bytes.
 4. Run the command.
 5. Capture the `after` view, append the record, update `refs/veyra/keep`, and release the lock.
    Commands that can't change files (`commit`, `add`, `branch`, `tag`, …) reuse the `before`
@@ -230,8 +232,8 @@ for each key k where X.before[k] ≠ X.after[k]:
 
 The marks in `index_flags` go the same way, except that one the user changed since is left as it is
 instead of being a conflict. A change of only the marks by plain `git` isn't recorded as an
-`external` operation. Undoing an external operation leaves the marks of entries alone that it didn't
-change.
+`external` operation, unless files are in conflict. Undoing an external operation leaves the marks of
+entries alone that it didn't change, unless it changed only marks.
 
 Redo is the same function with `before` and `after` swapped. Because the undo is itself recorded
 as an operation, and its `before` view includes a fresh snapshot, even `undo --force` can be
@@ -240,7 +242,8 @@ undone.
 **Which operation does `veyra undo` target?** Walk the log chronologically while keeping an undo
 stack. `undo(X)` pushes X and `redo(X)` pops it. Any other undoable operation clears the stack,
 the same as the redo stack in a text editor. The undo target is the latest undoable operation that
-is not currently undone. The redo target is the top of the stack. Repeated `veyra undo` therefore
+is not currently undone. The redo target is the top of the stack. An operation that changed nothing isn't
+undoable, so it is passed over and doesn't clear the stack. Repeated `veyra undo` therefore
 walks back through history instead of toggling.
 
 `veyra op restore <id>` is the blunt instrument: it makes the whole repository (refs, HEAD, index
