@@ -6844,6 +6844,30 @@ fn a_merge_is_never_committed_with_a_file_in_conflict_deleted() {
     }
 }
 
+/// On a case-sensitive file system, a file in conflict that our side doesn't have was also taken for an untracked
+/// one, and `add` put it into the index twice. Git then stored a broken tree.
+#[test]
+fn files_in_conflict_are_not_untracked_too() {
+    require_git!();
+    let template = conflicts_env();
+    template.git(&["config", "core.ignorecase", "false"]);
+    let status = template.stopped_copy(STOPPED[0]).ok(&["status", "--short"]);
+    assert_eq!(status.lines().filter(|l| l.ends_with(" du") || l.ends_with(" reny")).count(), 2, "{status}");
+    for command in ["add du reny", "add .", "add -A", "add -u", "commit -am x"] {
+        let args: Vec<&str> = command.split(' ').collect();
+        let state = |veyra: bool| {
+            let env = template.stopped_copy(STOPPED[0]);
+            assert!(tool(&env, veyra, &args).output().unwrap().status.success(), "{command}");
+            let state = env.stopped_state();
+            env.git(&["add", "-A"]);
+            env.git(&["commit", "-qm", "all", "--allow-empty"]);
+            env.git(&["fsck", "--strict", "--no-dangling"]);
+            state
+        };
+        assert_eq!(state(true), state(false), "{command}");
+    }
+}
+
 /// Where Veyra does something else than Git, the conflicts still stay.
 #[test]
 fn what_differs_from_git_keeps_conflicts_too() {

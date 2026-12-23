@@ -22,6 +22,10 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   It lists every merge commit, and below it the files that it deleted although all its parents had them. Usually
   there are none, so check each one. For the other operations, and for files that one side had deleted or renamed,
   look at the deletions in the commits that you finished after a conflict (`git log --diff-filter=D --name-only`). `git checkout <commit>^ -- <file>` brings a file back.
+- **Fixed:** on case-sensitive file systems (Linux), `add` and `commit -a` put a file in conflict that only the
+  other side has into the index twice: one that you deleted and they changed, or that they renamed. `status` also listed
+  it as untracked. `veyra commit` was not affected, but a `git commit` after `veyra add` stored a broken tree, which
+  `git fsck` reports as `duplicateEntries`. This also was so in every version.
 - **Fixed:** what the commands do with a file in conflict itself is now like Git:
   - `rm <file>` and `rm --cached <file>` remove it, which resolves the conflict. Before, they said that it isn't tracked.
   - `restore --staged <file>` and `reset <file>` resolve it with HEAD's version and leave other conflicts alone. If HEAD

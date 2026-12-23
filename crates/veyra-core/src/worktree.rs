@@ -542,6 +542,9 @@ impl Repo {
                 out.modified.push(path);
             }
         }
+        // Where file names are case-sensitive, gitoxide also reports files in conflict as untracked if our side
+        // doesn't have them. Listed twice, `add` would put them into the index twice.
+        out.untracked.retain(|path| !conflicted.contains(path));
         out.conflicted = conflicted.into_iter().collect();
         self.take_files_beyond_links_as_deleted(&links, &mut out)?;
         out.modified.sort();
