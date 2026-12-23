@@ -66,6 +66,13 @@ and what is not supported yet.
   deliberate difference: Veyra doesn't overwrite files that its checkpoints don't have (ignored or very
   large ones) without `--force`, and doesn't delete a directory with such files, or with another
   repository in it, to put a file there.
+* **Files in conflict.** The suite stops a merge, cherry-pick, revert, rebase and `stash pop` with conflicts (modified
+  by both, added by both, modified by one side and deleted by the other, renamed differently), runs commands for
+  other files, for the files in conflict and for everything, and compares the index with all versions of the files,
+  the files, `git status` and the state of the merge with Git's; then the same after `undo` and `redo`. Deliberate
+  differences: `restore .`, `checkout -- .` and `discard .` restore the files that aren't in conflict, while Git
+  refuses; `switch -c` and `checkout -b` go on with the merge on the new branch, while Git refuses the first and
+  forgets the merge with the second; `switch --force` works during a merge; and `reset --soft` is allowed.
 * **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
   to a file and a directory outside the repository, by relative and absolute paths and from another
   directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and

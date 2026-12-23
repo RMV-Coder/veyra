@@ -161,6 +161,12 @@ impl Repo {
         if gitmodules.is_symlink() {
             bail!(".gitmodules is a symbolic link\n  hint: replace it with a regular file");
         }
+        let conflicts = self.index_conflicts()?;
+        for staged in [BString::from(path), BString::from(".gitmodules")] {
+            if conflicts.contains(&staged) {
+                return Err(crate::conflicts::in_conflict(&staged));
+            }
+        }
         let resolved = self.resolve_submodule_url(url)?;
         let sub = Repo::clone_from(&resolved, &dest)?;
         let head = sub.head_commit_id()?.context("the submodule repository has no commits")?;

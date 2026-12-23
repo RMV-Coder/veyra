@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::worktree::{AttributeSource, is_attributes_file};
-use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, flat};
+use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat};
 
 use crate::log::{OpLog, Operation, Transaction};
 use crate::view::{HeadView, View, parse_id};
@@ -123,11 +123,11 @@ fn apply_views(
     }
 
     // --- index ------------------------------------------------------------------------
-    let index_from = flat_of(repo, &from.index_tree)?;
-    let index_to = flat_of(repo, &to.index_tree)?;
-    let index_cur = flat_of(repo, &current.index_tree)?;
-    let index_change = flat::three_way(&index_from, &index_to, &index_cur, force);
-    for p in &index_change.conflicts {
+    let (content_from, content_to) = (from.index_content(repo)?, to.index_content(repo)?);
+    let content_cur = current.index_content(repo)?;
+    let index_change = conflicts::three_way(&content_from, &content_to, &content_cur, force);
+    let (index_from, index_to) = (&content_from.entries, &content_to.entries);
+    for p in &index_change.blocked {
         report.conflicts.push(format!("staged {p}"));
     }
     report.index_paths = index_change.applied.len();
@@ -144,7 +144,7 @@ fn apply_views(
             report.index_paths = 1;
         }
     }
-    let raw_index = (to.index_blob.is_some() && index_cur == index_from).then(|| to.index_blob.clone()).flatten();
+    let raw_index = (to.index_blob.is_some() && content_cur == content_from).then(|| to.index_blob.clone()).flatten();
 
     // --- worktree ---------------------------------------------------------------------
     let current_wt = tx.before.worktree_flat.clone().unwrap_or_default();
@@ -165,7 +165,7 @@ fn apply_views(
             // (`git commit`, `git reset`) is indistinguishable from the user's own edits, so
             // files are left alone — the conservative choice never discards work.
             if from.head != to.head {
-                let change = flat::three_way(&index_from, &index_to, &current_wt, false);
+                let change = flat::three_way(index_from, index_to, &current_wt, false);
                 worktree_writes = change.applied.into_iter().map(|c| (c.path, c.new)).collect();
             }
         }
@@ -184,7 +184,7 @@ fn apply_views(
     }
 
     // --- perform, worktree first so index stats are fresh ------------------------------
-    let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(&index_to), &index_to, &current_wt)?;
+    let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(index_to), index_to, &current_wt)?;
     if let Some(sparse) = repo.sparse()? {
         // Snapshots have what is staged for a file that the sparse checkout leaves out, so it wasn't there.
         // Any other content is from a file that was there all the same.
@@ -196,12 +196,13 @@ fn apply_views(
         repo.write_worktree_with(&worktree_writes, AttributeSource::Target(&attributes), None)?;
     // What was written may differ from what is staged. The index must not say that it's the same.
     let written: BTreeMap<&BString, _> = worktree_writes.iter().map(|(p, e)| (p, *e)).collect();
-    stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.get(p).copied());
+    stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.entries.get(p).copied());
     if let Some(blob) = raw_index {
         repo.restore_index_file(&repo.read_blob(parse_id(&blob)?)?).context("could not restore the index")?;
         repo.add_index_marks(&marks)?;
     } else if !index_change.applied.is_empty() || !stats.is_empty() || marks != current_marks {
-        repo.write_index_with_marks(&index_change.result, &stats, &marks)?;
+        let index = &index_change.result;
+        repo.write_index_with_marks(&index.entries, &stats, &marks, &index.conflicts)?;
     }
     if !ref_edits.is_empty() {
         repo.set_refs(&ref_edits, "veyra: undo/restore")?;
@@ -213,10 +214,16 @@ fn apply_views(
         }
     }
     // Merge bookkeeping follows the view.
-    if from.merge_head != to.merge_head {
-        match &to.merge_head {
-            Some(hex) => std::fs::write(repo.git_dir().join("MERGE_HEAD"), format!("{hex}\n"))?,
-            None => repo.clear_merge_state()?,
+    if !from.same_stopped_state(to) {
+        repo.clear_stopped_state()?;
+        if let Some(hex) = &to.merge_head {
+            std::fs::write(repo.git_dir().join("MERGE_HEAD"), format!("{hex}\n"))?;
+        }
+        if let Some((kind, commit)) = to.pick()? {
+            repo.set_pick_in_progress(kind, commit)?;
+        }
+        if let Some(message) = &to.merge_message {
+            std::fs::write(repo.git_dir().join("MERGE_MSG"), message)?;
         }
     }
     Ok(report)

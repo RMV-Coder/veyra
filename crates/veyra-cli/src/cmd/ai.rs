@@ -194,6 +194,7 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if args.all {
         repo.add_tracked()?;
     }
+    repo.refuse_conflicts("commit")?;
     let head = repo.flat_head()?;
     let index = repo.flat_index()?;
     // Files, or hunks of files changed in several places: hunks of one file can go to different commits.
@@ -231,11 +232,11 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     for (c, ids) in plan.commits.iter().zip(&groups) {
         chosen.extend(units.iter().filter(|u| ids.contains(&u.id)));
         let partial = repo.apply_units(&head, &index, &chosen)?;
-        repo.write_index_with_marks(&partial, &Default::default(), &marks)?;
+        repo.write_index_with_marks(&partial, &Default::default(), &marks, &Default::default())?;
         let message = veyra_core::commit::add_trailers(&c.message, std::slice::from_ref(&trailer));
         if let Err(err) = super::repo::commit(ctx, commit_args_like(&args, message)) {
             // Put the full staged state back so nothing is lost; earlier commits stay (undoable).
-            repo.write_index_with_marks(&index, &Default::default(), &marks)?;
+            repo.write_index_with_marks(&index, &Default::default(), &marks, &Default::default())?;
             return Err(err);
         }
     }

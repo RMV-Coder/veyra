@@ -554,6 +554,10 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         bail!("you are in the middle of a merge, cherry-pick or revert; cannot amend");
     }
 
+    if !args.all {
+        repo.refuse_conflicts("commit")?;
+    }
+
     // Trailers: provenance and intent links (declared, never inferred).
     let mut trailers = Vec::new();
     for t in &args.trailer {
@@ -575,11 +579,15 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     let log = veyra_ops::OpLog::open(&repo)?;
     let tx = log.begin(if args.amend { "amend" } else { "commit" }, &ctx.argv, false)?;
     let original_index = tx.before.view.index_tree_id()?;
+    let original_conflicts = tx.before.view.index_blob.clone();
     let original_marks = repo.index_marks()?;
     // Like git's temporary index for `commit -a`: if anything below fails, the index is put back.
     let restore_index = |repo: &veyra_core::Repo| -> Result<()> {
+        if let Some(saved) = &original_conflicts {
+            return repo.restore_index_file(&repo.read_blob(veyra_ops::parse_id(saved)?)?);
+        }
         let flat = repo.flat_from_tree(original_index)?;
-        repo.write_index_with_marks(&flat, &Default::default(), &original_marks)
+        repo.write_index_with_marks(&flat, &Default::default(), &original_marks, &Default::default())
     };
     let prepared = (|| -> Result<String> {
         if args.all {

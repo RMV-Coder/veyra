@@ -16,6 +16,7 @@ pub mod bundle;
 pub mod checkout;
 pub mod commit;
 pub mod config;
+pub mod conflicts;
 pub mod delta;
 pub mod diff;
 pub mod flat;

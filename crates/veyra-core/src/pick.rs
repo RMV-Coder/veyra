@@ -39,6 +39,14 @@ pub enum PickKind {
 }
 
 impl PickKind {
+    /// The command's name: `cherry-pick` or `revert`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PickKind::CherryPick => "cherry-pick",
+            PickKind::Revert => "revert",
+        }
+    }
+
     fn state_file(self) -> &'static str {
         match self {
             PickKind::CherryPick => "CHERRY_PICK_HEAD",
@@ -381,6 +389,12 @@ impl Repo {
         Ok(None)
     }
 
+    /// Write the state of a cherry-pick or revert of `commit` that stopped.
+    pub fn set_pick_in_progress(&self, kind: PickKind, commit: ObjectId) -> Result<()> {
+        std::fs::write(self.pick_state_path(kind), format!("{commit}\n"))
+            .with_context(|| format!("could not write {}", kind.state_file()))
+    }
+
     /// Remove `CHERRY_PICK_HEAD`, `REVERT_HEAD` and `MERGE_MSG`.
     pub fn clear_pick_state(&self) -> Result<()> {
         self.clear_merge_rr()?;
@@ -420,6 +434,7 @@ impl Repo {
                 "another merge, cherry-pick or revert is in progress\n  hint: finish it with `veyra commit`, or abort it"
             );
         }
+        self.refuse_conflicts("replay a commit")?;
         let head = self.head_commit_id()?.context("cannot replay onto an unborn branch")?;
         let index = self.flat_index()?;
         if index != self.flat_head()? {
@@ -485,7 +500,7 @@ impl Repo {
             // Read before anything is written: an invalid setting stops the pick here.
             let comment = self.comment_string()?;
             let paths = self.write_conflicted_result(&outcome, merged, &resolved)?;
-            std::fs::write(self.pick_state_path(kind), format!("{commit}\n"))?;
+            self.set_pick_in_progress(kind, commit)?;
             let mut msg = message.clone();
             msg.push_str(&crate::merge::conflict_list(comment.fixed(), &paths));
             std::fs::write(self.git_dir().join("MERGE_MSG"), msg)?;
@@ -1043,7 +1058,7 @@ impl Repo {
         self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
         let stats = self.apply_worktree(&current, &target, &target)?;
         let marks = self.index_marks()?.carried_in_move(&index, &target);
-        self.write_index_with_marks(&target, &stats, &marks)
+        self.write_index_with_marks(&target, &stats, &marks, &Default::default())
     }
 
     /// Continue a stopped rebase after resolving conflicts (or skip the stopped commit), or after
@@ -1102,6 +1117,9 @@ impl Repo {
             }
             self.clear_rebase_stop()?;
         } else if let Some(amend) = state.amend {
+            if !skip {
+                self.refuse_conflicts("continue")?;
+            }
             // Stopped at `edit`: staged changes amend that commit, like `git rebase --continue`.
             if self.head_commit_id()? == Some(amend) && self.flat_index()? != self.flat_head()? {
                 let info = self.commit_info(amend)?;

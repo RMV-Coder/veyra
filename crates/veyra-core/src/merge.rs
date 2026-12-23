@@ -106,6 +106,12 @@ impl Repo {
         Ok(())
     }
 
+    /// Forget a merge, cherry-pick or revert that stopped, if there is one (not the worktree).
+    pub fn clear_stopped_state(&self) -> Result<()> {
+        self.clear_merge_state()?;
+        self.clear_pick_state()
+    }
+
     /// Merge `theirs` into the current branch.
     pub fn merge(
         &self,
@@ -127,6 +133,7 @@ impl Repo {
                 "a merge is already in progress\n  hint: resolve conflicts and `veyra commit`, or `veyra merge --abort`"
             );
         }
+        self.refuse_conflicts("merge")?;
         let Some((theirs, label)) = heads.first().cloned() else { bail!("nothing to merge") };
         if heads.len() > 1 {
             return self.merge_octopus(heads, opts);

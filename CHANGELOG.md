@@ -3,6 +3,41 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.28
+
+- **Fixed: a merge commit could delete files that were in conflict, without a warning.** During a merge with
+  conflicts, a command that changed the index for *another* file (`restore --staged`, `unstage`, `reset <paths>`,
+  `rm`, `mv`, `add -p`, `apply --cached` and `--index`, `switch -c`, `checkout -b`) forgot which files were in conflict.
+  They then looked like staged deletions, and `veyra commit` recorded the merge with these files deleted instead of
+  refusing. The same happened with the conflicts of a cherry-pick, revert, rebase or stash. The file itself stayed
+  in the working tree, as an untracked file.
+
+  **Affected: every version up to 1.3.27**, from the first one. To look for merge commits that deleted files both sides
+  had, run this in Git Bash or another POSIX shell:
+
+  ```sh
+  git log --all --merges --diff-filter=D -c --name-only --format='%n%h %ad %s' --date=short
+  ```
+
+  It lists every merge commit, and below it the files that it deleted although all its parents had them. Usually
+  there are none, so check each one. For the other operations, and for files that one side had deleted or renamed,
+  look at the deletions in the commits that you finished after a conflict (`git log --diff-filter=D --name-only`). `git checkout <commit>^ -- <file>` brings a file back.
+- **Fixed:** what the commands do with a file in conflict itself is now like Git:
+  - `rm <file>` and `rm --cached <file>` remove it, which resolves the conflict. Before, they said that it isn't tracked.
+  - `restore --staged <file>` and `reset <file>` resolve it with HEAD's version and leave other conflicts alone. If HEAD
+    doesn't have the file, `restore --staged` refuses.
+  - `mv` refuses to move it, also as part of a directory.
+  - `apply --cached` and `--index` refuse a patch for it.
+- **Fixed:** `switch`, `checkout <branch>`, `merge`, `cherry-pick`, `revert`, `rebase`, `am` and `commit --split` refuse
+  while files are in conflict, also after a `stash pop`. Before, some of them went on and lost the conflicts. A new
+  branch at the same commit (`switch -c`, `checkout -b`) keeps them.
+- **Fixed:** `reset`, `reset --hard`, `switch --force` and `checkout --force` end a merge, cherry-pick or revert
+  that stopped, as `git reset` and `git checkout -f` do. Before, the next commit still became a merge commit, without the
+  changes of the other side.
+- **Fixed:** `undo` and `redo` bring back exactly which files were in conflict, with all their versions, and that a
+  cherry-pick or revert was in progress, with its prepared message. A `commit -a` that fails (because of a hook, for
+  example) also leaves the conflicts as they were.
+
 ## 1.3.27
 
 - **Fixed:** `checkout <commit> -- <paths>` did what `restore --source=<commit>` does: it changed only the

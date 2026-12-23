@@ -390,6 +390,13 @@ impl Repo {
         let patches: Vec<FilePatch> =
             if reverse { patches.iter().map(FilePatch::reversed).collect() } else { patches.to_vec() };
         let index = self.flat_index()?;
+        let conflicts = self.index_conflicts()?;
+        let named = patches.iter().flat_map(|p| [&p.old_path, &p.new_path]).flatten();
+        if to != ApplyTo::Worktree
+            && let Some(path) = named.map(|p| BString::from(p.as_str())).find(|p| conflicts.contains(p))
+        {
+            return Err(crate::conflicts::in_conflict(&path));
+        }
         let workdir = self.workdir()?.to_owned();
         let mut results: Vec<(FilePatch, Option<String>)> = Vec::new();
         for p in &patches {
@@ -472,6 +479,7 @@ impl Repo {
 
     /// `am`: apply one mailed patch to the index and worktree and commit it with its author.
     pub fn apply_mail(&self, mail: &MailPatch) -> Result<ObjectId> {
+        self.refuse_conflicts("apply a mailed patch")?;
         if self.flat_index()? != self.flat_head()? {
             bail!("your index has staged changes; commit or unstage them first");
         }

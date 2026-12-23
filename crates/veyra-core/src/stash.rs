@@ -207,7 +207,7 @@ impl Repo {
         let stats = self.apply_worktree(&current, &target_index, &target_index)?;
         let marks = self.index_marks()?.carried_in_move(&index, &target_index);
         let marks = marks.without_intents(|p| has_untracked && untracked.contains_key(p));
-        self.write_index_with_marks(&target_index, &stats, &marks)?;
+        self.write_index_with_marks(&target_index, &stats, &marks, &Default::default())?;
         Ok(Some(w))
     }
 
@@ -287,7 +287,7 @@ impl Repo {
         for change in changes {
             marks.set(change.path, Default::default());
         }
-        self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks)?;
+        self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks, &Default::default())?;
 
         if !untracked.is_empty() {
             let writes: Vec<_> = untracked.iter().map(|(p, e)| (p.clone(), Some(*e))).collect();

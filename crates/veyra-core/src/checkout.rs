@@ -14,6 +14,7 @@ use gix::bstr::BString;
 use gix::objs::tree::EntryKind;
 
 use crate::Repo;
+use crate::conflicts::{IndexConflicts, in_conflict};
 use crate::flat::{self, FlatEntry, FlatTree, ancestors};
 use crate::marks::IndexMarks;
 use crate::worktree::{AttributeSource, Pathspec, Snapshot, SnapshotOptions, is_attributes_file};
@@ -58,11 +59,21 @@ pub enum ResetMode {
 impl Repo {
     /// Move index and worktree from HEAD's tree to `target_tree`, carrying over unrelated local
     /// changes (like `git switch`). HEAD itself is not changed.
+    ///
+    /// With files in conflict this refuses, unless both trees are the same, so that nothing has to
+    /// be moved. `force` gives those files the target's version.
     pub fn checkout_tree(&self, target_tree: ObjectId, force: bool) -> Result<usize> {
         let head = self.flat_head()?;
         let index_file = self.load_index()?;
         let index = flat::flat_from_index_state(&index_file);
         let target = self.flat_from_tree(target_tree)?;
+        let conflicts = IndexConflicts::of(&index_file);
+        if !conflicts.is_empty() && !force {
+            if head == target {
+                return Ok(0);
+            }
+            self.refuse_conflicts("move to another commit")?;
+        }
         let changes = self.worktree_changes()?;
         let dirty: BTreeSet<BString> = changes.dirty_tracked();
         // A file that is only going to be added is as untracked as the others: nothing has its content.
@@ -135,13 +146,24 @@ impl Repo {
                 writes.push((b.path.clone(), entry));
             }
         }
+        for path in conflicts.paths() {
+            let entry = target.get(path).copied();
+            if let Some(e) = entry {
+                new_index.insert(path.clone(), e);
+            }
+            if !writes.iter().any(|(p, _)| p == path) {
+                writes.push((path.clone(), entry));
+            }
+        }
         let count = writes.len();
         let stats = self.write_worktree(&writes, AttributeSource::Target(&new_index))?;
-        self.write_index_with_marks(&new_index, &stats, &marks.carried_in_move(&index, &new_index))?;
+        let marks = marks.carried_in_move(&index, &new_index);
+        self.write_index_with_marks(&new_index, &stats, &marks, &IndexConflicts::default())?;
         Ok(count)
     }
 
-    /// Switch to a branch (`refs/heads/<name>`) or detach at a commit.
+    /// Switch to a branch (`refs/heads/<name>`) or detach at a commit. With `force`, that ends a merge,
+    /// cherry-pick or revert that stopped, like `git checkout -f`.
     pub fn switch(&self, target: SwitchTarget, force: bool) -> Result<()> {
         let (commit, label) = match &target {
             SwitchTarget::Branch(full) => {
@@ -155,6 +177,9 @@ impl Repo {
             None => self.empty_tree_id(), // unborn branch
         };
         self.checkout_tree(tree, force)?;
+        if force {
+            self.clear_stopped_state()?;
+        }
         let from = self.head_label()?;
         let reflog = format!("checkout: moving from {from} to {}", crate::refs::shorten(&label));
         match target {
@@ -164,7 +189,8 @@ impl Repo {
         Ok(())
     }
 
-    /// `git reset [--soft|--mixed|--hard] <commit>`.
+    /// `git reset [--soft|--mixed|--hard] <commit>`. Except with `Soft`, that ends a merge, cherry-pick or
+    /// revert that stopped: otherwise the next commit would conclude it, without its changes.
     pub fn reset(&self, commit: ObjectId, mode: ResetMode) -> Result<()> {
         let old = self.head_commit_id()?;
         let target_tree = self.commit_tree_id(commit)?;
@@ -176,14 +202,19 @@ impl Repo {
         if mode == ResetMode::Hard {
             let index = self.flat_index()?;
             let snapshot = self.snapshot(&SnapshotOptions::default())?;
-            let relevant: BTreeSet<&BString> = index.keys().chain(target.keys()).collect();
+            let conflicts = self.index_conflicts()?;
+            let relevant: BTreeSet<&BString> = index.keys().chain(target.keys()).chain(conflicts.paths()).collect();
             let mut current: FlatTree =
                 snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
             self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
             let stats = self.apply_worktree(&current, &target, &target)?;
-            self.write_index_with_marks(&target, &stats, &marks_after(&index)?)?;
+            self.write_index_with_marks(&target, &stats, &marks_after(&index)?, &IndexConflicts::default())?;
         } else if mode == ResetMode::Mixed {
-            self.write_index_with_marks(&target, &BTreeMap::new(), &marks_after(&self.flat_index()?)?)?;
+            let marks = marks_after(&self.flat_index()?)?;
+            self.write_index_with_marks(&target, &BTreeMap::new(), &marks, &IndexConflicts::default())?;
+        }
+        if mode != ResetMode::Soft {
+            self.clear_stopped_state()?;
         }
         let reflog = format!("reset: moving to {}", crate::short(&commit));
         self.update_head_target(commit, old, &reflog)?;
@@ -218,6 +249,9 @@ impl Repo {
         {
             if snapshot.marked.keys().any(|p| spec.matches(p.as_ref())) {
                 return Err(kept_by_mark(&arg.text));
+            }
+            if let Some(path) = IndexConflicts::of(&index_file).paths().find(|p| spec.matches(p.as_ref())) {
+                return Err(in_conflict(path));
             }
             bail!("pathspec '{}' did not match any tracked file", arg.text);
         }
@@ -375,7 +409,8 @@ impl Repo {
     }
 
     /// `git restore --staged [--source=<tree>] <paths>` — make index entries match HEAD (or a tree).
-    /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks.
+    /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks and also forgets
+    /// files in conflict that the tree doesn't have.
     pub fn restore_staged(&self, spec: &Pathspec, source_tree: Option<ObjectId>, reset: bool) -> Result<Vec<BString>> {
         let index = self.flat_index()?;
         let source = match source_tree {
@@ -394,6 +429,19 @@ impl Repo {
             };
             changed.push(change.path);
         }
+        // A file in conflict gets the source's version. If the source doesn't have it, `reset` forgets the file,
+        // and `restore` refuses, as in Git.
+        let mut conflicts = self.index_conflicts()?;
+        let resolved: Vec<BString> = conflicts.paths().filter(|p| spec.matches(p.as_ref())).cloned().collect();
+        for path in resolved {
+            conflicts.remove(&path);
+            if !new_index.contains_key(&path) {
+                if !reset {
+                    return Err(in_conflict(&path));
+                }
+                changed.push(path);
+            }
+        }
         let marks = self.index_marks()?;
         let marks = if reset { marks.carried_in_move(&index, &new_index) } else { marks.carried(&index, &new_index) };
         // An intent to add is something staged that the source doesn't have.
@@ -402,7 +450,7 @@ impl Repo {
         changed.extend(forgotten.iter().filter(|p| !new_index.contains_key(*p)).cloned());
         if !changed.is_empty() {
             let marks = marks.without_intents(|p| forgotten.contains(p));
-            self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks)?;
+            self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks, &conflicts)?;
         }
         Ok(changed)
     }

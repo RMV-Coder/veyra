@@ -7,16 +7,9 @@ use super::{journal, plural};
 use crate::cli::SequenceArgs;
 use crate::{Ctx, Reported, ui};
 
-fn verb(kind: PickKind) -> &'static str {
-    match kind {
-        PickKind::CherryPick => "cherry-pick",
-        PickKind::Revert => "revert",
-    }
-}
-
 pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    let name = verb(kind);
+    let name = kind.name();
     let options = PickOptions { no_commit: args.no_commit, record_origin: args.record_origin, mainline: args.mainline };
     if args.abort {
         journal(ctx, &repo, &format!("{name}-abort"), true, || {
@@ -79,7 +72,7 @@ fn run_sequence(
     start: veyra_core::ObjectId,
 ) -> Result<()> {
     for (i, (kind, commit, spec)) in items.iter().enumerate() {
-        let name = verb(*kind);
+        let name = kind.name();
         let outcome = journal(ctx, repo, name, true, || {
             let o = repo.pick(*kind, *commit, options)?;
             let summary = match &o {

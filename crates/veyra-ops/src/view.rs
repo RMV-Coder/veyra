@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use veyra_core::conflicts::{IndexConflicts, IndexContent};
 use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::marks::{IndexMarks, MarkedChanges};
+use veyra_core::pick::PickKind;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{FlatTree, HeadState, ObjectId, Repo};
 
@@ -39,6 +41,13 @@ pub struct View {
     /// Commit being merged (`MERGE_HEAD`), if a merge was in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_head: Option<String>,
+    /// The cherry-pick or revert in progress (`cherry-pick <hex id>`). Empty if there is none, and absent
+    /// from records made before Veyra 1.3.28.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_head: Option<String>,
+    /// The prepared commit message (`MERGE_MSG`) of what stopped: a merge, cherry-pick, revert or rebase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_message: Option<String>,
     /// Snapshot of tracked + untracked, non-ignored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -56,6 +65,30 @@ impl View {
             && self.index_tree == other.index_tree
             && self.index_blob == other.index_blob
             && self.merge_head == other.merge_head
+            && (self.pick_head == other.pick_head || self.pick_head.is_none() || other.pick_head.is_none())
+    }
+
+    /// Is the same merge, cherry-pick or revert in progress, with the same message, as far as was recorded?
+    pub(crate) fn same_stopped_state(&self, other: &View) -> bool {
+        let recorded = self.pick_head.is_some() && other.pick_head.is_some();
+        self.merge_head == other.merge_head
+            && (!recorded || (self.pick_head == other.pick_head && self.merge_message == other.merge_message))
+    }
+
+    /// The cherry-pick or revert in progress.
+    pub(crate) fn pick(&self) -> Result<Option<(PickKind, ObjectId)>> {
+        let Some((name, hex)) = self.pick_head.as_deref().and_then(|p| p.split_once(' ')) else { return Ok(None) };
+        let kind = [PickKind::CherryPick, PickKind::Revert].into_iter().find(|k| k.name() == name);
+        Ok(Some((kind.with_context(|| format!("unknown operation '{name}' in the operation log"))?, parse_id(hex)?)))
+    }
+
+    /// The entries of the index and the files in conflict.
+    pub(crate) fn index_content(&self, repo: &Repo) -> Result<IndexContent> {
+        let conflicts = match &self.index_blob {
+            Some(hex) => repo.conflicts_in_saved_index(&repo.read_blob(parse_id(hex)?)?)?,
+            None => IndexConflicts::default(),
+        };
+        Ok(IndexContent { entries: repo.flat_from_tree(self.index_tree_id()?)?, conflicts })
     }
 
     /// The commit HEAD resolves to in this view.
@@ -126,6 +159,9 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     let marks = repo.marks_of(&index)?;
     let index_flags = if marks.is_empty() { String::new() } else { repo.write_blob(&marks.encode())?.to_string() };
     let merge_head = repo.merge_head()?.map(|id| id.to_string());
+    let pick_head =
+        repo.pick_in_progress().ok().map(|p| p.map(|(kind, id)| format!("{} {id}", kind.name())).unwrap_or_default());
+    let merge_message = repo.merge_message();
 
     let (worktree, worktree_flat, skipped, changes, marked) = match snapshot {
         Some(opts) if repo.git().workdir().is_some() => {
@@ -148,6 +184,8 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
             index_blob,
             index_flags: Some(index_flags),
             merge_head,
+            pick_head,
+            merge_message,
             worktree,
             skipped,
         },

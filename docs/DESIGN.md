@@ -153,6 +153,9 @@ A **view** is a full description of repository state at one moment:
   "index_tree": "<tree oid>",       // stage-0 index entries written as a tree (dedupes subtrees)
   "index_conflicts": false,         // true → the raw index file is also stored, as index_blob
   "index_flags": "<blob oid>",      // entries marked assume-unchanged, skip-worktree or intent-to-add ("" → none)
+  "merge_head": "<oid>",            // merge in progress (absent → none)
+  "pick_head": "cherry-pick <oid>", // cherry-pick or revert in progress ("" → none)
+  "merge_message": "Merge …",       // MERGE_MSG, if there is one
   "worktree": "<tree oid>"          // snapshot of tracked + untracked, non-ignored files
 }
 ```

@@ -35,10 +35,10 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git add -A` / `-u` | `veyra add -A` / `-u` | ✅ | |
 | `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
-| `git rm [--cached] [-r] [-f]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f` |
-| `git mv` | `veyra mv` (alias `move`) | ✅ | |
+| `git rm [--cached] [-r] [-f]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`. Removing a file in conflict resolves it |
+| `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
-| `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported |
+| `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |
 | `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`; its comment lines start with `core.commentChar` / `core.commentString`, `auto` included, and are dropped). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
 | `git commit --dry-run [-a] [--amend]` | `veyra commit --dry-run …` | ✅ | Commits nothing and changes nothing (not the index, even with `-a`; no hooks, no editor, no journal entry). Lists what would be committed in `git status` layout, compared with HEAD (with `--amend`, with HEAD's parent), and exits 0 if there is something to commit, 1 if not, as in Git. Renames show as a deletion plus an addition, and untracked directories are listed file by file. |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
@@ -84,7 +84,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | — | `veyra branch compare <branch> [base]` | ✅ | Ahead/behind, merge base, changed files and a suggestion. `--json`. |
 | — | `veyra branch graph` | ✅ | The branch tree by commit ancestry (not names), with ahead/behind counts |
 | — | `veyra branch explain [name]` | ✅ | Base, ahead/behind, areas touched, predicted conflicts (in-memory merge, writes nothing), suggested action |
-| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes. `--force` checkpoints first. Creates tracking branches from `origin/<b>`. |
+| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes, and to leave the commit while files are in conflict. `--force` checkpoints first, and ends a merge that stopped. Creates tracking branches from `origin/<b>`. |
 | `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored or very large files, which checkpoints don't have, are overwritten only with `--force` |
 
 ## Merging and rewriting
@@ -94,7 +94,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
 | `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log |
-| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | **Difference:** `--hard` checkpoints first |
+| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first |
 | `git reset <paths>` | `veyra reset <paths>` / `unstage` | ✅ | |
 | `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
 | `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |

@@ -6601,3 +6601,413 @@ fn checkout_of_paths_from_a_commit_uses_the_attributes_git_uses() {
         }
     }
 }
+
+/// The repository for operations that stop with conflicts. Merging `theirs` into `main` leaves every kind: `c` and
+/// `d/c` were modified by both, `aa` was added by both, `ud` modified by us and deleted by them, `du` the other
+/// way round, and `ren` was renamed to `renx` by us and to `reny` by them. `near` differs from `main` in `a`.
+fn conflicts_env() -> Env {
+    let env = Env::new();
+    // The repository gets copied (see `with_branches`).
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.git(&["config", "gc.auto", "0"]);
+    env.steps(&["a=a", "f=f", "g/1=one", "g/2=two", "d/n=n", "c=base", "d/c=base", "ud=ud", "du=du"]);
+    let long: String = (1..30).map(|n| format!("line {n}\n")).collect();
+    env.write("ren", &long);
+    env.steps(&["add .", "commit -qm base", "tag old"]);
+    env.steps(&["switch -qc theirs", "c=theirs", "d/c=theirs", "aa=theirs", "du=theirs", "rm -q ud", "mv ren reny"]);
+    env.steps(&["add .", "commit -qm theirs", "switch -q main"]);
+    env.steps(&["c=ours", "d/c=ours", "aa=ours", "ud=ours", "rm -q du", "mv ren renx", "add .", "commit -qm ours"]);
+    env.steps(&["switch -qc near", "a=near", "commit -qam near", "switch -q main"]);
+    env.steps(&["switch -qc mine", "c=mine", "commit -qam mine", "switch -q main"]);
+    // For a revert: undoing the last commit but one of `undone` conflicts in `c`.
+    env.steps(&["switch -qc undone", "c=more", "commit -qam more", "c=still more", "commit -qam still"]);
+    env.steps(&["switch -q main"]);
+    std::fs::write(env.home.join("g2.patch"), "--- a/g/2\n+++ b/g/2\n@@ -1 +1 @@\n-two\n+patched\n").unwrap();
+    std::fs::write(env.home.join("new.patch"), "--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n").unwrap();
+    std::fs::write(env.home.join("c.patch"), "--- a/c\n+++ b/c\n@@ -1 +1 @@\n-ours\n+patched\n").unwrap();
+    env
+}
+
+/// What brings the [`conflicts_env`] in conflict, and then a staged file, an edited one and an untracked one.
+const STOPPED: &[&[&str]] = &[
+    &["merge theirs"],
+    &["cherry-pick theirs"],
+    &["switch -q theirs", "rebase main"],
+    &["switch -q undone", "revert --no-edit HEAD~1"],
+    &["c=stashed", "stash -q", "switch -q mine", "stash pop"],
+];
+
+impl Env {
+    /// A copy in which one of [`STOPPED`] just stopped.
+    fn stopped_copy(&self, steps: &[&str]) -> Env {
+        let env = self.copy();
+        let (last, steps) = steps.split_last().unwrap();
+        env.steps(steps);
+        assert!(!git_cmd(&env, &last.split(' ').collect::<Vec<_>>()).output().unwrap().status.success(), "{last}");
+        env.steps(&["f=staged", "add f", "g/1=edited", "un=untracked"]);
+        env
+    }
+
+    /// The versions of the files in conflict.
+    fn conflicts(&self) -> String {
+        self.git(&["ls-files", "-u"])
+    }
+
+    /// Everything about an operation that stopped: the index, the files, and what Git notes about it. (To
+    /// Veyra, an index that `git status` refreshed has changed, and that would end redo.)
+    fn stopped_state(&self) -> String {
+        let git = |args: &[&str]| self.git(args);
+        let notes: Vec<_> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG"]
+            .iter()
+            .filter_map(|name| {
+                Some(format!("{name}: {}", std::fs::read_to_string(self.repo.join(".git").join(name)).ok()?))
+            })
+            .collect();
+        format!(
+            "{}{}{}{}{:?}\n{}",
+            git(&["ls-files", "-s"]),
+            git(&["ls-files", "-v"]),
+            git(&["--no-optional-locks", "status", "--porcelain"]),
+            git(&["log", "-1", "--format=HEAD %T %P"]),
+            exact_files(&self.repo),
+            notes.join("")
+        )
+    }
+}
+
+/// While files are in conflict, commands do to the index what Git does: those for other files leave the conflicts
+/// alone, and those for the files themselves resolve them. `undo` and `redo` go back and forth exactly.
+#[test]
+fn commands_treat_files_in_conflict_like_git() {
+    require_git!();
+    // Veyra's command, and Git's if it's another one.
+    let every: &[(&str, &str)] = &[
+        // Other files.
+        ("restore --staged f", ""),
+        ("reset -- f", ""),
+        ("unstage f", "reset -- f"),
+        ("restore --staged --worktree f", ""),
+        ("rm -f a", ""),
+        ("mv a z", ""),
+        ("add f", ""),
+        ("add un", ""),
+        ("restore g/1", ""),
+        ("checkout near -- a", ""),
+        ("apply --cached HOME/g2.patch", ""),
+        // The file itself.
+        ("restore --staged c", ""),
+        ("rm c", ""),
+        ("mv c z", ""),
+        ("add c", ""),
+        // Everything.
+        ("commit -m x", ""),
+        ("commit -am x", ""),
+        ("reset", ""),
+        ("reset --hard", ""),
+        ("stash", ""),
+        ("switch near", ""),
+        ("merge near", ""),
+        ("cherry-pick near", ""),
+        ("rebase near", ""),
+    ];
+    let merge: &[(&str, &str)] = &[
+        ("rm --cached a", ""),
+        ("rm -r -f g", ""),
+        ("mv g h", ""),
+        ("mv a d", ""),
+        ("add g", ""),
+        ("restore --source=near a", ""),
+        ("restore --source=near --staged a", ""),
+        ("apply --index HOME/g2.patch", ""),
+        ("apply HOME/g2.patch", ""),
+        ("apply --cached HOME/new.patch", ""),
+        // Directories and everything.
+        ("restore --staged d", ""),
+        ("restore --staged .", ""),
+        ("reset -- .", ""),
+        ("rm -r d", ""),
+        ("rm -r --cached d", ""),
+        ("rm -r -f .", ""),
+        ("mv d e", ""),
+        ("add d", ""),
+        ("add .", ""),
+        ("add -A", ""),
+        ("add -u", ""),
+        ("checkout HEAD -- .", ""),
+        // Each kind of conflict.
+        ("restore c", ""),
+        ("checkout -- c", ""),
+        ("checkout HEAD -- c", ""),
+        ("restore --source=HEAD c", ""),
+        ("restore --staged --worktree c", ""),
+        ("apply --cached HOME/c.patch", ""),
+        ("apply --index HOME/c.patch", ""),
+        ("reset -- c", ""),
+        ("rm --cached c", ""),
+        ("mv a c", ""),
+        ("mv -f a c", ""),
+        ("restore --staged aa", ""),
+        ("rm aa", ""),
+        ("restore --staged ud", ""),
+        ("rm --cached ud", ""),
+        ("restore --staged du", ""),
+        ("reset -- du", ""),
+        ("rm du", ""),
+        ("rm --cached du", ""),
+        ("add du", ""),
+        ("mv du z", ""),
+        ("restore --staged ren", ""),
+        ("rm ren", ""),
+        ("add ren", ""),
+        ("restore --staged renx", ""),
+        ("restore --staged reny", ""),
+        ("rm -f reny", ""),
+        // To other commits.
+        ("commit --amend -m x", ""),
+        ("commit --allow-empty -m x", ""),
+        ("reset near", ""),
+        ("reset --hard near", ""),
+        ("reset --hard old", ""),
+        ("switch old --detach", ""),
+        ("checkout near", ""),
+        ("revert --no-edit HEAD", ""),
+        ("write-tree", ""),
+    ];
+    let template = conflicts_env();
+    let mut cases: Vec<(&[&str], (&str, &str))> = Vec::new();
+    cases.extend(STOPPED.iter().flat_map(|stop| every.iter().map(|command| (*stop, *command))));
+    cases.extend(merge.iter().map(|command| (STOPPED[0], *command)));
+    // (Veyra only forgets the message of the stopped rebase with `rebase --continue`.)
+    cases.retain(|(stop, (command, _))| *stop != STOPPED[2] || *command != "commit -am x");
+    let home = template.home.to_string_lossy().replace('\\', "/");
+    let check = |(stop, (command, git_command)): &(&[&str], (&str, &str))| -> Option<String> {
+        let run = |veyra: bool| {
+            let command = if veyra || git_command.is_empty() { command } else { git_command };
+            // (`revert` has no `--no-edit` in Veyra, which never opens an editor for it.)
+            let args = command.split(' ').filter(|a| !veyra || *a != "--no-edit").map(|a| a.replace("HOME", &home));
+            let args: Vec<String> = args.collect();
+            let env = template.stopped_copy(stop);
+            let start = env.stopped_state();
+            let out = tool(&env, veyra, &args.iter().map(String::as_str).collect::<Vec<_>>()).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (env.stopped_state(), out.status.success(), said, start, env)
+        };
+        let (git_state, git_ok, git_said, ..) = run(false);
+        let (state, ok, said, start, env) = run(true);
+        if (ok, &state) != (git_ok, &git_state) {
+            return Some(format!(
+                "{stop:?}, {command}:\nveyra {ok}\n{state}\n{said}\ngit   {git_ok}\n{git_state}\n{git_said}"
+            ));
+        }
+        if ok && state != start {
+            env.ok(&["undo"]);
+            let undone = env.stopped_state();
+            if undone != start {
+                return Some(format!("{stop:?}, undo {command}:\n{undone}\nbefore\n{start}"));
+            }
+            env.ok(&["redo"]);
+            let redone = env.stopped_state();
+            if redone != state {
+                return Some(format!("{stop:?}, redo {command}:\n{redone}\nafter\n{state}"));
+            }
+        }
+        None
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let parts = cases.chunks(cases.len().div_ceil(4));
+        let threads: Vec<_> = parts.map(|part| s.spawn(|| part.iter().filter_map(check).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{} of {} are wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n\n"));
+}
+
+/// The file in conflict used to look deleted once another file was unstaged, and the commit then deleted it.
+#[test]
+fn a_merge_is_never_committed_with_a_file_in_conflict_deleted() {
+    require_git!();
+    let template = conflicts_env();
+    for command in ["restore --staged f", "unstage f", "reset -- f", "rm -f a", "rm --cached a", "mv a z"] {
+        let env = template.stopped_copy(STOPPED[0]);
+        let (conflicts, head) = (env.conflicts(), env.git(&["rev-parse", "HEAD"]));
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        assert_eq!(env.conflicts(), conflicts, "{command}");
+        env.veyra(&["commit", "-m", "merged"]).assert().failure().stderr(predicate::str::contains("conflicts"));
+        assert_eq!(env.git(&["rev-parse", "HEAD"]), head, "{command}");
+        // Resolved, it is committed with its files.
+        env.steps(&["c=resolved", "d/c=resolved", "aa=resolved"]);
+        env.ok(&["add", "c", "d/c", "aa", "ud", "du", "renx", "reny"]);
+        env.ok(&["rm", "--cached", "ren"]);
+        env.ok(&["commit", "-m", "merged"]);
+        assert_eq!(env.git(&["show", "HEAD:c", "HEAD:d/c", "HEAD:aa"]), "resolved\n".repeat(3), "{command}");
+        assert_eq!(env.git(&["log", "-1", "--format=%P"]).split_whitespace().count(), 2);
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+    }
+}
+
+/// Where Veyra does something else than Git, the conflicts still stay.
+#[test]
+fn what_differs_from_git_keeps_conflicts_too() {
+    require_git!();
+    let template = conflicts_env();
+    // Git refuses these because of the conflicts. Veyra leaves just the files in conflict alone.
+    for (command, status) in [("restore .", "M  f"), ("discard .", "M  f"), ("checkout -- .", "M  f")] {
+        let env = template.stopped_copy(STOPPED[0]);
+        let conflicts = env.conflicts();
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        assert_eq!(env.conflicts(), conflicts, "{command}");
+        assert_eq!(env.read("g/1").as_deref(), Some("one\n"));
+        assert!(env.read("c").unwrap().contains("<<<<<<<"));
+        assert!(git_status(&env).contains(status), "{command}");
+    }
+    // A new branch at the same commit goes on with the merge.
+    for command in [&["switch", "-c", "topic"] as &[&str], &["checkout", "-b", "topic"], &["reset", "--soft"]] {
+        let env = template.stopped_copy(STOPPED[0]);
+        let before = env.stopped_state();
+        env.ok(command);
+        assert_eq!(env.stopped_state(), before, "{command:?}");
+    }
+    // Hunk by hunk.
+    let env = template.stopped_copy(STOPPED[0]);
+    let conflicts = env.conflicts();
+    run_with_stdin(&env, true, &["add", "-p", "g/1"], "y\n").success();
+    assert_eq!((env.conflicts(), env.git(&["show", ":g/1"])), (conflicts, "edited\n".into()));
+    env.ok(&["undo"]);
+    // The sparse checkout can change while nothing in conflict is outside of it.
+    let env = template.stopped_copy(STOPPED[4]);
+    let conflicts = env.conflicts();
+    env.git(&["reset", "-q", "--", "f"]);
+    env.steps(&["restore f g/1"]);
+    env.ok(&["sparse", "set", "d"]);
+    assert_eq!(env.conflicts(), conflicts);
+    assert!(!env.repo.join("g/1").exists());
+    env.ok(&["sparse", "disable"]);
+    assert_eq!((env.conflicts(), env.read("g/1")), (conflicts, Some("one\n".into())));
+}
+
+/// `--force` gives files in conflict the version of the commit that is switched to, and ends the merge: the next commit
+/// must not conclude it without the changes of the other side.
+#[test]
+fn forced_switch_and_reset_end_the_merge() {
+    require_git!();
+    let template = conflicts_env();
+    for command in
+        ["switch -f near", "checkout -f near", "switch -f --detach HEAD", "checkout -f old", "reset", "reset --hard"]
+    {
+        for stop in STOPPED {
+            let env = template.stopped_copy(stop);
+            let before = env.stopped_state();
+            env.ok(&command.split(' ').collect::<Vec<_>>());
+            let what = format!("{stop:?} {command}");
+            assert_eq!(env.conflicts(), "", "{what}");
+            if command != "reset" {
+                assert_eq!(env.git(&["diff", "HEAD", "--stat", "--", ".", ":!f", ":!g/1"]), "", "{what}");
+            }
+            for note in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG"] {
+                assert!(!env.repo.join(".git").join(note).exists(), "{what}: {note}");
+            }
+            env.ok(&["undo"]);
+            assert_eq!(env.stopped_state(), before, "{what}");
+        }
+    }
+    let env = template.stopped_copy(STOPPED[0]);
+    env.ok(&["reset", "--hard"]);
+    env.commit_file("later", "later\n", "later");
+    assert_eq!(env.git(&["log", "-1", "--format=%P"]).split_whitespace().count(), 1, "not a merge");
+}
+
+/// A commit that fails puts back what was staged, with the conflicts that `-a` resolved. Without `-a` it isn't even
+/// tried, so no hook runs.
+#[test]
+fn a_failed_commit_keeps_conflicts() {
+    require_git!();
+    let template = conflicts_env();
+    for stop in STOPPED {
+        let env = template.stopped_copy(stop);
+        install_hook(&env, "pre-commit", "touch hook-ran\nexit 1\n");
+        let before = env.stopped_state();
+        env.veyra(&["commit", "-m", "x"]).assert().failure().stderr(predicate::str::contains("unresolved conflicts"));
+        assert_eq!(env.stopped_state(), before, "{stop:?}");
+        env.veyra(&["commit", "-am", "x"]).assert().failure();
+        std::fs::remove_file(env.repo.join("hook-ran")).expect("the hook ran");
+        assert_eq!(env.stopped_state(), before, "{stop:?}");
+    }
+}
+
+/// `commit --split` stages one part after the other, which would forget the conflicts of a stash.
+#[test]
+fn split_commits_refuse_conflicts() {
+    require_git!();
+    let template = conflicts_env();
+    let env = template.stopped_copy(STOPPED[4]);
+    fake_ai(&env);
+    let before = env.stopped_state();
+    env.veyra(&["--yes", "commit", "--split"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unresolved conflicts"));
+    assert_eq!(env.stopped_state(), before);
+}
+
+/// Undoing what stopped with conflicts takes back all of it, and redo brings all of it again.
+#[test]
+fn undo_of_a_stopped_operation_and_of_its_end() {
+    require_git!();
+    let template = conflicts_env();
+    for command in ["merge theirs", "cherry-pick theirs"] {
+        let env = template.copy();
+        env.steps(&["un=untracked"]);
+        let start = env.stopped_state();
+        env.veyra(&command.split(' ').collect::<Vec<_>>()).assert().failure();
+        let stopped = env.stopped_state();
+        assert!(stopped.contains("UU c") && stopped.contains("MERGE_MSG"), "{stopped}");
+        env.ok(&["undo"]);
+        assert_eq!(env.stopped_state(), start, "{command}");
+        env.ok(&["redo"]);
+        assert_eq!(env.stopped_state(), stopped, "{command}");
+        // Staged as they are, all files are resolved.
+        env.ok(&["add", "-A"]);
+        let resolved = env.stopped_state();
+        env.ok(&["commit", "--no-edit"]);
+        env.ok(&["undo"]);
+        assert_eq!(env.stopped_state(), resolved, "{command}");
+        env.ok(&["undo"]);
+        assert_eq!(env.stopped_state(), stopped, "{command}");
+    }
+    // Aborting removes a file again that was resolved but isn't in HEAD.
+    let env = template.stopped_copy(STOPPED[0]);
+    env.ok(&["reset", "--hard"]);
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    env.ok(&["add", "du"]);
+    env.ok(&["merge", "--abort"]);
+    assert_eq!(git_status(&env), "?? un\n");
+}
+
+/// `ai resolve <file>` and restoring files from a checkpoint leave the conflicts of the others alone.
+#[test]
+fn assisted_resolution_and_checkpoints_keep_other_conflicts() {
+    require_git!();
+    let template = conflicts_env();
+    fake_ai(&template);
+    let script = template.home.join("fake-ai.sh");
+    let answers = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, answers.replace("CONF", "high")).unwrap();
+    let env = template.stopped_copy(STOPPED[0]);
+    let before = env.stopped_state();
+    let others = || {
+        let conflicts = env.conflicts();
+        conflicts.lines().filter(|l| !l.ends_with("\tc")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let expected = others();
+    env.ok(&["ai", "resolve", "--yes", "c"]);
+    assert_eq!(env.git(&["show", ":c"]), "start\nmain and topic\nend\n");
+    assert_eq!((others(), env.conflicts().contains("\tc\n")), (expected, false));
+    env.ok(&["undo"]);
+    assert_eq!(env.stopped_state(), before);
+
+    env.write("g/1", "lost\n");
+    let conflicts = env.conflicts();
+    let checkpoints = env.ok(&["checkpoint", "list"]);
+    let newest = checkpoints.lines().nth(1).unwrap().split(' ').next().unwrap();
+    env.ok(&["checkpoint", "restore", newest, "g/1"]);
+    assert_eq!((env.read("g/1").as_deref(), env.conflicts()), (Some("edited\n"), conflicts));
+}

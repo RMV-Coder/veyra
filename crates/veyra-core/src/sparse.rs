@@ -352,7 +352,7 @@ impl Repo {
         let stats = self.write_worktree_with(&writes, AttributeSource::Target(&index), None)?;
         // Only the sparse checkout decides now which files aren't in the worktree, as in Git.
         let marks = self.index_marks()?.without_skip_worktree();
-        self.write_index_with_marks(&index, &stats, &marks)?;
+        self.write_index_with_marks(&index, &stats, &marks, &self.index_conflicts()?)?;
         Ok((written, removed))
     }
 

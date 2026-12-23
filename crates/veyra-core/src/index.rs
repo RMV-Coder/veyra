@@ -8,6 +8,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Stat};
 
 use crate::Repo;
+use crate::conflicts::{IndexConflicts, in_conflict};
 use crate::flat::{self, FlatEntry, FlatTree};
 use crate::marks::{IndexMarks, Marks};
 use crate::racy;
@@ -33,23 +34,25 @@ impl AddOutcome {
 impl Repo {
     /// Replace the index with `flat`. Entries whose `(mode, id)` are unchanged keep their cached
     /// stat information and their marks (see [`crate::marks`]), and so do the paths that are only going
-    /// to be added. `fresh_stats` supplies stats for files that were just written with the content that
-    /// `flat` has for them.
+    /// to be added. A file in conflict stays so unless `flat` has an entry for it. `fresh_stats` supplies
+    /// stats for files that were just written with the content that `flat` has for them.
     pub fn write_index_from_flat(&self, flat: &FlatTree, fresh_stats: &BTreeMap<BString, Stat>) -> Result<()> {
         let old = self.load_index()?;
         let marks = self.marks_of(&old)?.carried(&flat::flat_from_index_state(&old), flat);
-        self.replace_entries(&old, flat, fresh_stats, &marks)
+        self.replace_entries(&old, flat, fresh_stats, &marks, &IndexConflicts::of(&old))
     }
 
-    /// [`Self::write_index_from_flat`], but with exactly these marks. Those that `flat` has no entry or
-    /// no room for are left out.
+    /// [`Self::write_index_from_flat`], but with exactly these marks and conflicts. Those that `flat` has no
+    /// entry or no room for are left out. Leave out the conflicts of the current index only to end what
+    /// stopped with them: without its conflict, a file looks deleted (see [`crate::conflicts`]).
     pub fn write_index_with_marks(
         &self,
         flat: &FlatTree,
         fresh_stats: &BTreeMap<BString, Stat>,
         marks: &IndexMarks,
+        conflicts: &IndexConflicts,
     ) -> Result<()> {
-        self.replace_entries(&self.load_index()?, flat, fresh_stats, marks)
+        self.replace_entries(&self.load_index()?, flat, fresh_stats, marks, conflicts)
     }
 
     /// Set these marks on the entries that the index has, if they don't have them yet.
@@ -119,6 +122,7 @@ impl Repo {
         flat: &FlatTree,
         fresh_stats: &BTreeMap<BString, Stat>,
         marks: &IndexMarks,
+        conflicts: &IndexConflicts,
     ) -> Result<()> {
         let base = old.checksum();
         let mut old_entries: BTreeMap<&BStr, (&gix::index::Entry, FlatEntry)> = BTreeMap::new();
@@ -155,7 +159,8 @@ impl Repo {
             };
             state.dangerously_push_entry(stat, entry.id, flags, entry.index_mode(), path.as_ref());
         }
-        for (path, kind) in marks.intents_beside(flat) {
+        conflicts.push_beside(flat, &mut state);
+        for (path, kind) in marks.intents_beside(flat).filter(|(p, _)| !conflicts.contains(p)) {
             let entry = FlatEntry::new(kind, ObjectId::empty_blob(self.object_hash()));
             let flags = marks.get(path).flags();
             state.dangerously_push_entry(Stat::default(), entry.id, flags, entry.index_mode(), path.as_ref());
@@ -397,6 +402,7 @@ impl Repo {
         let head = self.flat_head()?;
         let staged = flat::flat_from_index_state(&index);
         let marks = self.marks_of(&index)?;
+        let mut conflicts = IndexConflicts::of(&index);
         let changes = self.worktree_changes()?;
         let mut dirty = changes.dirty_tracked();
         let marked = self.changed_marked_files(&index, |p| spec.matches(p))?;
@@ -405,7 +411,7 @@ impl Repo {
         let mut targets = Vec::new();
         for arg in &spec.args {
             let (text, rela) = (&arg.text, &arg.path);
-            let tracked = staged.keys().chain(marks.intents().map(|(p, _)| p));
+            let tracked = staged.keys().chain(marks.intents().map(|(p, _)| p)).chain(conflicts.paths());
             let matches: Vec<BString> = tracked.filter(|p| arg.matches(p.as_ref())).cloned().collect();
             if matches.is_empty() {
                 bail!("pathspec '{text}' did not match any tracked files");
@@ -420,7 +426,8 @@ impl Repo {
         targets.dedup();
 
         if !force {
-            for path in &targets {
+            // (Removing a file in conflict resolves that, so it needs no force, as in Git.)
+            for path in targets.iter().filter(|p| !conflicts.contains(p)) {
                 let staged_differs = head.get(path) != staged.get(path);
                 let worktree_differs = dirty.contains(path);
                 if !cached && (staged_differs || worktree_differs) {
@@ -435,9 +442,10 @@ impl Repo {
         let mut flat = staged.clone();
         for path in &targets {
             flat.remove(path);
+            conflicts.remove(path);
         }
         let marks = marks.carried(&staged, &flat).without_intents(|p| targets.binary_search(p).is_ok());
-        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks)?;
+        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks, &conflicts)?;
         if !cached {
             self.delete_from_worktree(&targets)?;
         }
@@ -449,6 +457,10 @@ impl Repo {
         crate::worktree::validate_worktree_path(to)?;
         let mut flat = self.flat_index()?;
         let mut marks = self.index_marks()?;
+        let mut conflicts = self.index_conflicts()?;
+        if let Some(path) = conflicts.paths().find(|p| flat::path_is_within(p.as_ref(), from)) {
+            return Err(in_conflict(path).context(format!("cannot move '{from}'")));
+        }
         // (Paths that are only going to be added have no entry.)
         let tracked = flat.iter().map(|(p, e)| (p, Some(*e))).chain(marks.intents().map(|(p, _)| (p, None)));
         let moved: Vec<(BString, Option<FlatEntry>)> =
@@ -489,12 +501,13 @@ impl Repo {
             new_path.extend_from_slice(suffix);
             marks.set(new_path.clone(), marks.get(&path));
             marks.set(path, Marks::default());
+            conflicts.remove(&new_path);
             match entry {
                 Some(entry) => flat.insert(new_path, entry),
                 None => flat.remove(&new_path),
             };
         }
-        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks)
+        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks, &conflicts)
     }
 }
 
