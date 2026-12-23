@@ -235,12 +235,17 @@ pub enum Command {
         #[arg(short, long, alias = "discard-changes")]
         force: bool,
     },
-    /// Switch branches, or restore files with `checkout -- <paths>`.
+    /// Switch branches, or restore files with `checkout -- <paths>` (from the index) or
+    /// `checkout <commit> -- <paths>` (also stages them).
     Checkout {
         target: Option<String>,
+        /// Paths can also be given without `--` if that isn't ambiguous.
+        #[arg(value_name = "PATHS")]
+        more: Vec<String>,
         /// Create a new branch.
         #[arg(short = 'b')]
         new_branch: Option<String>,
+        /// Overwrite local changes. With paths: also files that checkpoints don't have, such as ignored ones.
         #[arg(short, long)]
         force: bool,
         #[arg(last = true)]

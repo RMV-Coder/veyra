@@ -3,6 +3,27 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.27
+
+- **Fixed:** `checkout <commit> -- <paths>` did what `restore --source=<commit>` does: it changed only the
+  working tree. It now also stages the files, as in Git, and is otherwise like Git too:
+  - Files that the commit doesn't have stay. Before, `checkout <commit> -- <directory>` deleted them.
+  - If one of the paths isn't in the commit, it fails and changes nothing. Before, such a file was deleted.
+  - A change of only the executable bit is taken over, a conflict in a file is resolved with the commit's
+    version, and a file can take the place of a directory.
+
+  `veyra undo` puts back the files and what was staged. `restore --source=<commit>` still changes only the
+  working tree. **If a script relied on the old behaviour, use that.**
+- **Changed:** where Git silently loses files, `checkout <commit> -- <paths>` refuses: it overwrites ignored
+  files, and files too large for a checkpoint, only with `--force`, and never deletes a directory that has
+  such files or another repository in it.
+- **Added:** `checkout <commit> <paths>` and `checkout <paths>` work without `--` for more than one argument,
+  as in Git.
+- **Fixed:** `checkout -- <file>`, `restore <file>` and `discard <file>` during a merge dropped the conflicts
+  of all other files from the index, which then looked like staged deletions.
+- **Fixed:** in a sparse checkout, `undo` brings back an edited file that is outside of the selected directories,
+  and removes one that wasn't there before.
+
 ## 1.3.26
 
 - 1.3.25 as described below, which was tagged but not published: one of its new tests failed on macOS.

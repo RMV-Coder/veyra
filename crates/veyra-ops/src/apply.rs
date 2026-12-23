@@ -185,8 +185,15 @@ fn apply_views(
 
     // --- perform, worktree first so index stats are fresh ------------------------------
     let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(&index_to), &index_to, &current_wt)?;
+    if let Some(sparse) = repo.sparse()? {
+        // Snapshots have what is staged for a file that the sparse checkout leaves out, so it wasn't there.
+        // Any other content is from a file that was there all the same.
+        for (path, entry) in worktree_writes.iter_mut().filter(|(p, _)| !sparse.includes(p.as_ref())) {
+            entry.take_if(|e| index_to.get(path) == Some(e));
+        }
+    }
     let mut stats: BTreeMap<BString, _> =
-        repo.write_worktree(&worktree_writes, AttributeSource::Target(&attributes))?;
+        repo.write_worktree_with(&worktree_writes, AttributeSource::Target(&attributes), None)?;
     // What was written may differ from what is staged. The index must not say that it's the same.
     let written: BTreeMap<&BString, _> = worktree_writes.iter().map(|(p, e)| (p, *e)).collect();
     stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.get(p).copied());

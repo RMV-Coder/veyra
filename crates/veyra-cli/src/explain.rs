@@ -105,6 +105,7 @@ const KB: &[Entry] = &[
         pattern: &[&["checkout"], &["--"]],
         steps: &[
             "`git checkout -- <file>` overwrites the file with the index version (old spelling of `git restore`).",
+            "`git checkout <commit> -- <file>` overwrites it with the commit's version, and stages that.",
         ],
         risk: Risk::Destructive,
         risk_note: "Uncommitted edits to the file are lost.",

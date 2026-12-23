@@ -6268,3 +6268,336 @@ fn sparse_checkout_and_index_marks_agree_with_git() {
     env.veyra(&["sparse", "set", "in", "docs"]).assert().failure().stderr(predicate::str::contains("local changes"));
     assert_eq!(env.read("out/z").as_deref(), Some("mine\n"));
 }
+
+/// The repository that checking out paths from a commit is tested in. The tag `old` and `main` differ in every
+/// kind of way, and merging `side` into `main` conflicts in `c`.
+fn old_and_new_env() -> Env {
+    let env = Env::new();
+    // The repository gets copied (see `with_branches`).
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.git(&["config", "gc.auto", "0"]);
+    env.steps(&[
+        "f=one",
+        "gone=old",
+        "same=same",
+        "c=base",
+        "d/a=old a",
+        "d/gone=old",
+        "swap=a file",
+        "x=x",
+        "[f]=old",
+    ]);
+    env.steps(&["add .", "update-index --chmod=+x x", "commit -qm old", "tag old", "reset -q --hard"]);
+    env.steps(&["switch -qc side", "c=side", "commit -qam side", "switch -q main"]);
+    env.steps(&[
+        "rm -q gone d/gone swap",
+        "f=two",
+        "new=new",
+        "c=main",
+        "d/a=new a",
+        "d/new=new",
+        "swap/in=in",
+        "[f]=new",
+    ]);
+    env.steps(&["add .", "update-index --chmod=-x x", "commit -qm new", "tag new", "reset -q --hard"]);
+    env
+}
+
+impl Env {
+    /// Another repository like this one.
+    fn copy(&self) -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env { repo: tmp.path().join("repo"), home: self.home.clone(), _tmp: tmp };
+        copy_dir(&self.repo, &env.repo);
+        env.git(&["update-index", "--refresh"]);
+        env
+    }
+
+    /// [`Self::steps`], of which the last may fail, like a merge with conflicts.
+    fn try_steps(&self, steps: &[&str]) {
+        let Some((last, steps)) = steps.split_last() else { return };
+        self.steps(steps);
+        if last.starts_with("merge ") {
+            assert!(!git_cmd(self, &last.split(' ').collect::<Vec<_>>()).output().unwrap().status.success());
+        } else {
+            self.steps(&[last]);
+        }
+    }
+}
+
+/// `checkout <commit> -- <paths>` puts the commit's version of the files into the index and the worktree, and
+/// leaves alone what the commit doesn't have. `restore --source` changes only what it is told to.
+#[test]
+fn checkout_of_paths_from_a_commit_stages_them_like_git() {
+    require_git!();
+    const MERGE: &[&str] = &["merge side"];
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "checkout old -- f"),
+        (&[], "checkout -f old -- f"),
+        (&[], "checkout old^{tree} -- f"),
+        (&[], "checkout old -- same"),
+        // Not in HEAD, also with a file of that name in the way.
+        (&[], "checkout old -- gone"),
+        (&["gone=mine"], "checkout old -- gone"),
+        (&["gone=mine", "add -N gone"], "checkout old -- gone"),
+        // Files that aren't in the commit stay, staged or not.
+        (&[], "checkout old -- d"),
+        (&[], "checkout old -- d/"),
+        (&[], "checkout old -- d/*"),
+        (&["new=x", "d/more=x", "add d/more", "un=un"], "checkout old -- ."),
+        (&["staged=x", "add staged", "f=mine"], "checkout HEAD -- ."),
+        (&["n=n", "add -N n"], "checkout old -- f"),
+        // A path that isn't in the commit: nothing happens, also not to the others.
+        (&[], "checkout old -- new"),
+        (&[], "checkout old -- f new"),
+        (&[], "checkout old -- d nowhere"),
+        (&["staged=x", "add staged"], "checkout HEAD -- staged"),
+        // Staged and unstaged edits.
+        (&["f=staged", "add f", "f=mine"], "checkout old -- f"),
+        (&["f=staged", "add f", "f=mine"], "checkout HEAD -- f"),
+        (&["f=staged", "add f"], "checkout HEAD -- f"),
+        (&["rm -q f"], "checkout HEAD -- f"),
+        (&["!f"], "checkout HEAD -- f"),
+        (&["f=one"], "checkout old -- f"),
+        (&["f=one", "add f", "f=mine"], "checkout old -- f"),
+        // The executable bit alone.
+        (&[], "checkout old -- x"),
+        // A file where there is a directory now, and the other way round.
+        (&[], "checkout old -- swap"),
+        (&["swap/sub/mine=mine"], "checkout old -- swap"),
+        (&["switch -q --detach old"], "checkout new -- swap"),
+        (&["switch -q --detach old", "swap=mine"], "checkout new -- swap/in"),
+        (&["rm -rq d", "d=mine"], "checkout old -- d/a"),
+        // A name with wildcard characters is that file first, then a pattern.
+        (&[], "checkout old -- [f]"),
+        (&["rm -q [f]", "commit -qm x", "f=mine"], "checkout HEAD -- [f]"),
+        // Conflicts.
+        (MERGE, "checkout old -- c"),
+        (MERGE, "checkout HEAD -- c"),
+        (MERGE, "checkout HEAD -- ."),
+        (MERGE, "checkout old -- f"),
+        (MERGE, "checkout old -- new"),
+        (MERGE, "checkout -- c"),
+        (MERGE, "restore --source=old c"),
+        (MERGE, "restore --source=old --staged --worktree c"),
+        // Marks in the index, and files the sparse checkout leaves out.
+        (&["update-index --assume-unchanged f"], "checkout old -- f"),
+        (&["update-index --assume-unchanged f", "f=mine"], "checkout old -- f"),
+        (&["update-index --assume-unchanged f", "f=mine"], "checkout HEAD -- f"),
+        (&["update-index --skip-worktree f", "f=mine"], "checkout old -- f"),
+        (&["update-index --skip-worktree f", "f=mine"], "checkout HEAD -- f"),
+        (&["update-index --skip-worktree f", "f=mine", "new=mine"], "checkout HEAD -- ."),
+        (&["update-index --assume-unchanged new", "update-index --skip-worktree c"], "checkout old -- f"),
+        (&["sparse-checkout set swap"], "checkout old -- f"),
+        (&["sparse-checkout set swap"], "checkout old -- d"),
+        (&["sparse-checkout set swap"], "checkout HEAD -- d"),
+        // Without a commit, the files come from the index, which stays as it is.
+        (&["f=mine"], "checkout -- f"),
+        (&["f=staged", "add f", "f=mine"], "checkout -- f"),
+        (&["f=staged", "add f", "f=mine", "!new", "un=un"], "checkout -- ."),
+        (&["un=un"], "checkout -- un"),
+        // Without `--`.
+        (&[], "checkout old f"),
+        (&[], "checkout old f d"),
+        (&[], "checkout old nowhere"),
+        (&["f=mine", "new=mine"], "checkout f new"),
+        (&["f=mine"], "checkout nowhere f"),
+        (&[], "checkout old f -- d"),
+        (&["old=a file"], "checkout old f"),
+        // `restore` changes the working tree unless it is told otherwise.
+        (&[], "restore --source=old f"),
+        (&[], "restore --source=old gone"),
+        (&["f=staged", "add f", "f=mine"], "restore --source=old f"),
+        (&[], "restore --source=old --staged f"),
+        (&[], "restore --source=old --staged --worktree f"),
+        (&["f=staged", "add f", "f=mine"], "restore --source=old --staged --worktree f"),
+    ];
+    let template = old_and_new_env();
+    let check = |(before, command): &(&[&str], &str)| -> Option<String> {
+        let args: Vec<&str> = command.split(' ').collect();
+        let run = |veyra: bool| {
+            let env = template.copy();
+            env.try_steps(before);
+            let start = env.marked_state();
+            let out = tool(&env, veyra, &args).output().unwrap();
+            let state = env.marked_state();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            // (Veyra calls the current version by the name of the branch.)
+            (env, start, out.status.success(), state, said)
+        };
+        let (_, _, git_ok, git_state, git_said) = run(false);
+        let (env, start, ok, state, said) = run(true);
+        if (ok, &state) != (git_ok, &git_state) {
+            return Some(format!(
+                "{before:?}, {command}:\nveyra {ok}\n{state}\n{said}\ngit   {git_ok}\n{git_state}\n{git_said}"
+            ));
+        }
+        if !ok {
+            return (state != start).then(|| format!("{before:?}, {command}: failed, but changed something\n{state}"));
+        }
+        if state != start {
+            env.ok(&["undo"]);
+            let undone = env.marked_state();
+            if undone != start {
+                return Some(format!("{before:?}, undo {command}:\n{undone}\nbefore\n{start}"));
+            }
+            // (A look with `git status` at an index with conflicts counts as a change, which ends redo.)
+            // (A file outside the sparse checkout is staged again, but not written.)
+            if *before == MERGE || *command == "checkout old -- d" && before.contains(&"sparse-checkout set swap") {
+                return None;
+            }
+            env.ok(&["redo"]);
+            let redone = env.marked_state();
+            if redone != state {
+                return Some(format!("{before:?}, redo {command}:\n{redone}\nafter\n{state}"));
+            }
+        }
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+        None
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let parts = cases.chunks(cases.len().div_ceil(4));
+        let threads: Vec<_> = parts.map(|part| s.spawn(|| part.iter().filter_map(check).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{} of {} are wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n\n"));
+}
+
+/// Restoring a file from the index doesn't touch the conflicts of other files.
+#[test]
+fn restoring_a_file_during_a_merge_keeps_the_conflicts_of_others() {
+    require_git!();
+    let template = old_and_new_env();
+    for command in [&["checkout", "--", "f"] as &[&str], &["restore", "f"], &["discard", "f"]] {
+        let env = template.copy();
+        env.try_steps(&["merge side"]);
+        let before = env.marked_state();
+        assert!(before.contains("UU c"), "{before}");
+        env.steps(&["f=mine"]);
+        env.ok(command);
+        assert_eq!(env.marked_state(), before, "{command:?}");
+    }
+}
+
+/// Edits that `checkout <commit> -- <file>` overwrites are in the checkpoint, the staged ones too. What a
+/// checkpoint doesn't have isn't overwritten without `--force`.
+#[test]
+fn checkout_of_paths_from_a_commit_loses_nothing() {
+    require_git!();
+    let template = old_and_new_env();
+    let env = template.copy();
+    env.steps(&["f=staged", "add f", "f=mine"]);
+    env.ok(&["checkout", "old", "--", "f"]);
+    assert_eq!(env.read("f").as_deref(), Some("one\n"));
+    // Later work on top: undo refuses, but the checkpoint still has the edit.
+    env.steps(&["f=later"]);
+    let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let id = log[0]["id"].as_str().unwrap().to_owned();
+    env.veyra(&["undo"]).assert().failure();
+    env.ok(&["op", "restore", "--before", &id]);
+    assert_eq!(env.read("f").as_deref(), Some("mine\n"));
+    assert_eq!(env.git(&["show", ":f"]), "staged\n");
+
+    // Undo also brings back an edited file that the sparse checkout would leave out.
+    let env = template.copy();
+    env.steps(&["sparse-checkout set swap", "d/a=mine"]);
+    env.ok(&["checkout", "old", "--", "d"]);
+    assert_eq!(env.git(&["status", "--short"]), "M  d/a\nA  d/gone\n");
+    env.ok(&["undo"]);
+    assert_eq!(env.git(&["status", "--short"]), " M d/a\n");
+    assert_eq!(env.read("d/a").as_deref(), Some("mine\n"));
+    assert!(!env.repo.join("d/gone").exists());
+
+    // Ignored files aren't in checkpoints.
+    let env = template.copy();
+    env.steps(&[".gitignore=gone", "gone=mine"]);
+    let before = env.marked_state();
+    env.veyra(&["checkout", "old", "--", "f", "gone"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gone").and(predicate::str::contains("--force")));
+    assert_eq!(env.marked_state(), before);
+    env.ok(&["checkout", "--force", "old", "--", "f", "gone"]);
+    assert_eq!(env.git(&["status", "--short"]), "M  f\nA  gone\n?? .gitignore\n");
+    // With the content it gets anyway there is nothing to lose.
+    let env = template.copy();
+    env.steps(&[".gitignore=gone", "gone=old"]);
+    env.ok(&["checkout", "old", "--", "gone"]);
+    assert_eq!(env.git(&["status", "--short"]), "A  gone\n?? .gitignore\n");
+
+    // A directory with such files, or with another repository, isn't deleted for a file, not even by force.
+    for steps in [&[".gitignore=mine", "swap/deep/mine=mine"] as &[&str], &["init -q swap/repo", "swap/repo/x=x"]] {
+        let env = template.copy();
+        env.steps(steps);
+        let before = env.marked_state();
+        for command in [&["checkout", "old", "--", "f", "swap"] as &[&str], &["checkout", "-f", "old", "--", "swap"]] {
+            env.veyra(command).assert().failure().stderr(predicate::str::contains("swap"));
+            assert_eq!(env.marked_state(), before, "{steps:?} {command:?}");
+        }
+    }
+
+    // Agents have to confirm.
+    let env = template.copy();
+    env.veyra(&["checkout", "old", "f"]).env("VEYRA_AGENT", "1").assert().failure();
+    assert_eq!(env.git(&["status", "--short"]), "");
+    env.veyra(&["--yes", "checkout", "old", "f"]).env("VEYRA_AGENT", "1").assert().success();
+    assert_eq!(env.git(&["status", "--short"]), "M  f\n");
+}
+
+/// Links are checked out and staged as links, and nothing is written through one.
+#[test]
+fn checkout_of_links_from_a_commit_is_like_in_git() {
+    require_git!();
+    let Some(env) = links_env() else { return };
+    let outside = exact_files(&env.home.join("outside"));
+    let nothing = |_: &Env| {};
+    let in_the_way = |env: &Env| {
+        for (link, _) in LINKS {
+            env.write(link, "mine\n");
+        }
+    };
+    let others = |env: &Env| {
+        for (link, _) in LINKS {
+            symlink("./sub", &env.repo.join(link)).unwrap();
+        }
+    };
+    for (link, _) in LINKS {
+        assert_same_as_git(&env, "", &["checkout", "links", "--", link], &nothing);
+        assert_same_as_git(&env, "sub", &["checkout", "links", "--", &format!("../{link}")], &nothing);
+        assert_same_as_git(&env, "", &["checkout", "links", "--", link], &in_the_way);
+        assert_same_as_git(&env, "", &["checkout", "links", link], &others);
+    }
+    assert_same_as_git(&env, "", &["checkout", "links", "--", "."], &nothing);
+    // A tracked file, and a tracked directory, that a link has replaced.
+    let replaced = |env: &Env| {
+        std::fs::remove_file(env.repo.join("f")).unwrap();
+        symlink("../home/outside/f", &env.repo.join("f")).unwrap();
+        std::fs::remove_dir_all(env.repo.join("dir")).unwrap();
+        symlink("../home/outside/dir", &env.repo.join("dir")).unwrap();
+    };
+    assert_same_as_git(&env, "", &["checkout", "links", "--", "f"], &replaced);
+    assert_same_as_git(&env, "", &["checkout", "links", "--", "."], &replaced);
+    assert_eq!(exact_files(&env.home.join("outside")), outside);
+}
+
+/// Line endings are those Git writes, whichever `.gitattributes` are on disk, staged or in the commit.
+#[test]
+fn checkout_of_paths_from_a_commit_uses_the_attributes_git_uses() {
+    require_git!();
+    let env = attributes_env();
+    let mine: &'static [(&str, &str)] = &[(".gitattributes", "*.txt text eol=crlf\n")];
+    for (from, command) in [
+        ("feat", &["checkout", "changed", "--", "gen/a.txt"] as &[&str]),
+        ("feat", &["checkout", "changed", "--", "."]),
+        ("main", &["checkout", "feat", "--", "gen/a.txt"]),
+        ("main", &["checkout", "feat", "--", "gen", "plain.txt"]),
+        ("main", &["checkout", "feat", "--", "."]),
+        ("main", &["checkout", "nested", "--", "sub"]),
+        ("changed", &["checkout", "feat", "--", "plain.txt"]),
+        ("feat", &["checkout", "removed", "--", "."]),
+    ] {
+        for edits in [&[], mine] {
+            assert_writes_the_files_git_writes(&env, &Checkout { from, edits, before: &[], command });
+        }
+    }
+}

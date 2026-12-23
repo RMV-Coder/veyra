@@ -60,6 +60,12 @@ and what is not supported yet.
   `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
   and compares the results. Paths outside the repository stay refused, also when they are missing
   or lead out through a symbolic link or junction.
+* **Checking out paths from a commit.** The suite compares the index, `git status` and the files after
+  `checkout <commit> -- <paths>` with Git's: files that are new, missing, staged, edited, in conflict, marked
+  or outside the sparse checkout, directories, wildcards, links, the executable bit and line endings. One
+  deliberate difference: Veyra doesn't overwrite files that its checkpoints don't have (ignored or very
+  large ones) without `--force`, and doesn't delete a directory with such files, or with another
+  repository in it, to put a file there.
 * **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
   to a file and a directory outside the repository, by relative and absolute paths and from another
   directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and

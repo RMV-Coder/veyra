@@ -85,7 +85,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | — | `veyra branch graph` | ✅ | The branch tree by commit ancestry (not names), with ahead/behind counts |
 | — | `veyra branch explain [name]` | ✅ | Base, ahead/behind, areas touched, predicted conflicts (in-memory merge, writes nothing), suggested action |
 | `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes. `--force` checkpoints first. Creates tracking branches from `origin/<b>`. |
-| `git checkout <b>` / `-b` / `-- <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore` |
+| `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored or very large files, which checkpoints don't have, are overwritten only with `--force` |
 
 ## Merging and rewriting
 

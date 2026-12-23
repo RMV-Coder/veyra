@@ -6,15 +6,17 @@
 //! `--force` remains recoverable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::BString;
+use gix::objs::tree::EntryKind;
 
 use crate::Repo;
-use crate::flat::{self, FlatTree, ancestors};
+use crate::flat::{self, FlatEntry, FlatTree, ancestors};
 use crate::marks::IndexMarks;
-use crate::worktree::{AttributeSource, Pathspec, SnapshotOptions, is_attributes_file};
+use crate::worktree::{AttributeSource, Pathspec, Snapshot, SnapshotOptions, is_attributes_file};
 
 /// Why a path blocks a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +193,8 @@ impl Repo {
     /// `git restore [--source=<tree>] <paths>` — make worktree files match the index (or a tree).
     /// Returns the paths that were rewritten or deleted.
     pub fn restore_worktree(&self, spec: &Pathspec, source_tree: Option<ObjectId>) -> Result<Vec<BString>> {
-        let index = self.flat_index()?;
+        let index_file = self.load_index()?;
+        let index = flat::flat_from_index_state(&index_file);
         let source = match source_tree {
             Some(t) => self.flat_from_tree(t)?,
             None => index.clone(),
@@ -214,31 +217,161 @@ impl Repo {
             && let Some(arg) = spec.args.first()
         {
             if snapshot.marked.keys().any(|p| spec.matches(p.as_ref())) {
-                bail!(
-                    "'{}' is marked skip-worktree, so your version of it is kept\n  \
-                     hint: `git update-index --no-skip-worktree <file>` takes the mark off",
-                    arg.text
-                );
+                return Err(kept_by_mark(&arg.text));
             }
             bail!("pathspec '{}' did not match any tracked file", arg.text);
         }
         let changed: Vec<BString> = flat::diff(&current, &target).into_iter().map(|c| c.path).collect();
-        // Unlike a checkout, a restore follows the `.gitattributes` on disk (as they are once it
-        // is done, so including restored ones), then those in the index.
-        let mut attributes: FlatTree = index
-            .iter()
-            .filter(|(p, _)| {
-                is_attributes_file(p.as_ref()) && (!snapshot.flat.contains_key(*p) || current.contains_key(*p))
-            })
-            .map(|(p, e)| (p.clone(), *e))
-            .collect();
-        attributes.extend(target.iter().filter(|(p, _)| is_attributes_file(p.as_ref())).map(|(p, e)| (p.clone(), *e)));
+        let on_disk = |p: &BString| snapshot.flat.contains_key(p) && !current.contains_key(p);
+        let attributes = attributes_after_restore(&index, on_disk, &target);
         let stats = self.apply_worktree(&current, &target, &attributes)?;
         // Refresh stat info for files that now match the index exactly.
         if source_tree.is_none() && !stats.is_empty() {
-            self.write_index_from_flat(&index, &stats)?;
+            self.put_index_entries(index_file, &target, &stats)?;
         }
         Ok(changed)
+    }
+
+    /// `git checkout <tree> -- <paths>` — put the tree's version of files into the index and the worktree.
+    /// Files that the tree doesn't have are left alone, unless they are in the way. Each argument must
+    /// select something in the tree, or nothing is changed. Returns the paths that were changed.
+    ///
+    /// Without `force`, this refuses to overwrite files that a snapshot with `options` doesn't have:
+    /// ignored ones and very large ones. A directory with such files is never deleted for a file.
+    pub fn checkout_paths(
+        &self,
+        spec: &Pathspec,
+        source_tree: ObjectId,
+        options: &SnapshotOptions,
+        force: bool,
+    ) -> Result<Vec<BString>> {
+        let index_file = self.load_index()?;
+        let index = flat::flat_from_index_state(&index_file);
+        let marks = IndexMarks::of(&index_file);
+        let source = self.flat_from_tree(source_tree)?;
+        // Like in Git, a file that is marked as not being in the worktree stays so while the index has
+        // this version of it already.
+        let left_alone = |p: &BString, e: &FlatEntry| index.get(p) == Some(e) && marks.get(p).skip_worktree;
+        let mut target = FlatTree::new();
+        for arg in &spec.args {
+            let mut left_out = false;
+            let mut matched = false;
+            for (path, entry) in source.iter().filter(|(p, _)| arg.matches(p.as_ref())) {
+                if left_alone(path, entry) {
+                    left_out = true;
+                } else {
+                    matched = true;
+                    target.insert(path.clone(), *entry);
+                }
+            }
+            if !matched && left_out {
+                return Err(kept_by_mark(&arg.text));
+            } else if !matched {
+                bail!("pathspec '{}' did not match any file in that commit, so nothing was changed", arg.text);
+            }
+        }
+
+        let options = SnapshotOptions { max_file_size: options.max_file_size, ..Default::default() };
+        let snapshot = self.snapshot(&options)?;
+        let writes: Vec<(BString, Option<FlatEntry>)> = target
+            .iter()
+            .filter(|(p, e)| {
+                index.get(*p) != Some(*e) || snapshot.flat.get(*p) != Some(*e) || snapshot.skipped.contains(p)
+            })
+            .map(|(p, e)| (p.clone(), Some(*e)))
+            .collect();
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_the_way = self.make_way_for(&writes, &snapshot, force)?;
+        self.delete_from_worktree(&in_the_way)?;
+        for (path, _) in writes.iter().filter(|(_, e)| e.is_some_and(|e| e.kind != EntryKind::Commit)) {
+            remove_empty_directories(&self.workdir()?.join(crate::repo::fs_path(path.as_ref())?));
+        }
+
+        let attributes = attributes_after_restore(&index, |p| snapshot.flat.contains_key(p), &target);
+        // What is named is also written where the sparse checkout has nothing, and is then not marked.
+        let stats = self.write_worktree_with(&writes, AttributeSource::Target(&attributes), None)?;
+        self.put_index_entries(index_file, &target, &stats)?;
+        Ok(writes.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// The files to delete because they are in a directory where `writes` has a file. Fails if writing
+    /// would lose anything that `snapshot` doesn't have.
+    fn make_way_for(
+        &self,
+        writes: &[(BString, Option<FlatEntry>)],
+        snapshot: &Snapshot,
+        force: bool,
+    ) -> Result<Vec<BString>> {
+        let workdir = self.workdir()?;
+        let ignore_case = self.git.filesystem_options()?.ignore_case;
+        let is_saved = |path: &BString| {
+            let same = |p: &BString| p == path || (ignore_case && p.eq_ignore_ascii_case(path));
+            !snapshot.skipped.iter().any(same)
+                && (snapshot.flat.contains_key(path) || (ignore_case && snapshot.flat.keys().any(same)))
+        };
+        let metadata = |path: &BString| -> Result<Option<std::fs::Metadata>> {
+            Ok(workdir.join(crate::repo::fs_path(path.as_ref())?).symlink_metadata().ok())
+        };
+        let mut in_the_way = Vec::new();
+        let mut lost = BTreeSet::new();
+        for (path, entry) in writes {
+            let mut parents: Vec<BString> = ancestors(path).collect();
+            parents.reverse();
+            let mut blocked = false;
+            for parent in parents {
+                match metadata(&parent)? {
+                    Some(md) if md.is_dir() => continue,
+                    Some(md) => {
+                        let full = workdir.join(crate::repo::fs_path(parent.as_ref())?);
+                        if md.is_symlink() && !crate::repo::is_certainly_symlink(&full) {
+                            bail!("cannot write below {}: a link or junction is in the way", full.display());
+                        }
+                        if !is_saved(&parent) {
+                            lost.insert(parent);
+                        }
+                    }
+                    None => {}
+                }
+                blocked = true; // There is nothing below.
+                break;
+            }
+            if blocked {
+                continue;
+            }
+            let Some(md) = metadata(path)? else { continue };
+            if md.is_dir() {
+                if entry.is_some_and(|e| e.kind == EntryKind::Commit) {
+                    continue;
+                }
+                let mut files = Vec::new();
+                files_below(workdir, path, &mut files)?;
+                if let Some(file) = files.iter().find(|f| !is_saved(f)) {
+                    bail!(
+                        "cannot replace the directory '{path}' by a file: '{file}' in it is ignored, too large for a \
+                         checkpoint, or in another repository\n  hint: move it away first"
+                    );
+                }
+                in_the_way.extend(files);
+            } else if !is_saved(path) {
+                let content = self.read_worktree_as_git(path.as_ref())?;
+                let id = content.map(|c| gix::objs::compute_hash(self.object_hash(), gix::objs::Kind::Blob, &c));
+                if id.transpose()? != entry.map(|e| e.id) {
+                    lost.insert(path.clone());
+                }
+            }
+        }
+        if !force && !lost.is_empty() {
+            let lost: Vec<String> = lost.iter().map(|p| p.to_string()).collect();
+            bail!(
+                "these files would be overwritten, and `veyra undo` couldn't bring them back, because checkpoints \
+                 don't have files that are ignored or very large:\n    {}\n  \
+                 hint: move them away, or pass --force to overwrite them",
+                lost.join("\n    ")
+            );
+        }
+        Ok(in_the_way)
     }
 
     /// `git restore --staged [--source=<tree>] <paths>` — make index entries match HEAD (or a tree).
@@ -272,6 +405,47 @@ impl Repo {
             self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks)?;
         }
         Ok(changed)
+    }
+}
+
+fn kept_by_mark(arg: &str) -> anyhow::Error {
+    anyhow!(
+        "'{arg}' is marked skip-worktree, so your version of it is kept\n  \
+         hint: `git update-index --no-skip-worktree <file>` takes the mark off"
+    )
+}
+
+/// The `.gitattributes` to write files from `target` with, for [`AttributeSource::Target`]. Unlike a
+/// checkout of a whole tree, restoring files follows those on disk (as they are once it is done, so
+/// including restored ones), then those in the index. `on_disk` tells which of these files stay on disk.
+fn attributes_after_restore(index: &FlatTree, on_disk: impl Fn(&BString) -> bool, target: &FlatTree) -> FlatTree {
+    let staged = index.iter().filter(|(p, _)| !on_disk(p));
+    staged.chain(target).filter(|(p, _)| is_attributes_file(p.as_ref())).map(|(p, e)| (p.clone(), *e)).collect()
+}
+
+/// Add the files and links below the directory `dir` in `workdir` to `out`. Links are not followed.
+fn files_below(workdir: &Path, dir: &BString, out: &mut Vec<BString>) -> Result<()> {
+    let full = workdir.join(crate::repo::fs_path(dir.as_ref())?);
+    for entry in std::fs::read_dir(&full).with_context(|| format!("could not read {}", full.display()))? {
+        let entry = entry?;
+        let mut path = dir.clone();
+        path.push(b'/');
+        path.extend_from_slice(&gix::path::os_string_into_bstring(entry.file_name())?);
+        let md = entry.path().symlink_metadata()?;
+        if md.is_dir() { files_below(workdir, &path, out)? } else { out.push(path) }
+    }
+    Ok(())
+}
+
+/// Delete `dir` if it is a directory (not a link to one) without files, also in its subdirectories.
+fn remove_empty_directories(dir: &Path) {
+    if dir.symlink_metadata().is_ok_and(|md| md.is_dir())
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            remove_empty_directories(&entry.path());
+        }
+        let _ = std::fs::remove_dir(dir);
     }
 }
 

@@ -347,6 +347,30 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     Ok(())
 }
 
+/// `checkout <commit> -- <paths>`: unlike `restore --source`, it also stages the files, and it leaves files
+/// alone that the commit doesn't have.
+pub fn checkout_paths(ctx: &Ctx, commit: &str, paths: &[String], force: bool) -> Result<()> {
+    let repo = ctx.repo()?;
+    let spec = pathspec(ctx, &repo, paths)?;
+    let tree = repo.rev_parse_tree(commit)?;
+    let options = veyra_ops::Settings::from_repo(&repo).snapshot;
+    ctx.confirm_destructive("checkout")?;
+    let changed = journal(ctx, &repo, "restore", true, || {
+        let changed = repo.checkout_paths(&spec, tree, &options, force)?;
+        let summary = format!("restore {} from {commit}", plural(changed.len(), "path"));
+        Ok((changed, summary))
+    })?;
+    if changed.is_empty() {
+        anstream::println!("nothing to restore");
+        return Ok(());
+    }
+    for p in &changed {
+        anstream::println!("restored {p}");
+    }
+    ui::hint("the previous contents were checkpointed; `veyra undo` brings them back");
+    Ok(())
+}
+
 /// Compose the commit message from -m/-F, an editor, or a pending merge message. Also returns
 /// the comment string the message was cleaned of: `Some` only when it came from the editor
 /// (git's default clean-up is `strip` then, and `whitespace` otherwise).

@@ -1,6 +1,6 @@
 //! Staging: building, editing and writing the index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
@@ -65,6 +65,52 @@ impl Repo {
             }
         }
         if changed { self.write_index_checked(&mut index, base) } else { Ok(()) }
+    }
+
+    /// Put `entries` into `index`, which was just loaded, and write it. Each takes the place of whatever
+    /// there is for its path, such as a conflict or an intent to add, and of files where it needs a directory
+    /// or the other way round. An entry that is there already keeps its marks. Everything else stays as it is,
+    /// also conflicts. `fresh_stats` is for files that were just written with this content.
+    pub(crate) fn put_index_entries(
+        &self,
+        mut index: gix::index::File,
+        entries: &FlatTree,
+        fresh_stats: &BTreeMap<BString, Stat>,
+    ) -> Result<()> {
+        let base = index.checksum();
+        let mut kept: BTreeSet<BString> = BTreeSet::new();
+        for (old, path) in index.entries_mut_with_paths() {
+            let path = path.to_owned();
+            let is_there = |e: &FlatEntry| old.id == e.id && old.mode == e.index_mode();
+            if old.stage_raw() != 0
+                || old.flags.contains(Flags::INTENT_TO_ADD)
+                || !entries.get(&path).is_some_and(is_there)
+            {
+                continue;
+            }
+            if let Some(stat) = fresh_stats.get(&path) {
+                old.stat = *stat;
+                old.flags |= Flags::UPTODATE;
+            }
+            kept.insert(path);
+        }
+        let directories: BTreeSet<BString> = entries.keys().flat_map(flat::ancestors).collect();
+        index.remove_entries(|_, path, _| {
+            let path = path.to_owned();
+            !kept.contains(&path)
+                && (entries.contains_key(&path)
+                    || directories.contains(&path)
+                    || flat::ancestors(&path).any(|dir| entries.contains_key(&dir)))
+        });
+        for (path, entry) in entries.iter().filter(|(p, _)| !kept.contains(*p)) {
+            let (stat, flags) = match fresh_stats.get(path) {
+                Some(stat) => (*stat, Flags::UPTODATE),
+                None => (Stat::default(), Flags::empty()),
+            };
+            index.dangerously_push_entry(stat, entry.id, flags, entry.index_mode(), path.as_ref());
+        }
+        index.sort_entries();
+        self.write_index_checked(&mut index, base)
     }
 
     fn replace_entries(

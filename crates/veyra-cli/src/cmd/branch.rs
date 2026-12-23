@@ -306,18 +306,55 @@ fn previous_branch(repo: &Repo) -> Result<String> {
         .context("no previous branch")
 }
 
+/// `checkout <commit> <paths>` or `checkout <paths>`, without `--`: `first` and `more` as a commit, if there
+/// is one, and paths.
+fn split_commit_and_paths(
+    ctx: &Ctx,
+    first: Option<String>,
+    more: Vec<String>,
+    new_branch: bool,
+    after_dashes: &[String],
+) -> Result<(Option<String>, Vec<String>)> {
+    if new_branch || !after_dashes.is_empty() {
+        bail!("unexpected argument '{}'\n  hint: paths go after `--`", more[0]);
+    }
+    let repo = ctx.repo()?;
+    let first = first.unwrap_or_default();
+    if repo.rev_parse_tree(&first).is_ok() {
+        if ctx.cwd.join(&first).symlink_metadata().is_ok() {
+            bail!("'{first}' is both a commit and a file\n  hint: put `--` before the paths");
+        }
+        return Ok((Some(first), more));
+    }
+    let paths = [vec![first], more].concat();
+    let index = repo.flat_index()?;
+    let spec = super::pathspec(ctx, &repo, &paths)?;
+    if let Some(arg) = spec.args.iter().find(|arg| !index.keys().any(|p| arg.matches(p.as_ref()))) {
+        let what = if arg.text == paths[0] { "neither a commit nor a tracked file" } else { "not a tracked file" };
+        bail!("'{}' is {what}, so nothing was changed", arg.text);
+    }
+    Ok((None, paths))
+}
+
 pub fn checkout(
     ctx: &Ctx,
-    target: Option<String>,
+    mut target: Option<String>,
+    more: Vec<String>,
     new_branch: Option<String>,
     force: bool,
-    paths: Vec<String>,
+    mut paths: Vec<String>,
 ) -> Result<()> {
+    if !more.is_empty() {
+        (target, paths) = split_commit_and_paths(ctx, target, more, new_branch.is_some(), &paths)?;
+    }
     if !paths.is_empty() {
-        return super::repo::restore(
-            ctx,
-            crate::cli::RestoreArgs { paths, staged: false, worktree: false, source: target },
-        );
+        return match target {
+            Some(commit) => super::repo::checkout_paths(ctx, &commit, &paths, force),
+            None => super::repo::restore(
+                ctx,
+                crate::cli::RestoreArgs { paths, staged: false, worktree: false, source: None },
+            ),
+        };
     }
     if let Some(new) = new_branch {
         return switch(ctx, target, Some(new), false, force);

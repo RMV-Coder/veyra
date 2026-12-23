@@ -94,7 +94,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Clean { force, dry_run, d, paths } => repo::clean(ctx, force, dry_run, d, paths),
         Branch(args) => branch::branch(ctx, args),
         Switch { branch, create, detach, force } => branch::switch(ctx, branch, create, detach, force),
-        Checkout { target, new_branch, force, paths } => branch::checkout(ctx, target, new_branch, force, paths),
+        Checkout { target, more, new_branch, force, paths } => {
+            branch::checkout(ctx, target, more, new_branch, force, paths)
+        }
         Merge { command: Some(crate::cli::MergeCommand::Resolutions { command }), .. } | Rerere { command } => {
             tools::rerere(ctx, command)
         }
