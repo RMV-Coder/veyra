@@ -12,6 +12,14 @@ and what is not supported yet.
   verification, and Git reading Veyra's pushes, submodules and worktrees.
 * **History limits.** The suite compares the commits selected by `veyra log --oneline -2`
   and other numeric limits with Git, including zero and counts larger than the history.
+* **Ranges and paths in the history.** The suite compares the commits that `veyra log` and `git log` show, and their
+  order, for all forms of ranges, several at once, and for files, directories and wildcards: with merges, several
+  merge bases, unrelated histories, commits of the same second, in shallow and partial clones, and together with
+  `-n`, `--stat`, `--graph`, `--all` and `--json`. Property tests in the core crate check the same against the
+  definitions in Git's documentation, also with wrong clocks. Deliberate differences: a name that is both a
+  revision and a file is taken as the revision (Git refuses it without `--`); Git's pathspec magic (`:(…)`,
+  `:!`, `:/`) is refused; `--graph` draws a merge of more than two parents without Git's `*-.`. In a bare repository,
+  `log` takes no paths.
 * **Diffstats.** The suite compares `veyra log --stat` (full and `--oneline`, with counts and
   revisions) with `git log --stat`: root, merge, empty and binary commits, scaled graphs and
   shortened long paths.

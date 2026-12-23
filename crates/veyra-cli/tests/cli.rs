@@ -418,7 +418,7 @@ fn log_numeric_count_matches_git() {
     assert_eq!(actual, env.git(&["log", "-1", "HEAD~1", "--oneline"]));
     assert_eq!(env.ok(&["log", "-n", "1", "-2", "--oneline"]), env.ok(&["log", "--oneline", "-n2"]));
     assert_eq!(env.ok(&["log", "-2", "--max-count=1", "--oneline"]), env.ok(&["log", "-n1", "--oneline"]));
-    env.veyra(&["log", "--", "-2"]).assert().failure().stderr(predicate::str::contains("'-2'"));
+    assert_eq!(env.ok(&["log", "--", "-2"]), env.git(&["log", "--", "-2"])); // a path
     env.veyra(&["log", "-2x"]).assert().code(2);
     env.assert_git_clean_and_valid();
 }
@@ -489,6 +489,354 @@ fn log_stat_matches_git() {
 
     env.veyra(&["log", "--graph", "--stat"]).assert().code(2);
     env.assert_git_clean_and_valid();
+}
+
+/// Import a history with `git fast-import`, which takes any dates and parents. One commit per line:
+/// `<branch> <subject> <seconds> <parents, joined by '+'> <changes>`. A change is `path=content`,
+/// `path+x=content` (executable), `path!` (deleted) or `Key:value` (a trailer).
+fn import_history(env: &Env, history: &str) {
+    use std::io::Write;
+    let mut stream = String::new();
+    let mut subjects = Vec::new();
+    for line in history.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let mut words = line.split_whitespace();
+        let (branch, subject) = (words.next().unwrap(), words.next().unwrap());
+        let (seconds, parents) = (words.next().unwrap().parse::<i64>().unwrap(), words.next().unwrap());
+        let (mut message, mut changes) = (format!("{subject}\n"), String::new());
+        for word in words {
+            if let Some((key, value)) = word.split_once(':') {
+                message += &format!("\n{key}: {value}\n");
+            } else if let Some(path) = word.strip_suffix('!') {
+                changes += &format!("D {path}\n");
+            } else {
+                let (path, content) = word.split_once('=').unwrap();
+                let (mode, path) = path.strip_suffix("+x").map_or(("100644", path), |path| ("100755", path));
+                changes += &format!("M {mode} inline {path}\ndata {}\n{content}\n", content.len() + 1);
+            }
+        }
+        subjects.push(subject);
+        stream += &format!("commit refs/heads/{branch}\nmark :{}\n", subjects.len());
+        stream += &format!("committer Test User <test@example.com> {} +0000\n", 1_700_000_000 + seconds);
+        stream += &format!("data {}\n{message}", message.len());
+        for (i, parent) in parents.split('+').filter(|parent| *parent != "-").enumerate() {
+            let mark = subjects.iter().position(|subject| *subject == parent).expect("a commit above") + 1;
+            stream += &format!("{} :{mark}\n", if i == 0 { "from" } else { "merge" });
+        }
+        stream += &changes;
+    }
+    let mut cmd = Command::new("git");
+    env.apply(&mut cmd);
+    cmd.current_dir(&env.repo).args(["fast-import", "--quiet"]).stdin(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stream.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "git fast-import");
+    env.git(&["reset", "-q", "--hard"]);
+}
+
+/// Several branches with merges, an unrelated history, and commits of the same second.
+fn branchy_history(env: &Env) {
+    import_history(
+        env,
+        "main   c1  100  -         a.txt=1 b.txt=1 dir/x.txt=1
+         main   c2  200  c1        a.txt=2 Intent:int-1
+         side   s1  300  c2        side.txt=1
+         main   c3  300  c2        a.txt=3 dir/x.txt=2
+         side   s2  400  s1        side.txt=2 dir/x.txt=2 Intent:int-1
+         main   m1  500  c3+s2     side.txt=2
+         main   c4  600  m1        b.txt! Intent:int-1
+         topic  t1  600  c3        dir/y.txt=1
+         topic  t2  700  t1        dir/x.txt=3 dir/y.txt+x=1
+         main   m2  800  c4+t2     dir/x.txt=4 dir/y.txt+x=1
+         main   c5  800  m2        a.txt=5 Intent:int-2
+         other  r1  150  -         z.txt=1
+         other  r2  850  r1        z.txt=2
+         side   s3  900  s2        side.txt=3
+         octo   o1  950  c5+s3+r2  side.txt=3 z.txt=2
+         empty  e1  960  c5",
+    );
+    env.git(&["tag", "-a", "v1", "-m", "v1", "main~4"]);
+}
+
+/// The commits that `veyra log <args>` shows in the directory `dir`, by subject.
+fn logged_in(env: &Env, dir: &str, args: &[&str]) -> Vec<String> {
+    let out = env.veyra(&[&["--json", "log"], args].concat()).current_dir(env.repo.join(dir)).output().unwrap();
+    assert!(out.status.success(), "veyra log {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let commits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    commits.as_array().unwrap().iter().map(|c| c["summary"].as_str().unwrap().to_owned()).collect()
+}
+
+/// Check that `veyra log <args>` shows the commits of `git log <args>`, in the same order.
+fn assert_logs_like_git_in(env: &Env, dir: &str, args: &[&str]) {
+    let git = git_in(env, &env.repo.join(dir), &[&["log", "--format=%s"], args].concat());
+    assert_eq!(logged_in(env, dir, args), git.lines().collect::<Vec<_>>(), "log {args:?} in {dir:?}");
+}
+
+/// Check that `veyra log <args>` prints what `git log <args>` prints, to the last character.
+fn assert_prints_like_git(env: &Env, args: &[&str]) {
+    let git = env.git(&[&["log", "--decorate=short"], args].concat());
+    assert_eq!(env.ok(&[&["log"], args].concat()), git, "veyra log {args:?}");
+}
+
+/// The commits of a graph by subject: the last word of a line.
+fn graph_subjects(graph: &str) -> Vec<&str> {
+    graph.lines().filter(|line| line.contains('*')).map(|line| line.split_whitespace().last().unwrap()).collect()
+}
+
+/// What a graph draws before the commits.
+fn graph_lanes(graph: &str) -> Vec<&str> {
+    graph.lines().map(|line| line.split(char::is_alphanumeric).next().unwrap()).collect()
+}
+
+/// Check that `veyra log --graph <args>` shows the commits of `git log --graph <args>`, in the same order.
+fn assert_graph_like_git(env: &Env, args: &[&str]) {
+    let args = [&["--graph"], args].concat();
+    let git = env.git(&[&["log", "--format=%s"], &args[..]].concat());
+    let graph = env.ok(&[&["log"], &args[..]].concat());
+    assert_eq!(graph_subjects(&graph), graph_subjects(&git), "log {args:?}\n{graph}\n{git}");
+    assert_eq!(logged_in(env, "", &args), graph_subjects(&git), "--json log {args:?}");
+}
+
+#[test]
+fn log_ranges_match_git() {
+    require_git!();
+    let env = Env::new();
+    branchy_history(&env);
+    for args in [
+        &["side..main"][..],
+        &["main..side"],
+        &["..side"],
+        &["side.."],
+        &["HEAD~2..HEAD"],
+        &["HEAD~2.."],
+        &["@~1..@"],
+        &["v1..topic"], // an annotated tag
+        &["other..main"],
+        &["main..main"],
+        &["side...main"],
+        &["main...side"],
+        &["octo...topic"],
+        &["main...other"],
+        &["HEAD~1..."],
+        &["...side"],
+        &["..."],
+        &["^HEAD~2", "HEAD"],
+        &["HEAD", "^side"],
+        &["octo", "^main", "^side"],
+        &["^HEAD~2"], // no commits: HEAD is only the default if there are no revisions at all
+        &["main", "side"],
+        &["side", "main"],
+        &["topic", "main~2", "side"],
+        &["main..side", "side..main"],
+        &["HEAD~1..main", "other"],
+        &["octo^@"],
+        &["octo^!"],
+        &["octo^-"],
+        &["octo^-2"],
+        &["^HEAD~1^@", "HEAD"],
+        &["^octo^-3", "octo"],
+    ] {
+        assert_logs_like_git_in(&env, "", args);
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn log_options_apply_to_ranges() {
+    require_git!();
+    let env = Env::new();
+    branchy_history(&env);
+    for revisions in [&["side..main"][..], &["topic...side"], &["^HEAD~3", "HEAD", "side"], &["--all", "^main~1"]] {
+        for options in [&[][..], &["--oneline", "-n", "2"], &["--stat"]] {
+            assert_prints_like_git(&env, &[options, revisions].concat());
+        }
+        for options in [&[][..], &["-n", "3"]] {
+            assert_graph_like_git(&env, &[options, revisions].concat());
+        }
+        // Git finds a trailer as a line of the message.
+        for options in [&[][..], &["-n", "1"], &["--graph", "-n", "2"]] {
+            let args = [&["--trailer", "Intent=int-1"], options, revisions].concat();
+            let git = env.git(&[&["log", "--format=%s", "--grep=^Intent: int-1$"], options, revisions].concat());
+            let git: Vec<&str> = git.lines().map(|line| line.trim_start_matches(['*', '|', ' '])).collect();
+            assert_eq!(logged_in(&env, "", &args), git, "--json log {args:?}");
+            if options.contains(&"--graph") {
+                assert_eq!(graph_subjects(&env.ok(&[&["log"], &args[..]].concat())), git, "log {args:?}");
+            }
+        }
+    }
+    // A graph has no lines to the commits that a range leaves out.
+    let graph = env.ok(&["log", "--graph", "side..main~2", "other"]);
+    assert_eq!(graph_subjects(&graph), ["r2", "r1", "c4", "m1", "c3"], "{graph}");
+    assert_eq!(graph_lanes(&graph), ["* "; 5], "{graph}");
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn log_paths_match_git() {
+    require_git!();
+    let env = Env::new();
+    branchy_history(&env);
+    for revisions in [
+        &[][..],
+        &["octo"],
+        &["--all"],
+        &["side..main"],
+        &["topic..main"], // main's merge of side is like the excluded c3, which must not hide side
+        &["main..side"],
+        &["topic...side"],
+        &["octo", "^topic", "^side"],
+    ] {
+        for paths in [&["a.txt"][..], &["side.txt"], &["dir"], &["dir/x.txt"], &["dir/y.txt", "z.txt"], &["*.txt"]] {
+            assert_logs_like_git_in(&env, "", &[revisions, &["--"], paths].concat());
+        }
+    }
+    for args in [
+        &["--", "gone.txt"][..],
+        &["--", "b.txt"],      // deleted on main
+        &["empty", "--", "."], // all paths, but not the empty commit
+        &["topic", "--", "dir/?.txt"],
+        &["octo^!", "--", "side.txt"],
+    ] {
+        assert_logs_like_git_in(&env, "", args);
+    }
+    for args in [
+        &["-n", "2", "main", "--", "dir"][..],
+        &["--oneline", "octo", "--", "side.txt", "a.txt"],
+        &["--stat", "octo", "--", "dir", "b.txt"], // no stat for the other files
+    ] {
+        assert_prints_like_git(&env, args);
+    }
+    for args in [
+        &["octo", "--", "dir"][..],
+        &["--all", "--", "a.txt", "side.txt"],
+        &["-n", "2", "topic..octo", "--", "dir/x.txt", "side.txt"],
+    ] {
+        assert_graph_like_git(&env, args);
+    }
+    // The lines of a graph go past the commits that don't change the paths.
+    let graph = env.ok(&["log", "--graph", "main", "--", "side.txt", "a.txt"]);
+    assert_eq!(graph_subjects(&graph), ["c5", "m1", "s2", "s1", "c3", "c2", "c1"], "{graph}");
+    assert_eq!(graph_lanes(&graph), ["* ", "* ", "|\\", "| * ", "| * ", "* | ", "|/", "* ", "* "], "{graph}");
+    // Paths are relative to the current directory.
+    for args in [&["--", "x.txt"][..], &["main", "--", "../a.txt"], &["--", "."], &["--", "a.txt"]] {
+        assert_logs_like_git_in(&env, "dir", args);
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn log_symmetric_differences_match_git() {
+    require_git!();
+    let env = Env::new();
+    import_history(
+        &env,
+        "main   c1  100  -        a.txt=1
+         main   c2  200  c1       a.txt=2
+         main   c3  300  c2       b.txt=1
+         main   c4  400  c3       b.txt=2
+         side   s1  500  c1       a.txt=3
+         side   m1  600  c1+s1
+         side   m2  700  m1+c3
+         left   l1  800  c4       b.txt=3
+         right  r1  800  c4       a.txt=4
+         left   l2  900  l1+r1    a.txt=4
+         right  r2  900  r1+l1    a.txt=5",
+    );
+    for args in [
+        &["left...right"][..], // two merge bases, l1 and r1
+        &["left...right", "--", "a.txt"],
+        &["left...right", "side"],
+        // m1 has the a.txt of c1. That is before the merge base c3, so it must not hide that s1 changed it.
+        &["side...main", "--", "a.txt"],
+        &["main...side", "--", "a.txt", "b.txt"],
+        &["side", "^main", "--", "a.txt"], // without a merge base to look for, Git goes on with c1 only
+    ] {
+        assert_logs_like_git_in(&env, "", args);
+    }
+    env.assert_git_clean_and_valid();
+}
+
+#[test]
+fn log_takes_paths_without_dashes() {
+    require_git!();
+    let env = Env::new();
+    branchy_history(&env);
+    for (dir, args) in [
+        ("", &["a.txt"][..]),
+        ("", &["main~1", "dir"]),
+        ("", &["side..main", "a.txt", "dir/x.txt"]),
+        ("", &["octo", "*.txt"]),
+        ("dir", &["x.txt"]),
+        ("dir", &[".."]),
+    ] {
+        assert_logs_like_git_in(&env, dir, args);
+    }
+    for (args, message) in [
+        (&["nosuch.txt"][..], "unknown revision 'nosuch.txt'"),
+        (&["main", "nosuch.txt"], "unknown revision 'nosuch.txt'"),
+        (&["a.txt", "main"], "'main' is not a path in the working tree"),
+    ] {
+        let stderr = predicate::str::contains(message).and(predicate::str::contains("`--`"));
+        env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(stderr);
+    }
+    // Git leaves files out with this. As a plain path it would select nothing, without a word.
+    let stderr = predicate::str::contains("':!a.txt' uses Git's pathspec magic, which isn't supported");
+    for args in [&["--", ".", ":!a.txt"][..], &[".", ":!a.txt"], &[":!a.txt"]] {
+        env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(stderr.clone());
+    }
+    // What is before `--` is never a path.
+    let stderr = predicate::str::contains("unknown revision 'a.txt'");
+    env.veyra(&["log", "a.txt", "--", "b.txt"]).assert().code(1).stderr(stderr);
+    // A name that is both is a revision, as it was when `log` only took revisions. (Git refuses it.)
+    env.write("side", "a file\n");
+    assert_eq!(logged_in(&env, "", &["side"]), ["s3", "s2", "s1", "c2", "c1"]);
+}
+
+#[test]
+fn log_without_commits() {
+    require_git!();
+    let env = Env::new();
+    env.write("a.txt", "a\n");
+    for args in [&[][..], &["a.txt"], &["--", "a.txt"]] {
+        let stderr = predicate::str::contains("your current branch 'main' does not have any commits yet");
+        env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(stderr);
+    }
+    assert_eq!(env.ok(&["log", "--all"]), env.git(&["log", "--all"]));
+}
+
+#[test]
+fn log_names_the_part_of_a_range_that_is_unknown() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a.txt", "a\n", "c1");
+    env.commit_file("a.txt", "b\n", "c2");
+    for (args, message) in [
+        (&["nope"][..], "unknown revision 'nope'"),
+        (&["nope..HEAD"], "unknown revision 'nope'"),
+        (&["HEAD..nope"], "unknown revision 'nope'"),
+        (&["HEAD~1...nope"], "unknown revision 'nope'"),
+        (&["^nope", "HEAD"], "unknown revision 'nope'"),
+        (&["HEAD~7.."], "unknown revision 'HEAD~7'"),
+        (&["nope^!"], "unknown revision 'nope'"),
+        (&["HEAD^-2"], "'HEAD' has no parent 2"),
+        (&["HEAD:a.txt"], "'HEAD:a.txt' does not point to a commit"),
+    ] {
+        env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(predicate::str::contains(message));
+    }
+    // Where a single revision is needed, a range is not an unknown one.
+    for range in ["HEAD~1..HEAD", "HEAD~1...HEAD", "^HEAD"] {
+        let message = format!("'{range}' is a range of commits, but a single revision is needed here");
+        env.veyra(&["show", range]).assert().code(1).stderr(predicate::str::contains(message));
+    }
+}
+
+#[test]
+fn shortlog_ranges_match_git() {
+    require_git!();
+    let env = Env::new();
+    branchy_history(&env);
+    for range in ["side..main", "..side", "side..", "side...main", "octo^!", "octo^-", "octo", "v1..octo"] {
+        assert_eq!(env.ok(&["shortlog", range]), env.git(&["shortlog", range]), "shortlog {range}");
+    }
 }
 
 #[test]
@@ -2872,6 +3220,15 @@ fn shallow_clones_and_unshallow() {
     let mut log = env.veyra(&["log", "--oneline"]);
     let log = String::from_utf8_lossy(&log.current_dir(&dest).output().unwrap().stdout).to_string();
     assert_eq!(log.lines().count(), 2, "{log}");
+    // The parent of the oldest commit is missing, so that is like a root commit.
+    let dir = dest.to_str().unwrap();
+    for args in [&["--", "app"][..], &["HEAD~1..", "--", "app"], &["HEAD^!"], &["HEAD~1^@"]] {
+        assert_logs_like_git_in(&env, dir, args);
+    }
+    let stat =
+        env.veyra(&["--json", "log", "--stat"]).current_dir(&dest).assert().success().get_output().stdout.clone();
+    let stat: serde_json::Value = serde_json::from_slice(&stat).unwrap();
+    assert_eq!((&stat[1]["stat"]["files_changed"], &stat[1]["parents"]), (&2.into(), &serde_json::json!([])), "{stat}");
     git_in(&env, &dest, &["fsck", "--no-dangling"]);
 
     let mut unshallow = env.veyra(&["fetch", "--unshallow"]);
@@ -2911,6 +3268,13 @@ fn partial_clones_fetch_missing_objects_on_demand() {
     assert_eq!(std::fs::read_to_string(dest.join("docs/guide.txt")).unwrap(), "docs 5\n");
     git_in(&env, &dest, &["fsck", "--no-dangling"]);
     assert_eq!(git_in(&env, &dest, &["status", "--porcelain"]), "");
+
+    // Which commits change a path: that needs the trees, which this filter leaves out.
+    let dest = env.home.join("treeless");
+    env.ok(&["clone", "--filter=tree:0", &url, dest.to_str().unwrap()]);
+    assert!(!has_object_locally(&env, &dest, "HEAD~2^{tree}"));
+    assert_eq!(logged_in(&env, dest.to_str().unwrap(), &["--", "docs"]), ["c5", "c4", "c3", "c2", "c1"]);
+    assert_eq!(logged_in(&env, dest.to_str().unwrap(), &["HEAD~2..", "--", "app/main.txt"]), ["c4"]);
 }
 
 #[test]

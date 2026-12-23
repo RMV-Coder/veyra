@@ -137,9 +137,26 @@ impl PathArg {
     pub fn is_wildcard(&self) -> bool {
         self.wildcard.is_some()
     }
+
+    /// Does this select `path` and also everything that could be below it?
+    fn covers(&self, path: &BStr) -> bool {
+        flat::path_is_within(path, self.path.as_ref())
+            || self.wildcard.as_ref().is_some_and(|w| w.pattern.ends_with(b"*")) && self.matches(path)
+    }
+
+    /// Could this select something below the directory `dir` (which ends with a slash)?
+    fn reaches_into(&self, dir: &BStr) -> bool {
+        self.path.starts_with(dir.as_bytes())
+            || self.wildcard.as_ref().is_some_and(|w| {
+                // Everything that it matches starts with the part before the first wildcard.
+                let start = w.dir.iter().chain(w.pattern.iter().take_while(|c| !b"*?[".contains(c)));
+                dir.iter().zip(start).all(|(a, b)| a == b)
+            })
+    }
 }
 
-fn has_wildcards(text: &str) -> bool {
+/// Does `text` have wildcard characters?
+pub fn has_wildcards(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
 
@@ -186,6 +203,17 @@ impl Pathspec {
 
     pub fn matches(&self, path: &BStr) -> bool {
         self.all || self.args.iter().any(|a| a.matches(path))
+    }
+
+    /// Does this select `path` and also everything that could be below it? (It can be that it does,
+    /// although this says no.)
+    pub fn covers(&self, path: &BStr) -> bool {
+        self.all || self.args.iter().any(|a| a.covers(path))
+    }
+
+    /// Could this select something below the directory `dir` (which ends with a slash)?
+    pub fn reaches_into(&self, dir: &BStr) -> bool {
+        self.all || self.args.iter().any(|a| a.reaches_into(dir))
     }
 }
 

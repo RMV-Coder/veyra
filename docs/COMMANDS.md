@@ -54,13 +54,15 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
 | `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | `-N` (e.g. `-2`), `-n N` and `--max-count=N` are equivalent. Last count wins. Decorations. `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
-| `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's |
+| `git log A..B` / `A...B` / `^A B` / `A^!` | `veyra log A..B` … | ✅ | Every range of `git log`, several at once and with all options: `A..B` (in B but not in A), `A..`, `..B`, `A...B` (in only one of them), `^A` (not in A), `A^!` (only A), `A^@` (its parents), `A^-<n>` |
+| `git log [revs] -- <paths>` | `veyra log [revs] -- <paths>` | ✅ | The commits that change these files or directories, with Git's default history simplification. Wildcards work as in Git; `:(…)`, `:!` and `:/` aren't supported. `--` is optional before paths that exist. With `--stat`, only files in the paths are listed. |
+| `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's; works with ranges, paths, `-n` and `--trailer` |
 | `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
 | `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | `--stat` uses the same layout as `log --stat` |
 | `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
-| `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json` |
+| `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json`. One range, written as for `log` |
 | `git describe [--tags] [--long] [--always] [--dirty]` | `veyra describe` | ✅ | Same names as `git describe` |
 | `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [rev] [-- paths]` | `veyra grep` | ✅ | `--name-only` is `-l`, as in Git. Rust regex syntax; exits 1 when nothing matches, like Git |
 | `git bisect start/good/bad/skip/run/log/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. |

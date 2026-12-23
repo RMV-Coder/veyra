@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::history::{BisectStep, DescribeOptions, GrepSource};
+use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::patches::ApplyTo;
 use veyra_core::{ByteSlice, ObjectId, Repo};
 
@@ -15,16 +16,11 @@ use super::{journal, pathspec, plural};
 use crate::cli::{BisectCommand, BundleCommand, GrepArgs, NotesCommand, ReleaseCommand};
 use crate::{Ctx, Reported, ui};
 
-/// `A..B` → (B, [A]); `A` → (HEAD, [A]); none → (HEAD, []).
-fn range(repo: &Repo, spec: Option<&str>) -> Result<(ObjectId, Vec<ObjectId>)> {
+/// The commits of a revision or a range, or those of HEAD.
+fn revisions(repo: &Repo, spec: Option<&str>) -> Result<Revisions> {
     match spec {
-        Some(s) if s.contains("..") => {
-            let (a, b) = s.split_once("..").expect("checked");
-            let tip = repo.rev_parse_commit(if b.is_empty() { "HEAD" } else { b })?;
-            Ok((tip, vec![repo.rev_parse_commit(a)?]))
-        }
-        Some(s) => Ok((repo.rev_parse_commit(s)?, Vec::new())),
-        None => Ok((repo.head_commit_id()?.context("HEAD is unborn")?, Vec::new())),
+        Some(spec) => repo.revisions(spec),
+        None => Ok(Revisions { tips: vec![repo.head_commit_id()?.context("HEAD is unborn")?], ..Default::default() }),
     }
 }
 
@@ -43,8 +39,7 @@ fn read_input(path: &str) -> Result<String> {
 
 pub fn shortlog(ctx: &Ctx, spec: Option<String>, summary: bool, numbered: bool, email: bool) -> Result<()> {
     let repo = ctx.repo()?;
-    let (tip, hidden) = range(&repo, spec.as_deref())?;
-    let mut groups = repo.shortlog(tip, &hidden)?;
+    let mut groups = repo.shortlog(revisions(&repo, spec.as_deref())?)?;
     if !numbered {
         groups.sort_by_key(|a| a.0.to_lowercase());
     }
@@ -282,10 +277,12 @@ pub fn release(ctx: &Ctx, command: ReleaseCommand) -> Result<()> {
     match command {
         ReleaseCommand::Notes { range: spec, title } => {
             let (tip, base) = match spec.as_deref() {
-                Some(_) => {
-                    let (t, h) = range(&repo, spec.as_deref())?;
-                    (t, h.first().copied())
-                }
+                Some(spec) => match repo.revisions(spec)? {
+                    Revisions { tips, hidden, .. } if tips.len() == 1 && hidden.len() < 2 => {
+                        (tips[0], hidden.first().copied())
+                    }
+                    _ => bail!("'{spec}' has more than one start or end\n  hint: use a range like v1.0..v1.1"),
+                },
                 None => {
                     let head = repo.head_commit_id()?.context("HEAD is unborn")?;
                     (head, repo.previous_tag(head)?.map(|(_, id)| id))
@@ -457,14 +454,14 @@ pub fn notes(ctx: &Ctx, command: Option<NotesCommand>, notes_ref: Option<String>
 
 pub fn format_patch(ctx: &Ctx, spec: &str, dir: Option<std::path::PathBuf>, stdout: bool) -> Result<()> {
     let repo = ctx.repo()?;
-    let (tip, hidden) = if spec.contains("..") {
-        range(&repo, Some(spec))?
+    let revisions = if spec.contains("..") {
+        repo.revisions(spec)?
     } else {
         // `format-patch <base>`: everything since base, like git.
-        (repo.head_commit_id()?.context("HEAD is unborn")?, vec![repo.rev_parse_commit(spec)?])
+        Revisions { hidden: vec![repo.rev_parse_commit(spec)?], ..revisions(&repo, None)? }
     };
-    let mut commits: Vec<ObjectId> =
-        repo.git().rev_walk([tip]).with_hidden(hidden).all()?.map(|i| i.map(|i| i.id)).collect::<Result<_, _>>()?;
+    let entries = repo.log_query(&LogQuery { revisions, ..Default::default() })?;
+    let mut commits: Vec<ObjectId> = entries.into_iter().map(|entry| entry.id).collect();
     commits.retain(|c| repo.commit_info(*c).is_ok_and(|i| i.parents.len() <= 1));
     commits.reverse();
     if commits.is_empty() {

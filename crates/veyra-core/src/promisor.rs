@@ -245,6 +245,15 @@ impl Repo {
         Ok(fetched)
     }
 
+    /// Read a tree. A partial clone with a tree filter fetches it when it is first needed.
+    pub fn read_tree(&self, id: ObjectId) -> Result<gix::Tree<'_>> {
+        let tree = match self.git.find_tree(id) {
+            Err(_) if self.is_partial() && self.ensure_trees(id)? > 0 => self.git.find_tree(id),
+            tree => tree,
+        };
+        tree.with_context(|| format!("could not read tree {id}"))
+    }
+
     /// Make sure the blobs of `tree` (only under `paths`, if given) are present.
     pub fn ensure_tree_blobs(&self, flat: &FlatTree, sparse: Option<&crate::sparse::Sparse>) -> Result<usize> {
         if !self.is_partial() {

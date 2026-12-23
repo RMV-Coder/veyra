@@ -201,8 +201,11 @@ impl Repo {
 
     /// Resolve any revision spec (`HEAD~2`, `main`, `v1.0^{tree}`, abbreviated ids…) to an object id.
     pub fn rev_parse(&self, spec: &str) -> Result<ObjectId> {
-        let id = self.git.rev_parse_single(spec).map_err(|err| anyhow!("unknown revision '{spec}': {err}"))?;
-        Ok(id.detach())
+        let found = self.git.rev_parse(spec).map_err(|err| anyhow!("unknown revision '{spec}': {err}"))?;
+        match found.single() {
+            Some(id) => Ok(id.detach()),
+            None => bail!("'{spec}' is a range of commits, but a single revision is needed here"),
+        }
     }
 
     /// Resolve a revision spec and peel it to a commit.

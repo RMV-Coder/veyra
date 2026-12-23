@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Repo;
 use crate::checkout::SwitchTarget;
+use crate::log::{LogQuery, Revisions};
 
 /// How `describe` names a commit.
 #[derive(Debug, Clone, Default)]
@@ -65,12 +66,11 @@ impl Repo {
         })
     }
 
-    /// Commits per author in `tip` minus `hidden`: `(author "Name <email>", subjects)`, most first.
-    pub fn shortlog(&self, tip: ObjectId, hidden: &[ObjectId]) -> Result<Vec<(String, Vec<String>)>> {
+    /// The commits of `revisions` per author: `(author "Name <email>", subjects)`, most first.
+    pub fn shortlog(&self, revisions: Revisions) -> Result<Vec<(String, Vec<String>)>> {
         let mut by_author: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let walk = self.git.rev_walk([tip]).with_hidden(hidden.iter().copied()).all()?;
-        for info in walk {
-            let c = self.commit_info(info?.id)?;
+        for entry in self.log_query(&LogQuery { revisions, ..Default::default() })? {
+            let c = self.commit_info(entry.id)?;
             by_author
                 .entry(format!("{} <{}>", c.author_name, c.author_email))
                 .or_default()

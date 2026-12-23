@@ -292,27 +292,6 @@ impl Repo {
         })
     }
 
-    /// Walk history from `tips` (newest first by commit time). `limit` caps the count.
-    pub fn log(&self, tips: &[ObjectId], limit: Option<usize>) -> Result<Vec<CommitInfo>> {
-        if tips.is_empty() {
-            return Ok(Vec::new());
-        }
-        let walk = self
-            .git
-            .rev_walk(tips.iter().copied())
-            .sorting(gix::revision::walk::Sorting::ByCommitTime(Default::default()))
-            .all()?;
-        let mut out = Vec::new();
-        for info in walk {
-            if limit.is_some_and(|l| out.len() >= l) {
-                break;
-            }
-            let info = info.map_err(|e| anyhow!("history traversal failed: {e}"))?;
-            out.push(self.commit_info(info.id)?);
-        }
-        Ok(out)
-    }
-
     /// The current branch name for messages, e.g. `main` or `HEAD (detached)`.
     pub fn head_label(&self) -> Result<String> {
         Ok(match self.head_state()? {

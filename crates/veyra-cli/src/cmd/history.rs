@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use serde_json::json;
+use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
-use veyra_core::worktree::SnapshotOptions;
+use veyra_core::log::{LogQuery, Revisions};
+use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards};
 use veyra_core::{FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
@@ -41,47 +43,80 @@ fn decorations(repo: &Repo) -> Result<BTreeMap<ObjectId, Vec<String>>> {
     Ok(out)
 }
 
+/// The revisions of `log`, if there are any, and the paths. Without `--`, the paths start with the first
+/// argument that isn't a revision, and they have to exist, as in Git.
+fn log_arguments(ctx: &Ctx, repo: &Repo, args: &LogArgs) -> Result<(Option<Revisions>, Vec<String>)> {
+    let mut revisions: Option<Revisions> = None;
+    for (i, arg) in args.revisions.iter().enumerate() {
+        let err = match repo.revisions(arg) {
+            Ok(found) => {
+                revisions.get_or_insert_default().extend(found);
+                continue;
+            }
+            Err(err) if !args.paths.is_empty() => return Err(err),
+            Err(err) => err,
+        };
+        let paths = &args.revisions[i..];
+        let exists = |path: &str| {
+            let has_magic = [":(", ":!", ":^"].iter().any(|magic| path.starts_with(magic));
+            has_magic || has_wildcards(path) || ctx.cwd.join(path).symlink_metadata().is_ok()
+        };
+        return match paths.iter().find(|path| !exists(path)) {
+            None => Ok((revisions, paths.to_vec())),
+            Some(path) if path == arg => {
+                bail!("{err}\n  hint: put `--` before a path that isn't in the working tree")
+            }
+            Some(path) => bail!("'{path}' is not a path in the working tree\n  hint: put `--` before the paths"),
+        };
+    }
+    Ok((revisions, args.paths.clone()))
+}
+
 pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
     let repo = ctx.repo()?;
     maybe_auto_checkpoint(ctx, &repo);
-    let mut tips = Vec::new();
+    let (given, paths) = log_arguments(ctx, &repo, &args)?;
+    let mut revisions = Revisions::default();
     if args.all {
         for (_, id) in repo.all_refs()? {
-            if let Ok(c) = repo.peel_to_commit(id) {
-                tips.push(c);
-            }
+            revisions.tips.extend(repo.peel_to_commit(id));
         }
-        if let Some(h) = repo.head_commit_id()? {
-            tips.push(h);
-        }
+        revisions.tips.extend(repo.head_commit_id()?);
     }
-    for rev in &args.revisions {
-        tips.push(repo.rev_parse_commit(rev)?);
-    }
-    if tips.is_empty() {
+    if let Some(given) = given {
+        revisions.extend(given);
+    } else if !args.all {
         match repo.head_commit_id()? {
-            Some(h) => tips.push(h),
+            Some(h) => revisions.tips.push(h),
             None => bail!("your current branch '{}' does not have any commits yet", repo.head_label()?),
         }
     }
-    tips.sort();
-    tips.dedup();
-    let trailer_filter = args.trailer.as_deref().map(|t| match t.split_once('=') {
-        Some((k, v)) => (k.trim().to_owned(), Some(v.trim().to_owned())),
-        None => (t.trim().to_owned(), None),
+    if let Some(path) = paths.iter().find(|path| path.starts_with(':')) {
+        bail!("'{path}' uses Git's pathspec magic, which isn't supported\n  hint: a file of that name is `./{path}`");
+    }
+    let paths = if paths.is_empty() { None } else { Some(pathspec(ctx, &repo, &paths)?) };
+    let trailer = args.trailer.as_deref().map(|t| match t.split_once('=') {
+        Some((k, v)) => (k.trim(), Some(v.trim())),
+        None => (t.trim(), None),
     });
-    let limit = if trailer_filter.is_some() { None } else { args.max_count };
-    let mut commits = repo.log(&tips, limit)?;
-    if let Some((key, value)) = &trailer_filter {
-        commits.retain(|c| {
+    let has_trailer = |c: &CommitInfo| {
+        trailer.is_none_or(|(key, value)| {
             veyra_core::commit::parse_trailers(&c.message)
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(key) && value.as_ref().is_none_or(|want| v == want))
-        });
-        if let Some(n) = args.max_count {
-            commits.truncate(n);
-        }
-    }
+                .any(|(k, v)| k.eq_ignore_ascii_case(key) && value.is_none_or(|want| v == want))
+        })
+    };
+    let entries = repo.log_query(&LogQuery {
+        revisions,
+        paths: paths.as_ref(),
+        filter: trailer.is_some().then_some(&has_trailer),
+        limit: args.max_count,
+        topological: args.graph,
+    })?;
+    let mut commits = entries.iter().map(|entry| repo.commit_info(entry.id)).collect::<Result<Vec<_>>>()?;
+    // In a shallow clone, the last commits are like root commits: their parents are missing.
+    let last = repo.shallow_boundary()?;
+    commits.iter_mut().filter(|c| last.contains(&c.id)).for_each(|c| c.parents.clear());
 
     if ctx.json {
         let mut items = Vec::with_capacity(commits.len());
@@ -96,7 +131,7 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
                 "trailers": veyra_core::commit::parse_trailers(&c.message).into_iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
             });
             if args.stat {
-                item["stat"] = match commit_stat(&repo, c)? {
+                item["stat"] = match commit_stat(&repo, c, paths.as_ref())? {
                     None => serde_json::Value::Null,
                     Some(files) => json!({
                         "files_changed": files.len(),
@@ -118,9 +153,8 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
     }
 
     if args.graph {
-        let commits = repo.topo_log(&tips, args.max_count)?;
         let decor = decorations(&repo)?;
-        for row in veyra_core::annotate::render_graph(&commits) {
+        for row in veyra_core::annotate::render_graph(&entries) {
             match row {
                 veyra_core::annotate::GraphRow::Edge(edge) => anstream::println!("{}", ui::red(&edge)),
                 veyra_core::annotate::GraphRow::Commit { prefix, index } => {
@@ -151,7 +185,10 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
         }
     };
     for (i, c) in commits.iter().enumerate() {
-        let stat = if args.stat { commit_stat(&repo, c)?.filter(|files| !files.is_empty()) } else { None };
+        let stat = match args.stat {
+            true => commit_stat(&repo, c, paths.as_ref())?.filter(|files| !files.is_empty()),
+            false => None,
+        };
         if args.oneline {
             anstream::println!("{}{} {}", ui::yellow(&veyra_core::short(&c.id)), ui::yellow(&deco(&c.id)), c.summary());
             if let Some(files) = &stat {
@@ -235,8 +272,8 @@ fn print_stat(files: &[StatFile]) {
 }
 
 /// The diffstat of a commit against its first parent (the empty tree for a root commit), as
-/// plain `git log --stat` shows it: `None` for merge commits.
-fn commit_stat(repo: &Repo, c: &veyra_core::commit::CommitInfo) -> Result<Option<Vec<StatFile>>> {
+/// plain `git log --stat` shows it: only for `paths`, if there are any, and `None` for merge commits.
+fn commit_stat(repo: &Repo, c: &CommitInfo, paths: Option<&Pathspec>) -> Result<Option<Vec<StatFile>>> {
     if c.parents.len() > 1 {
         return Ok(None);
     }
@@ -244,7 +281,8 @@ fn commit_stat(repo: &Repo, c: &veyra_core::commit::CommitInfo) -> Result<Option
         Some(p) => repo.flat_from_commit(*p)?,
         None => FlatTree::new(),
     };
-    let changes = flat::diff(&parent, &repo.flat_from_tree(c.tree)?);
+    let mut changes = flat::diff(&parent, &repo.flat_from_tree(c.tree)?);
+    changes.retain(|change| paths.is_none_or(|paths| paths.matches(change.path.as_ref())));
     let diffs = repo.diff_changes(&changes, NewSide::Objects, 0)?;
     Ok(Some(stat_files(repo, &diffs)))
 }

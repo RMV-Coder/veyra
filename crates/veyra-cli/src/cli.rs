@@ -457,7 +457,7 @@ pub enum Command {
     },
     /// Summarize history by author (`git shortlog`).
     Shortlog {
-        /// Revision or range (default: HEAD).
+        /// Revision (default: HEAD) or range, such as A..B.
         range: Option<String>,
         /// Only counts.
         #[arg(short = 's', long)]
@@ -942,7 +942,8 @@ pub enum AiCommand {
 
 #[derive(Args, Debug)]
 pub struct LogArgs {
-    /// Revisions to start from (default: HEAD).
+    /// Revisions to start from (default: HEAD), or ranges: A..B (in B but not in A), A...B (in only one
+    /// of them), ^A (not in A), A^! (only A).
     pub revisions: Vec<String>,
     #[arg(long)]
     pub oneline: bool,
@@ -961,6 +962,9 @@ pub struct LogArgs {
     /// Show only commits with this trailer, e.g. --trailer Intent=int-8a92c1.
     #[arg(long, value_name = "key=value")]
     pub trailer: Option<String>,
+    /// Show only commits that change these files or directories.
+    #[arg(last = true)]
+    pub paths: Vec<String>,
 }
 
 #[derive(Args, Debug)]

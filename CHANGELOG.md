@@ -3,6 +3,23 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.29
+
+- **Fixed: `log` refused ranges.** `veyra log A..B` failed with "unknown revision". It now takes what `git log` takes, also
+  several at once and together with all other options: `A..B`, `A..`, `..B`, `A...B`, `^A B`, `A^!` (only A), `A^@` (its
+  parents) and `A^-<n>`. It shows the same commits as Git, in the same order. `shortlog`, `format-patch` and
+  `release notes` take the same ranges. Before, they only knew `A..B` and `A..`.
+- **Fixed:** `log -- <paths>` took the paths for revisions. It now shows the commits that change these files or directories
+  (wildcards work too). Like Git, it leaves out side branches of which nothing is left: if a merge has the same
+  content as one of its parents, it goes on with that one. Paths that exist don't need the `--`. With `--stat`, only the
+  files in the paths are listed.
+- **Fixed:** `log` and `shortlog` sort commits of the same second like Git.
+- **Fixed:** `log --graph` is closer to Git's: the commits of a branch stay together, `-n` keeps the first commits of the
+  graph instead of the newest ones, and `--trailer` is no longer ignored. Where a branch ends in the middle, the lanes
+  to the right of it move over.
+- **Fixed:** `log --stat` failed at the oldest commit of a shallow clone.
+- **Fixed:** commands that take a single revision, like `show`, say so when they get a range, instead of "unknown revision".
+
 ## 1.3.28
 
 - **Fixed: a merge commit could delete files that were in conflict, without a warning.** During a merge with

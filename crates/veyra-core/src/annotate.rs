@@ -1,6 +1,6 @@
 //! History views: `blame`, `log --graph`, and `clean`.
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 use gix::ObjectId;
@@ -8,6 +8,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 
 use crate::Repo;
 use crate::commit::CommitInfo;
+use crate::log::LogEntry;
 
 /// One line of `blame` output.
 #[derive(Debug, Clone)]
@@ -66,38 +67,6 @@ impl Repo {
         Ok(out)
     }
 
-    /// Commits reachable from `tips` in topological order (children before parents, newer first
-    /// among siblings), like `git log --graph`. At most `limit` commits are considered.
-    pub fn topo_log(&self, tips: &[ObjectId], limit: Option<usize>) -> Result<Vec<CommitInfo>> {
-        let commits = self.log(tips, limit)?;
-        let ids: HashSet<ObjectId> = commits.iter().map(|c| c.id).collect();
-        let mut children: HashMap<ObjectId, usize> = HashMap::new();
-        for c in &commits {
-            for p in &c.parents {
-                if ids.contains(p) {
-                    *children.entry(*p).or_default() += 1;
-                }
-            }
-        }
-        let by_id: HashMap<ObjectId, &CommitInfo> = commits.iter().map(|c| (c.id, c)).collect();
-        let mut ready: BinaryHeap<(i64, ObjectId)> =
-            commits.iter().filter(|c| !children.contains_key(&c.id)).map(|c| (c.committer_time, c.id)).collect();
-        let mut out = Vec::with_capacity(commits.len());
-        while let Some((_, id)) = ready.pop() {
-            let c = by_id[&id];
-            out.push(c.clone());
-            for p in &c.parents {
-                if let Some(n) = children.get_mut(p) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.push((by_id[p].committer_time, *p));
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Remove untracked (non-ignored) files. Without `dirs`, files inside wholly untracked
     /// directories are left alone, like `git clean` without `-d`. Returns the removed paths.
     pub fn clean(&self, paths: &crate::worktree::Pathspec, dirs: bool, dry_run: bool) -> Result<Vec<BString>> {
@@ -135,93 +104,37 @@ impl Repo {
 }
 
 /// Render `git log --graph`-style lanes for commits already in topological order.
-pub fn render_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
+pub fn render_graph(commits: &[LogEntry]) -> Vec<GraphRow> {
+    let edge = |row: String| GraphRow::Edge(row.trim_end().to_owned());
     let mut rows = Vec::new();
-    let mut lanes: Vec<Option<ObjectId>> = Vec::new();
-    let cell = |c: &str| format!("{c} ");
+    // The commits that the lanes lead to.
+    let mut lanes: Vec<ObjectId> = Vec::new();
     for (index, commit) in commits.iter().enumerate() {
-        let col = match lanes.iter().position(|l| *l == Some(commit.id)) {
-            Some(i) => i,
-            None => match lanes.iter().position(Option::is_none) {
-                Some(free) => {
-                    lanes[free] = Some(commit.id);
-                    free
-                }
-                None => {
-                    lanes.push(Some(commit.id));
-                    lanes.len() - 1
-                }
-            },
-        };
-        let prefix: String = lanes
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                if i == col {
-                    cell("*")
-                } else if l.is_some() {
-                    cell("|")
-                } else {
-                    cell(" ")
-                }
-            })
-            .collect();
+        let col = lanes.iter().position(|id| *id == commit.id).unwrap_or_else(|| {
+            lanes.push(commit.id);
+            lanes.len() - 1
+        });
+        let prefix = "| ".repeat(col) + "* " + &"| ".repeat(lanes.len() - col - 1);
         rows.push(GraphRow::Commit { prefix, index });
 
-        // Continue the lane with the first parent; extra parents open new lanes to the right.
-        lanes[col] = commit.parents.first().copied();
-        let mut opened = 0;
-        for p in commit.parents.iter().skip(1) {
-            if !lanes.contains(&Some(*p)) {
-                lanes.insert(col + 1 + opened, Some(*p));
-                opened += 1;
-            }
-        }
-        if commit.parents.len() > 1 {
-            let mut edge = String::new();
-            for (i, l) in lanes.iter().enumerate() {
-                if i == col {
-                    edge.push_str(if opened > 0 { "|\\" } else { "|" });
-                } else if i > col && i <= col + opened {
-                    edge.push(if i == col + opened { ' ' } else { '\\' });
-                    edge.push(' ');
-                } else {
-                    edge.push_str(if l.is_some() { "| " } else { "  " });
-                }
-            }
-            rows.push(GraphRow::Edge(edge.trim_end().to_owned()));
+        // The lane goes on with the first parent, the others open new lanes to the right of it.
+        lanes.splice(col..=col, commit.links.iter().copied());
+        if commit.links.len() > 1 {
+            rows.push(edge("| ".repeat(col) + "|" + &"\\ ".repeat(lanes.len() - col - 1)));
+        } else if commit.links.is_empty() && col < lanes.len() {
+            // The lane ends here, and those to the right of it move over.
+            rows.push(edge("| ".repeat(col) + &" /".repeat(lanes.len() - col)));
         }
 
-        // Two lanes waiting for the same commit merge back together.
-        loop {
-            let mut merged = None;
-            'outer: for (i, a) in lanes.iter().enumerate() {
-                if a.is_none() {
-                    continue;
-                }
-                for (j, b) in lanes.iter().enumerate().skip(i + 1) {
-                    if a == b {
-                        merged = Some((i, j));
-                        break 'outer;
-                    }
-                }
+        // Two lanes waiting for the same commit merge back together. The right one crosses those between.
+        for id in &commit.links {
+            let mut waiting = (0..lanes.len()).filter(|i| lanes[*i] == *id);
+            let (Some(left), Some(right)) = (waiting.next(), waiting.next()) else { continue };
+            rows.push(edge("| ".repeat(right - 1) + "|" + &"/ ".repeat(lanes.len() - right)));
+            lanes.remove(right);
+            for i in (left + 1..right).rev() {
+                rows.push(edge("| ".repeat(i - 1) + "|/" + &"| ".repeat(lanes.len() - i)));
             }
-            let Some((i, j)) = merged else { break };
-            let mut edge = String::new();
-            for (k, l) in lanes.iter().enumerate() {
-                if k == j {
-                    edge.push_str("/ ");
-                } else if k == i || l.is_some() {
-                    edge.push_str(if k + 1 == j { "|" } else { "| " });
-                } else {
-                    edge.push_str("  ");
-                }
-            }
-            rows.push(GraphRow::Edge(edge.trim_end().to_owned()));
-            lanes.remove(j);
-        }
-        while lanes.last().is_some_and(Option::is_none) {
-            lanes.pop();
         }
     }
     rows
@@ -229,6 +142,9 @@ pub fn render_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+
     use super::*;
 
     fn id(n: u8) -> ObjectId {
@@ -237,23 +153,11 @@ mod tests {
         ObjectId::from_bytes_or_panic(&b)
     }
 
-    fn commit(n: u8, parents: &[u8]) -> CommitInfo {
-        CommitInfo {
-            id: id(n),
-            tree: id(0),
-            parents: parents.iter().map(|p| id(*p)).collect(),
-            author_name: String::new(),
-            author_email: String::new(),
-            author_time: 0,
-            author_offset: 0,
-            committer_name: String::new(),
-            committer_email: String::new(),
-            committer_time: 0,
-            message: String::new(),
-        }
+    fn commit(n: u8, links: &[u8]) -> LogEntry {
+        LogEntry { id: id(n), links: links.iter().map(|p| id(*p)).collect() }
     }
 
-    fn render(commits: &[CommitInfo]) -> String {
+    fn render(commits: &[LogEntry]) -> String {
         render_graph(commits)
             .into_iter()
             .map(|r| match r {
@@ -275,5 +179,95 @@ mod tests {
         // 4 = merge(3, 2); 3 -> 1; 2 -> 1
         let commits = vec![commit(4, &[3, 2]), commit(2, &[1]), commit(3, &[1]), commit(1, &[])];
         assert_eq!(render(&commits), "* 0\n|\\\n| * 1\n* | 2\n|/\n* 3");
+    }
+
+    #[test]
+    fn a_lane_that_ends_makes_room() {
+        // 5 = merge(2, 1); 4 -> 1. The parent of 2 isn't shown. As it isn't the child of 2, 4 has a new lane.
+        let commits = vec![commit(5, &[2, 1]), commit(2, &[]), commit(4, &[1]), commit(1, &[])];
+        assert_eq!(render(&commits), "* 0\n|\\\n* | 1\n /\n| * 2\n|/\n* 3");
+        // Without other lanes, the next one is in the same place.
+        assert_eq!(render(&[commit(2, &[]), commit(1, &[])]), "* 0\n* 1");
+    }
+
+    #[test]
+    fn a_lane_crosses_those_on_its_way() {
+        // 6 = merge(3, 2, 1); 5 -> 3
+        let commits = vec![commit(6, &[3, 2, 1]), commit(5, &[3]), commit(3, &[]), commit(2, &[]), commit(1, &[])];
+        assert_eq!(render(&commits), "* 0\n|\\ \\\n| | | * 1\n| | |/\n| |/|\n|/| |\n* | | 2\n / /\n* | 3\n /\n* 4");
+    }
+
+    /// The commits that the lines lead to that start at the commit in the row `start`.
+    fn follow(rows: &[Vec<u8>], start: usize) -> Vec<usize> {
+        let at = |row: usize, x: usize| rows.get(row).and_then(|r| r.get(x)).copied().unwrap_or(b' ');
+        let x = rows[start].iter().position(|c| *c == b'*').unwrap();
+        // Lines as the row and the position they come from, and whether they go to the left. They keep to
+        // that where they cross others.
+        let mut lines = Vec::new();
+        if x > 0 && at(start + 1, x - 1) == b'/' {
+            lines.push((start + 1, x - 2, true));
+        }
+        if b"|*".contains(&at(start + 1, x)) {
+            lines.push((start, x, false));
+        }
+        if at(start + 1, x + 1) == b'\\' {
+            lines.push((start + 1, x + 2, false));
+        }
+        let mut ends = Vec::new();
+        for (mut row, mut x, mut left) in lines {
+            loop {
+                row += 1;
+                let slash = x > 0 && at(row, x - 1) == b'/';
+                match at(row, x) {
+                    _ if slash && left => x -= 2,
+                    b'*' => break,
+                    b'|' => left = false,
+                    _ if slash => (x, left) = (x - 2, true),
+                    _ if at(row, x + 1) == b'\\' => (x, left) = (x + 2, false),
+                    _ => panic!("a line ends in row {row}"),
+                }
+            }
+            ends.push(row);
+        }
+        ends
+    }
+
+    proptest! {
+        #[test]
+        fn lines_lead_to_the_parents(links in prop::collection::vec(prop::collection::vec(any::<Index>(), 0..3), 1..12)) {
+            let count = links.len();
+            let links: Vec<Vec<usize>> = links.into_iter().enumerate().map(|(n, links)| {
+                let later = count - n - 1;
+                let mut links: Vec<usize> = links.iter().filter(|_| later > 0).map(|i| n + 1 + i.index(later)).collect();
+                links.dedup();
+                links
+            }).collect();
+            let commits: Vec<LogEntry> = links.iter().enumerate().map(|(n, links)| {
+                commit(n as u8, &links.iter().map(|n| *n as u8).collect::<Vec<_>>())
+            }).collect();
+            let mut rows = Vec::new();
+            let mut places = Vec::new();
+            for row in render_graph(&commits) {
+                rows.push(match row {
+                    GraphRow::Commit { prefix, index } => {
+                        prop_assert_eq!(index, places.len());
+                        places.push(rows.len());
+                        prefix.into_bytes()
+                    }
+                    GraphRow::Edge(edge) => edge.into_bytes(),
+                });
+            }
+            for (n, links) in links.iter().enumerate() {
+                let mut found = follow(&rows, places[n]);
+                if links.is_empty() {
+                    // Nothing leads to the next commit, even if that is right below.
+                    found.retain(|row| *row != places[n] + 1);
+                }
+                found.sort_unstable();
+                let mut expected: Vec<usize> = links.iter().map(|n| places[*n]).collect();
+                expected.sort_unstable();
+                prop_assert_eq!(found, expected, "commit {} in {:#?}", n, rows.iter().map(|r| r.to_str_lossy()).collect::<Vec<_>>());
+            }
+        }
     }
 }
