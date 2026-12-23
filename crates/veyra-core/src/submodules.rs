@@ -156,11 +156,15 @@ impl Repo {
         if dest.exists() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
             bail!("'{path}' already exists and is not empty");
         }
+        // Its content is staged, so it must not come from somewhere else. (Git refuses this too.)
+        let gitmodules = workdir.join(".gitmodules");
+        if gitmodules.is_symlink() {
+            bail!(".gitmodules is a symbolic link\n  hint: replace it with a regular file");
+        }
         let resolved = self.resolve_submodule_url(url)?;
         let sub = Repo::clone_from(&resolved, &dest)?;
         let head = sub.head_commit_id()?.context("the submodule repository has no commits")?;
 
-        let gitmodules = workdir.join(".gitmodules");
         let name = path.to_owned();
         crate::config::set_in_file(&gitmodules, &format!("submodule.{name}.path"), path)?;
         crate::config::set_in_file(&gitmodules, &format!("submodule.{name}.url"), url)?;

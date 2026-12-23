@@ -47,31 +47,25 @@ impl FileSource for TreeSource<'_> {
     }
 }
 
-/// Files in the working tree: tracked (minus deleted) plus untracked, non-ignored.
-pub(crate) struct WorktreeSource {
-    root: std::path::PathBuf,
+/// Files in the working tree: tracked (minus deleted) plus untracked, non-ignored. Like in a
+/// [`TreeSource`], links are not files, and what they lead to is not in the repository.
+pub(crate) struct WorktreeSource<'r> {
+    repo: &'r Repo,
     paths: Vec<String>,
 }
 
-impl WorktreeSource {
-    pub(crate) fn new(repo: &Repo) -> Result<Self> {
-        let changes = repo.worktree_changes()?;
-        let deleted: BTreeSet<_> = changes.deleted.iter().collect();
-        let mut paths: Vec<String> =
-            repo.flat_index()?.into_keys().filter(|p| !deleted.contains(p)).map(|p| p.to_string()).collect();
-        paths.extend(changes.untracked.iter().map(|p| p.to_string()));
-        paths.sort();
-        paths.dedup();
-        Ok(WorktreeSource { root: repo.workdir()?.to_owned(), paths })
+impl<'r> WorktreeSource<'r> {
+    pub(crate) fn new(repo: &'r Repo) -> Result<Self> {
+        Ok(WorktreeSource { repo, paths: repo.worktree_files()?.iter().map(|p| p.to_string()).collect() })
     }
 }
 
-impl FileSource for WorktreeSource {
+impl FileSource for WorktreeSource<'_> {
     fn paths(&self) -> Vec<String> {
         self.paths.clone()
     }
     fn read(&self, path: &str) -> Option<String> {
-        let full = self.root.join(path);
+        let full = self.repo.regular_file(path.as_bytes().as_bstr()).ok()??;
         if std::fs::metadata(&full).ok()?.len() > MAX_SCAN_BYTES {
             return None;
         }
@@ -81,11 +75,27 @@ impl FileSource for WorktreeSource {
 }
 
 pub(crate) fn load_policy(repo: &Repo) -> Result<Policy> {
-    let path = repo.workdir()?.join(SECRETS_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Policy::from_toml(&text),
-        Err(_) => Ok(Policy::default()),
+    match repo.read_settings(SECRETS_FILE)? {
+        Some(text) => Policy::from_toml(&text),
+        None => Ok(Policy::default()),
     }
+}
+
+/// The intents in the working tree.
+pub(crate) fn load_intents(repo: &Repo) -> Result<Vec<(std::path::PathBuf, Intent)>> {
+    let root = repo.workdir()?;
+    repo.refuse_outside(&root.join(veyra_intent::INTENTS_DIR))?;
+    for file in veyra_intent::files(root)? {
+        repo.refuse_outside(&file)?;
+    }
+    veyra_intent::load_all(root)
+}
+
+/// Write `intent` to its file in the working tree.
+pub(crate) fn save_intent(repo: &Repo, intent: &Intent) -> Result<std::path::PathBuf> {
+    let root = repo.workdir()?;
+    repo.refuse_outside(&root.join(veyra_intent::INTENTS_DIR).join(format!("{}.toml", intent.id)))?;
+    veyra_intent::save(root, intent)
 }
 
 fn scan_source(scanner: &Scanner, source: &dyn FileSource) -> Vec<Finding> {
@@ -279,9 +289,9 @@ pub fn security(ctx: &Ctx, command: SecurityCommand) -> Result<()> {
                 );
             }
             let path = repo.workdir()?.join(SECRETS_FILE);
-            let mut table: toml::Table = match std::fs::read_to_string(&path) {
-                Ok(t) => toml::from_str(&t).context("invalid .veyra/secrets.toml")?,
-                Err(_) => toml::Table::new(),
+            let mut table: toml::Table = match repo.read_settings(SECRETS_FILE)? {
+                Some(t) => toml::from_str(&t).context("invalid .veyra/secrets.toml")?,
+                None => toml::Table::new(),
             };
             let allow = table.entry("allow").or_insert_with(|| toml::Value::Array(Vec::new()));
             let list = allow.as_array_mut().context("`allow` in .veyra/secrets.toml must be an array")?;
@@ -341,7 +351,7 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
                 (true, None) => {}
                 _ => bail!("--guard-path and --guard-contains must be used together"),
             }
-            let path = veyra_intent::save(&root, &intent)?;
+            let path = save_intent(&repo, &intent)?;
             let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
             if ctx.json {
                 ui::json(&json!({"id": intent.id, "path": rel}));
@@ -352,7 +362,7 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
             }
         }
         IntentCommand::List { all } => {
-            let intents = veyra_intent::load_all(&root)?;
+            let intents = load_intents(&repo)?;
             let shown: Vec<_> =
                 intents.iter().filter(|(_, i)| all || i.status == veyra_intent::Status::Active).collect();
             if ctx.json {
@@ -377,7 +387,7 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
             }
         }
         IntentCommand::Show { id } => {
-            let all = veyra_intent::load_all(&root)?;
+            let all = load_intents(&repo)?;
             let (path, i) = veyra_intent::find(&all, &id)?;
             anstream::println!("{}", ui::yellow(&format!("intent {}", i.id)));
             anstream::println!(
@@ -426,7 +436,7 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
                 (intents.len(), v)
             } else {
                 let source = WorktreeSource::new(&repo)?;
-                let intents = veyra_intent::load_all(&root)?;
+                let intents = load_intents(&repo)?;
                 let mut v = Vec::new();
                 for (_, i) in &intents {
                     v.extend(i.verify(&source)?);
@@ -459,18 +469,18 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
             }
         }
         IntentCommand::Close { id, superseded_by } => {
-            let all = veyra_intent::load_all(&root)?;
+            let all = load_intents(&repo)?;
             let (_, found) = veyra_intent::find(&all, &id)?;
             let mut intent = found.clone();
             intent.status =
                 if superseded_by.is_some() { veyra_intent::Status::Superseded } else { veyra_intent::Status::Closed };
             intent.superseded_by = superseded_by;
-            veyra_intent::save(&root, &intent)?;
+            save_intent(&repo, &intent)?;
             anstream::println!("Intent {} is now {}. Commit the change to share it.", intent.id, intent.status);
         }
         IntentCommand::Suggest { paths, dry_run } => return super::ai::intent_suggest(ctx, &paths, dry_run),
         IntentCommand::Log { id } => {
-            let all = veyra_intent::load_all(&root)?;
+            let all = load_intents(&repo)?;
             let (_, intent) = veyra_intent::find(&all, &id)?;
             let Some(head) = repo.head_commit_id()? else {
                 anstream::println!("No commits yet.");
@@ -1377,7 +1387,8 @@ pub fn sparse(ctx: &Ctx, command: crate::cli::SparseCommand) -> Result<()> {
         SparseCommand::Set { dirs, scope, .. } => {
             let dirs = match scope {
                 Some(name) => {
-                    let text = std::fs::read_to_string(repo.workdir()?.join(".veyra/scopes.toml"))
+                    let text = repo
+                        .read_settings(".veyra/scopes.toml")?
                         .context("no .veyra/scopes.toml in this repository")?;
                     veyra_core::sparse::Scopes::parse(&text)?.get(&name)?.paths.clone()
                 }

@@ -28,6 +28,26 @@ pub(crate) fn diff_text(repo: &Repo, old: &FlatTree, new: &FlatTree) -> Result<S
     Ok(diffs.iter().map(|d| veyra_core::diff::render(d, None)).collect())
 }
 
+/// [`scope`] for a request. A tracked file that is now below a link or junction counts as it is in
+/// the index: what is on disk under that name may be a private file outside the repository.
+fn scope_to_send(repo: &Repo, args: &ScopeArgs) -> Result<(FlatTree, FlatTree, String)> {
+    let (old, mut new, what) = scope(repo, args)?;
+    if args.staged || args.commit.is_some() || args.branch.is_some() {
+        return Ok((old, new, what));
+    }
+    let index = repo.flat_index()?;
+    for change in flat::diff(&index, &new) {
+        if change.new.is_some() && repo.is_through_link(change.path.as_ref())? {
+            ui::warn(&format!("{} is not included: it is below a link", change.path));
+            match index.get(&change.path) {
+                Some(entry) => new.insert(change.path.clone(), *entry),
+                None => new.remove(&change.path),
+            };
+        }
+    }
+    Ok((old, new, what))
+}
+
 fn recent_subjects(repo: &Repo) -> Result<Vec<String>> {
     let Some(head) = repo.head_commit_id()? else { return Ok(Vec::new()) };
     Ok(repo.log(&[head], Some(15))?.iter().map(|c| c.summary().to_owned()).collect())
@@ -377,7 +397,7 @@ fn explain(ctx: &Ctx, revision: Option<String>, staged: bool, dry_run: bool) -> 
         }
         None => {
             let s = ScopeArgs { staged, commit: None, branch: None };
-            let (old, new, _) = scope(&repo, &s)?;
+            let (old, new, _) = scope_to_send(&repo, &s)?;
             (old, new, None)
         }
     };
@@ -392,7 +412,7 @@ fn explain(ctx: &Ctx, revision: Option<String>, staged: bool, dry_run: bool) -> 
 
 fn review(ctx: &Ctx, s: &ScopeArgs, dry_run: bool) -> Result<()> {
     let repo = ctx.repo()?;
-    let (old, new, what) = scope(&repo, s)?;
+    let (old, new, what) = scope_to_send(&repo, s)?;
     let diff = diff_text(&repo, &old, &new)?;
     if diff.is_empty() {
         bail!("no changes in {what} to review");
@@ -473,7 +493,7 @@ fn summarize(ctx: &Ctx, range: Option<String>, dry_run: bool) -> Result<()> {
 
 fn risks(ctx: &Ctx, s: &ScopeArgs, dry_run: bool) -> Result<()> {
     let repo = ctx.repo()?;
-    let (old, new, what) = scope(&repo, s)?;
+    let (old, new, what) = scope_to_send(&repo, s)?;
     let diff = diff_text(&repo, &old, &new)?;
     if diff.is_empty() {
         bail!("no changes in {what}");
@@ -553,6 +573,11 @@ pub(crate) fn resolve(ctx: &Ctx, only: &[String], dry_run: bool) -> Result<()> {
     };
     let mut resolved = 0;
     for (path, (base, ours, theirs)) in &targets {
+        // Never through a link: that would send, and then overwrite, a file outside the conflict.
+        if workdir.join(path).is_symlink() || repo.is_through_link(path.as_str().into())? {
+            ui::warn(&format!("{path}: a symbolic link is involved, so resolve it by hand; skipped"));
+            continue;
+        }
         let file = workdir.join(path);
         let current = std::fs::read_to_string(&file).with_context(|| format!("could not read {path}"))?;
         let request = tasks::resolve(path, &text(*base)?, &text(*ours)?, &text(*theirs)?, &current);
@@ -631,7 +656,11 @@ pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Resu
         .filter(|p| wanted.iter().any(|w| w.is_empty() || w == "." || p == w || p.starts_with(&format!("{w}/"))))
         .collect();
     if selected.is_empty() {
-        bail!("no files match {}", paths.join(", "));
+        let through_link = wanted
+            .iter()
+            .any(|w| root.join(w).is_symlink() || repo.is_through_link(w.as_str().into()).unwrap_or(false));
+        let hint = if through_link { "\n  hint: symbolic links are not followed; name the file itself" } else { "" };
+        bail!("no files match {}{hint}", paths.join(", "));
     }
     let mut files = String::new();
     for p in &selected {
@@ -642,7 +671,7 @@ pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Resu
             bail!("these files are too large to send ({} KB); pick fewer or smaller files", files.len() / 1024);
         }
     }
-    let existing: String = veyra_intent::load_all(&root)?
+    let existing: String = super::tools::load_intents(&repo)?
         .iter()
         .map(|(_, i)| format!("{}: {}", i.id, i.title))
         .collect::<Vec<_>>()
@@ -685,7 +714,7 @@ pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Resu
     if !matches!(ask(ctx, "Record this intent?", false)?, Answer::Yes) {
         bail!("not recorded");
     }
-    let path = veyra_intent::save(&root, &intent)?;
+    let path = super::tools::save_intent(&repo, &intent)?;
     let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
     anstream::println!("Intent recorded: {}  {}  ({rel}; review and commit it)", ui::yellow(&intent.id), intent.title);
     Ok(())

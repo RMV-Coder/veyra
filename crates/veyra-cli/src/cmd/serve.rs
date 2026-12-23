@@ -411,8 +411,7 @@ fn commit(repo: &Repo, spec: &str) -> Result<Value> {
             })
         })
         .collect();
-    let root = repo.workdir()?.to_owned();
-    let all_intents = veyra_intent::load_all(&root).unwrap_or_default();
+    let all_intents = super::tools::load_intents(repo).unwrap_or_default();
     let intents: Vec<Value> = intent_ids
         .iter()
         .map(|iid| match all_intents.iter().find(|(_, i)| i.id == *iid) {
@@ -524,7 +523,7 @@ fn intents(repo: &Repo) -> Result<Value> {
     let root = repo.workdir()?.to_owned();
     let source = crate::cmd::tools::WorktreeSource::new(repo)?;
     let mut out = Vec::new();
-    for (path, i) in veyra_intent::load_all(&root)? {
+    for (path, i) in super::tools::load_intents(repo)? {
         let violations: Vec<String> =
             i.verify(&source).map(|v| v.into_iter().map(|x| x.detail).collect()).unwrap_or_default();
         let guards: Vec<Value> = i

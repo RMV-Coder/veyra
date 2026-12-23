@@ -69,6 +69,9 @@ and what is not supported yet.
   Junctions (Windows) are treated as links; Git treats them as directories. A link with an absolute
   target can't be told from a junction there, so if one that leads outside the repository is in the
   place of a directory with tracked files, Veyra refuses to work with it.
+  What Veyra adds to Git doesn't read through links or junctions either: the secret scan, intent
+  guards and AI requests skip them, and a file in `.veyra/` may be a link only to a file in the
+  repository.
 * **Current branch.** The suite compares `branch --show-current` with Git before the first commit,
   on a named branch and in detached HEAD state.
 * **Mixed use.** Tests interleave Git and Veyra commands in the same repository, including Git and

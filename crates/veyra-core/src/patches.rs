@@ -405,8 +405,19 @@ impl Repo {
                             .with_context(|| format!("{old}: not in the index"))?;
                         String::from_utf8(self.read_blob(e.id)?).with_context(|| format!("{old}: not text"))?
                     }
-                    _ => std::fs::read_to_string(workdir.join(crate::repo::fs_path(old.as_bytes().as_bstr())?))
-                        .with_context(|| format!("{old}: cannot read"))?,
+                    _ => {
+                        let file = workdir.join(crate::repo::fs_path(old.as_bytes().as_bstr())?);
+                        if self.is_through_link(old.as_bytes().as_bstr())? {
+                            bail!("{old}: is beyond a symbolic link");
+                        }
+                        // The content of a link is its target, not the file that leads to.
+                        if file.is_symlink() {
+                            String::from_utf8(crate::repo::read_link_as_git(&file)?)
+                                .with_context(|| format!("{old}: not text"))?
+                        } else {
+                            std::fs::read_to_string(file).with_context(|| format!("{old}: cannot read"))?
+                        }
+                    }
                 }),
             };
             if p.old_path.is_none() {

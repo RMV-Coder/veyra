@@ -251,18 +251,26 @@ pub fn new_id() -> String {
     format!("int-{:06x}", hasher.finish() & 0xff_ffff)
 }
 
-/// All intents in `<root>/.veyra/intents`, sorted by creation date then id.
-pub fn load_all(root: &Path) -> Result<Vec<(PathBuf, Intent)>> {
-    let dir = root.join(INTENTS_DIR);
+/// The intent files in `<root>/.veyra/intents`.
+pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(root.join(INTENTS_DIR)) else {
         return Ok(out);
     };
     for entry in entries {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
+        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            out.push(path);
         }
+    }
+    Ok(out)
+}
+
+/// All intents in `<root>/.veyra/intents`, sorted by creation date then id. This follows links: for
+/// a repository, first check that none of the [`files`] leads out of it.
+pub fn load_all(root: &Path) -> Result<Vec<(PathBuf, Intent)>> {
+    let mut out = Vec::new();
+    for path in files(root)? {
         let text = std::fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
         let intent = Intent::from_toml(&text).with_context(|| format!("invalid intent file {}", path.display()))?;
         out.push((path, intent));

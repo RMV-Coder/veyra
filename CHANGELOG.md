@@ -3,6 +3,28 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.24
+
+- **Fixed (privacy):** some commands read the file a symbolic link leads to, also outside the
+  repository. A cloned repository with a link to a private file could get that file into a request
+  to the AI provider you configured: `veyra intent suggest` sent it when the link was among the named
+  paths, and `veyra ai resolve` (`merge --assist`) when the link was in conflict, where accepting the
+  proposal also overwrote the file. The scan for secrets before sending still applied, but other text
+  went through. Both now skip links and say so. `ai explain`, `ai review` and `ai risks` leave out
+  tracked files that are now below a junction (Windows), with a warning.
+- **Fixed:** `veyra security scan`, `veyra intent verify` and the intents in `veyra serve` followed
+  links in the working tree, so they reported findings from, or accepted a guard because of, files
+  outside the repository. Links are left out now, as they always were with `--staged` and `--rev`, and
+  so are tracked files whose directory was replaced by a link or a junction. A guard whose only path
+  is a link is therefore reported as violated.
+- **Fixed:** the files in `.veyra/` were read, and by `security allow` and `intent create` also
+  written, through links out of the repository. Veyra refuses that now and says which file it is. Links
+  to files in the repository still work.
+- **Fixed:** `veyra apply` patched the text of the file a link leads to and stored the result as the
+  link's target. The content of a link is its target, as in Git, and a file below a link is refused.
+- **Fixed:** `rerere` could record the file a link leads to as a resolution, and `submodule add` staged
+  the content of a linked `.gitmodules`. The first is skipped now, the second refused, as in Git.
+
 ## 1.3.23
 
 - **Fixed:** an edit could be hidden from `status`, and left out of `commit -a`, in both Veyra and

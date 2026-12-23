@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use gix::bstr::{BStr, BString, ByteSlice};
+use gix::bstr::{BString, ByteSlice};
 use serde::Serialize;
 
 use crate::Repo;
@@ -145,10 +145,6 @@ impl Repo {
         }
     }
 
-    fn workdir_file(&self, path: &BStr) -> Result<PathBuf> {
-        Ok(self.workdir()?.join(crate::repo::fs_path(path)?))
-    }
-
     /// After conflicts were written to the worktree: replay recorded resolutions and remember
     /// new conflicts. Returns the paths whose replayed resolution was staged (`rerere.autoUpdate`),
     /// which are no longer conflicted.
@@ -162,7 +158,7 @@ impl Repo {
         let mut staged = Vec::new();
         let mut notes = Vec::new();
         for path in paths {
-            let file = self.workdir_file(path.as_ref())?;
+            let Some(file) = self.regular_file(path.as_ref())? else { continue };
             let Ok(content) = std::fs::read(&file) else { continue };
             let Some(this) = normalize(&content, self.object_hash()) else { continue };
             let dir = cache.join(&this.id);
@@ -227,7 +223,8 @@ impl Repo {
             if !dir.join("preimage").exists() || dir.join("postimage").exists() {
                 continue;
             }
-            let Ok(content) = std::fs::read(self.workdir_file(path.as_ref())?) else { continue };
+            let Some(file) = self.regular_file(path.as_ref())? else { continue };
+            let Ok(content) = std::fs::read(file) else { continue };
             if normalize(&content, self.object_hash()).is_some() {
                 continue; // still has conflict markers
             }

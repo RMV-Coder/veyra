@@ -737,6 +737,81 @@ impl Repo {
         Ok(flat)
     }
 
+    /// Where the regular file `path` is on disk, for reading its bytes as they are. `None` if it is
+    /// anything else or not there. A link is never followed: neither `path` itself nor a directory
+    /// (or, on Windows, a junction) on the way to it, so what is read belongs to the repository.
+    pub fn regular_file(&self, path: &BStr) -> Result<Option<PathBuf>> {
+        let file = self.workdir()?.join(crate::repo::fs_path(path)?);
+        let is_file = std::fs::symlink_metadata(&file).is_ok_and(|md| md.is_file());
+        Ok((is_file && !self.is_through_link(path)?).then_some(file))
+    }
+
+    /// Is `path` below a link or junction in the working tree? On disk it is then another file than
+    /// the tracked one, maybe outside the repository.
+    pub fn is_through_link(&self, path: &BStr) -> Result<bool> {
+        let workdir = self.workdir()?;
+        Ok(has_link_above(workdir, &workdir.join(crate::repo::fs_path(path)?)))
+    }
+
+    /// The files in the working tree, sorted: the tracked ones that aren't deleted, and the untracked
+    /// ones that aren't ignored. Links, and what is only there through one, are not among them.
+    pub fn worktree_files(&self) -> Result<Vec<BString>> {
+        let workdir = self.workdir()?;
+        let changes = self.worktree_changes()?;
+        let deleted: BTreeSet<&BString> = changes.deleted.iter().collect();
+        let changed: BTreeSet<&BString> =
+            changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked).collect();
+        let links_supported = self.git.filesystem_options()?.symlink;
+        let index = self.flat_index()?;
+        let mut through_link: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut out = Vec::new();
+        for path in index.keys().chain(&changes.untracked).collect::<BTreeSet<_>>() {
+            if deleted.contains(path) {
+                continue;
+            }
+            let file = workdir.join(crate::repo::fs_path(path.as_ref())?);
+            // Without support for links, a tracked one is a file that holds the target.
+            let tracked_link = index.get(path).is_some_and(|e| e.kind == EntryKind::Link);
+            let is_link = if changed.contains(path) {
+                file.is_symlink() || (tracked_link && !links_supported)
+            } else {
+                tracked_link
+            };
+            let dir = file.parent().unwrap_or(workdir).to_owned();
+            if !is_link && !*through_link.entry(dir).or_insert_with(|| has_link_above(workdir, &file)) {
+                out.push(path.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The text of the settings file `path` in the working tree (`.veyra/…`), if there is one. See
+    /// [`Self::refuse_outside`].
+    pub fn read_settings(&self, path: &str) -> Result<Option<String>> {
+        let file = self.workdir()?.join(path);
+        self.refuse_outside(&file)?;
+        Ok(std::fs::read_to_string(file).ok())
+    }
+
+    /// Fail if `file`, in the working tree, is a link out of the repository (or to nowhere), or is
+    /// reached through one. The file itself doesn't have to exist.
+    pub fn refuse_outside(&self, file: &Path) -> Result<()> {
+        let workdir = self.workdir()?;
+        if !file.is_symlink() && !has_link_above(workdir, file) {
+            return Ok(());
+        }
+        let there = file.ancestors().find(|p| std::fs::symlink_metadata(p).is_ok()).unwrap_or(file);
+        let workdir_really = std::fs::canonicalize(workdir)?;
+        if !std::fs::canonicalize(there).is_ok_and(|real| real.starts_with(&workdir_really)) {
+            bail!(
+                "{} leads outside the repository through a link, which Veyra doesn't follow\n  \
+                 hint: put the file itself there instead of a link",
+                file.strip_prefix(workdir).unwrap_or(file).display()
+            );
+        }
+        Ok(())
+    }
+
     /// Read a worktree file and convert it to its git-internal form (clean filter) without
     /// writing it to the object database. Used for diffs.
     pub fn read_worktree_as_git(&self, path: &BStr) -> Result<Option<Vec<u8>>> {

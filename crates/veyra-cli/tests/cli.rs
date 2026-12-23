@@ -5658,3 +5658,232 @@ fn undo_to_a_conflicted_index_does_not_hide_a_racily_clean_edit() {
     env.ok(&["undo"]);
     assert_eq!((git_status(&env), env.git(&["ls-files", "-s"])), before);
 }
+
+/// [`links_env`] on the branch `links`, with a "private" file outside the repository and the tracked
+/// link `secret.rs` to it. Returns the text of that file: a marker, and what the secret scan finds.
+fn private_file_env() -> Option<(Env, String)> {
+    let env = links_env()?;
+    let private = format!("fn outside_only() {{}}\nlet t = \"ghp_{}\";\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    std::fs::write(env.home.join("outside/s.rs"), &private).unwrap();
+    std::fs::write(env.home.join("outside/dir/x"), &private).unwrap();
+    env.git(&["switch", "-q", "links"]);
+    symlink("../home/outside/s.rs", &env.repo.join("secret.rs")).unwrap();
+    env.git(&["add", "secret.rs"]);
+    env.git(&["commit", "-qm", "a link to a private file"]);
+    Some((env, private))
+}
+
+/// Everything a command says, whether it succeeds or not.
+fn all_output(env: &Env, args: &[&str]) -> String {
+    let out = env.veyra(args).output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn security_scan_does_not_read_through_links() {
+    require_git!();
+    let Some((env, private)) = private_file_env() else { return };
+    symlink("../home/outside/s.rs", &env.repo.join("untracked.rs")).unwrap();
+    for scope in
+        [&["security", "scan"] as &[&str], &["security", "scan", "--staged"], &["security", "scan", "--rev", "HEAD"]]
+    {
+        assert!(env.ok(scope).contains("No potential secrets found"), "{scope:?}");
+    }
+
+    // A tracked directory that is now a link, also if the link itself is ignored; and a junction.
+    std::fs::write(env.repo.join(".git/info/exclude"), "/dir\n").unwrap();
+    for junction in [false, true] {
+        std::fs::remove_dir_all(env.repo.join("dir")).unwrap();
+        if junction {
+            link_dir(&env.home.join("outside").join("dir"), &env.repo.join("dir"));
+        } else {
+            symlink("../home/outside/dir", &env.repo.join("dir")).unwrap();
+        }
+        env.ok(&["security", "scan"]);
+        unlink(&env.repo.join("dir"));
+        env.git(&["checkout", "-q", "--", "dir"]);
+    }
+
+    // What takes the place of a link is a file, and is scanned.
+    unlink(&env.repo.join("secret.rs"));
+    env.write("secret.rs", &private);
+    assert!(all_output(&env, &["security", "scan"]).contains("secret.rs:2"));
+}
+
+#[test]
+fn intent_guards_do_not_hold_because_of_what_a_link_leads_to() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    env.ok(&["intent", "create", "--title", "t", "--guard-path", "secret.rs", "--guard-contains", "outside_only"]);
+    env.ok(&["add", ".veyra"]);
+    env.git(&["commit", "-qm", "intent"]);
+    let verify = |scope: &[&str]| {
+        let args = [&["intent", "verify", "--json"], scope].concat();
+        let out = env.veyra(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let worktree = verify(&[]);
+    assert_eq!(worktree["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(worktree, verify(&["--staged"]));
+    assert_eq!(worktree, verify(&["--rev", "HEAD"]));
+}
+
+/// The text of these requests goes to an AI provider, so a cloned repository with a link in it must
+/// not be able to get a private file into one.
+#[test]
+fn ai_requests_do_not_contain_what_links_lead_to() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    // The secret scan would also stop these requests; that isn't what is tested here.
+    std::fs::write(env.home.join("outside/s.rs"), "outside_only\n").unwrap();
+    std::fs::write(env.home.join("outside/dir/x"), "outside_only\n").unwrap();
+    symlink("../home/outside/s.rs", &env.repo.join("untracked.rs")).unwrap();
+    for path in ["secret.rs", "untracked.rs", "to-outside-dir"] {
+        let said = all_output(&env, &["intent", "suggest", path, "--dry-run"]);
+        assert!(!said.contains("outside_only"), "{path}: {said}");
+        assert!(said.contains("symbolic links are not followed"), "{path}: {said}");
+    }
+    let said = env.ok(&["intent", "suggest", ".", "--dry-run"]);
+    assert!(said.contains("=== f ===") && !said.contains("outside_only") && !said.contains("secret.rs"), "{said}");
+
+    std::fs::write(env.repo.join(".git/info/exclude"), "/dir\n/untracked.rs\n").unwrap();
+    env.write("f", "edited\n");
+    for junction in [false, true] {
+        std::fs::remove_dir_all(env.repo.join("dir")).unwrap();
+        if junction {
+            link_dir(&env.home.join("outside").join("dir"), &env.repo.join("dir"));
+        } else {
+            symlink("../home/outside/dir", &env.repo.join("dir")).unwrap();
+        }
+        let said = all_output(&env, &["intent", "suggest", "dir", "--dry-run"]);
+        assert!(!said.contains("outside_only"), "{said}");
+        for command in ["explain", "review", "risks"] {
+            let said = env.ok(&["ai", command, "--dry-run"]);
+            assert!(said.contains("+edited") && !said.contains("outside_only"), "{command}: {said}");
+        }
+        unlink(&env.repo.join("dir"));
+        env.git(&["checkout", "-q", "--", "dir"]);
+    }
+}
+
+#[test]
+fn ai_resolve_does_not_send_what_a_conflicted_link_leads_to() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    std::fs::write(env.home.join("outside/s.rs"), "outside_only\n").unwrap();
+    env.git(&["switch", "-qc", "other", "HEAD~1"]);
+    symlink("f", &env.repo.join("secret.rs")).unwrap();
+    env.git(&["add", "secret.rs"]);
+    env.git(&["commit", "-qm", "another link"]);
+    env.git(&["switch", "-q", "links"]);
+    env.veyra(&["merge", "other"]).assert().failure();
+    let said = all_output(&env, &["ai", "resolve", "--dry-run"]);
+    assert!(!said.contains("outside_only"), "{said}");
+    assert!(said.contains("resolve it by hand"), "{said}");
+}
+
+#[test]
+fn policy_files_are_not_read_or_written_through_links_out_of_the_repository() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    let outside = env.home.join("outside");
+    let intent = "id = \"int-out1\"\ntitle = \"outside_only\"\nkind = \"bugfix\"\ncreated = \"2026-01-01\"\n";
+    std::fs::write(outside.join("intent.toml"), intent).unwrap();
+    std::fs::write(outside.join("policy.toml"), "exclude_paths = [\"*\"]\n").unwrap();
+    std::fs::create_dir_all(env.repo.join(".veyra/intents")).unwrap();
+    symlink("../../../home/outside/intent.toml", &env.repo.join(".veyra/intents/i.toml")).unwrap();
+    for name in ["secrets", "analyzers", "scopes"] {
+        symlink("../../home/outside/policy.toml", &env.repo.join(format!(".veyra/{name}.toml"))).unwrap();
+    }
+    let before = exact_files(&outside);
+    let refused = |args: &[&str]| {
+        let said = all_output(&env, args);
+        assert!(said.contains("leads outside the repository"), "{args:?}: {said}");
+        assert!(!said.contains("outside_only"), "{args:?}: {said}");
+        assert_eq!(exact_files(&outside), before, "{args:?}");
+    };
+    refused(&["intent", "list"]);
+    refused(&["intent", "suggest", "f", "--dry-run"]);
+    refused(&["security", "scan"]);
+    refused(&["security", "allow", "0123456789abcdef"]);
+    refused(&["analyze"]);
+    refused(&["sparse", "set", "--scope", "x"]);
+    std::fs::remove_dir_all(env.repo.join(".veyra")).unwrap();
+    symlink("../home/outside/dir", &env.repo.join(".veyra")).unwrap();
+    refused(&["intent", "create", "--title", "t"]);
+    refused(&["security", "allow", "0123456789abcdef"]);
+    unlink(&env.repo.join(".veyra"));
+
+    // A link to a file in the repository still works.
+    env.write("shared.toml", "exclude_paths = [\"leak.rs\"]\n");
+    env.write("leak.rs", &format!("ghp_{}\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"));
+    env.veyra(&["security", "scan"]).assert().failure();
+    std::fs::create_dir(env.repo.join(".veyra")).unwrap();
+    symlink("../shared.toml", &env.repo.join(".veyra/secrets.toml")).unwrap();
+    env.ok(&["security", "scan"]);
+}
+
+#[test]
+fn apply_takes_a_link_as_its_target_text() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    let patch = |path: &str, old: &str| {
+        let text = format!("--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{old}\n+changed\n");
+        std::fs::write(env.home.join("p.patch"), text).unwrap();
+    };
+    std::fs::write(env.home.join("outside/s.rs"), "outside_only\n").unwrap();
+    std::fs::write(env.home.join("outside/dir/x"), "outside_only\n").unwrap();
+    patch("secret.rs", "outside_only");
+    env.veyra(&["apply", "../home/p.patch"]).assert().failure();
+    std::fs::remove_dir_all(env.repo.join("dir")).unwrap();
+    symlink("../home/outside/dir", &env.repo.join("dir")).unwrap();
+    patch("dir/x", "outside_only");
+    env.veyra(&["apply", "../home/p.patch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("beyond a symbolic link"));
+    unlink(&env.repo.join("dir"));
+    env.git(&["checkout", "-q", "--", "dir"]);
+
+    // A patch for the link itself, made by Git.
+    unlink(&env.repo.join("secret.rs"));
+    symlink("f", &env.repo.join("secret.rs")).unwrap();
+    std::fs::write(env.home.join("p.patch"), env.git(&["diff"])).unwrap();
+    env.git(&["checkout", "-q", "--", "secret.rs"]);
+    env.ok(&["apply", "../home/p.patch"]);
+    assert_eq!(std::fs::read_link(env.repo.join("secret.rs")).unwrap(), PathBuf::from("f"));
+}
+
+#[test]
+fn rerere_does_not_record_what_a_link_leads_to() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    env.git(&["config", "rerere.enabled", "true"]);
+    env.git(&["switch", "-qc", "side"]);
+    env.commit_file("f", "side\n", "side");
+    env.git(&["switch", "-q", "links"]);
+    env.commit_file("f", "links\n", "links");
+    env.veyra(&["merge", "side"]).assert().failure();
+    std::fs::remove_file(env.repo.join("f")).unwrap();
+    symlink("../home/outside/s.rs", &env.repo.join("f")).unwrap();
+    env.ok(&["add", "f"]);
+    env.ok(&["commit", "-m", "merged"]);
+    let recorded = exact_files(&env.repo.join(".git/rr-cache"));
+    assert!(!format!("{recorded:?}").contains("postimage"), "{recorded:?}");
+}
+
+#[test]
+fn submodule_add_refuses_a_linked_gitmodules() {
+    require_git!();
+    let Some((env, _)) = private_file_env() else { return };
+    std::fs::write(env.home.join("outside/modules"), "[submodule \"outside_only\"]\n\tpath = x\n").unwrap();
+    symlink("../home/outside/modules", &env.repo.join(".gitmodules")).unwrap();
+    let url = env.repo.to_str().unwrap().replace('\\', "/");
+    env.veyra(&["submodule", "add", &url, "sub2"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(".gitmodules is a symbolic link"));
+    assert!(!env.repo.join("sub2").exists());
+    assert!(!env.git(&["ls-files"]).contains(".gitmodules"));
+}

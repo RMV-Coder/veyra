@@ -159,9 +159,9 @@ pub fn analyze(ctx: &Ctx, args: AnalyzeArgs) -> Result<()> {
         None => None,
     };
     let (old, new, what) = scope(&repo, &args.scope)?;
-    let analyzer = match std::fs::read_to_string(repo.workdir()?.join(ANALYZERS_FILE)) {
-        Ok(text) => Analyzer::from_toml(&text)?,
-        Err(_) => Analyzer::new(&Default::default())?,
+    let analyzer = match repo.read_settings(ANALYZERS_FILE)? {
+        Some(text) => Analyzer::from_toml(&text)?,
+        None => Analyzer::new(&Default::default())?,
     };
     let text = |e: Option<veyra_core::FlatEntry>| -> Result<Option<String>> {
         Ok(match e {

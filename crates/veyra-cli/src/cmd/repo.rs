@@ -543,8 +543,7 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         trailers.push(("Assisted-by".into(), tool.clone()));
     }
     for id in &args.intent {
-        let root = repo.workdir()?;
-        let all = veyra_intent::load_all(root)?;
+        let all = super::tools::load_intents(&repo)?;
         let found = veyra_intent::find(&all, id)?;
         trailers.push(("Intent".into(), found.1.id.clone()));
     }
