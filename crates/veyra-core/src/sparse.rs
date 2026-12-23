@@ -301,7 +301,10 @@ impl Repo {
 
     fn sparse_apply(&self, sparse: Sparse) -> Result<(usize, usize)> {
         let changes = self.worktree_changes()?;
-        let dirty: Vec<_> = changes.dirty_tracked().into_iter().filter(|p| !sparse.includes(p.as_ref())).collect();
+        let mut dirty = changes.dirty_tracked();
+        let marked = self.changed_marked_files(&*self.load_index()?, |p| !sparse.includes(p))?;
+        dirty.extend(marked.into_iter().filter(|(_, m)| !m.deleted).map(|(p, _)| p));
+        let dirty: Vec<_> = dirty.into_iter().filter(|p| !sparse.includes(p.as_ref())).collect();
         if !dirty.is_empty() {
             bail!(
                 "these files have local changes and would leave the sparse checkout: {}\n  hint: commit or stash them first",
@@ -347,7 +350,9 @@ impl Repo {
         let written = writes.iter().filter(|(_, e)| e.is_some()).count();
         // Deletions of excluded paths must happen even though write_worktree skips excluded writes.
         let stats = self.write_worktree_with(&writes, AttributeSource::Target(&index), None)?;
-        self.write_index_from_flat(&index, &stats)?;
+        // Only the sparse checkout decides now which files aren't in the worktree, as in Git.
+        let marks = self.index_marks()?.without_skip_worktree();
+        self.write_index_with_marks(&index, &stats, &marks)?;
         Ok((written, removed))
     }
 

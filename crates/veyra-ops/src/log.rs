@@ -63,7 +63,11 @@ impl Operation {
 
     /// An operation that changed nothing restorable (checkpoints, no-op commands).
     pub fn is_noop(&self) -> bool {
-        self.before.same_repository_state(&self.after) && self.before.worktree == self.after.worktree
+        let same_flags = match (&self.before.index_flags, &self.after.index_flags) {
+            (Some(before), Some(after)) => before == after,
+            _ => true,
+        };
+        self.before.same_repository_state(&self.after) && self.before.worktree == self.after.worktree && same_flags
     }
 
     /// Can `veyra undo` target this operation?
@@ -337,6 +341,8 @@ impl<'r> OpLog<'r> {
         add("after-index", EntryKind::Tree, &Some(op.after.index_tree.clone()))?;
         add("before-index-raw", EntryKind::Blob, &op.before.index_blob)?;
         add("after-index-raw", EntryKind::Blob, &op.after.index_blob)?;
+        add("before-index-flags", EntryKind::Blob, &flags_blob(&op.before))?;
+        add("after-index-flags", EntryKind::Blob, &flags_blob(&op.after))?;
         let tree = editor.write()?.detach();
 
         let mut known: BTreeSet<ObjectId> = parents.iter().copied().collect();
@@ -384,6 +390,8 @@ impl<'r> OpLog<'r> {
             for (name, kind, hex) in [
                 ("before-index-raw", EntryKind::Blob, &op.before.index_blob),
                 ("after-index-raw", EntryKind::Blob, &op.after.index_blob),
+                ("before-index-flags", EntryKind::Blob, &flags_blob(&op.before)),
+                ("after-index-flags", EntryKind::Blob, &flags_blob(&op.after)),
             ] {
                 if let Some(hex) = hex {
                     flat.insert(format!("{prefix}/{name}").into(), veyra_core::FlatEntry::new(kind, parse_id(hex)?));
@@ -415,6 +423,10 @@ impl<'r> OpLog<'r> {
         write_keep_commit(repo, tree, &parents, previous)?;
         Ok(removed.len())
     }
+}
+
+fn flags_blob(view: &View) -> Option<String> {
+    view.index_flags.clone().filter(|hex| !hex.is_empty())
 }
 
 fn write_keep_commit(repo: &Repo, tree: ObjectId, parents: &[ObjectId], previous: Option<ObjectId>) -> Result<()> {

@@ -3,6 +3,26 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.25
+
+- **Fixed:** commands that rewrite the index dropped the marks that `git update-index
+  --assume-unchanged` and `--skip-worktree` set, and forgot files added with `git add -N`. That was
+  every command except `add` and `commit`: `restore`, `unstage`, `rm`, `mv`, `reset`, `switch`,
+  `merge`, `rebase`, `cherry-pick`, `stash`, `undo` and others. A local configuration file kept out of commits
+  that way was committed again by the next `commit -a`. The marks now last as long as in Git: until the
+  entry is replaced by another version, and skip-worktree also beyond that when `switch`, `merge` or
+  `reset` replaces it. **If you rely on these marks, check them with
+  `git ls-files -v`** (`h` and `S`) and set those again that are gone.
+- **Fixed:** `switch`, `merge`, `rebase`, `cherry-pick` and `reset --hard` overwrote a file that was marked
+  so and edited if the commit had another version of it, and the checkpoint didn't have your
+  version. They refuse now, as Git does. `switch --force` still overwrites it. `rm` refuses too without
+  `--force`, and so does `sparse set` for a file that would leave the sparse checkout.
+- **Fixed:** checkpoints contain what is really in files marked so, instead of what is staged, so `undo`
+  and `checkpoint restore` bring it back. `undo` and `redo` also restore the marks. (Operations recorded by
+  earlier versions don't have them; undoing those leaves the marks and those files as they are.)
+- **Fixed:** `restore --staged`, `unstage`, `reset -- <path>`, `rm --cached` and `mv` work for files added
+  with `git add -N`, as in Git.
+
 ## 1.3.24
 
 - **Fixed (privacy):** some commands read the file a symbolic link leads to, also outside the

@@ -131,6 +131,19 @@ fn apply_views(
         report.conflicts.push(format!("staged {p}"));
     }
     report.index_paths = index_change.applied.len();
+    let current_marks = current.index_marks(repo)?.unwrap_or_default();
+    let mut marks = current_marks.clone();
+    if let (Some(marks_from), Some(marks_to)) = (from.index_marks(repo)?, to.index_marks(repo)?) {
+        // An `external` operation (one without snapshots) covers everything since the operation before
+        // it. Marks that the user set then on files that stayed the same are not what to undo.
+        let covered = |p: &BString| {
+            from.worktree.is_some() || !index_from.contains_key(p) || index_from.get(p) != index_to.get(p)
+        };
+        marks.apply(&marks_from, &marks_to, force, covered);
+        if marks != current_marks && index_change.applied.is_empty() {
+            report.index_paths = 1;
+        }
+    }
     let raw_index = (to.index_blob.is_some() && index_cur == index_from).then(|| to.index_blob.clone()).flatten();
 
     // --- worktree ---------------------------------------------------------------------
@@ -157,6 +170,10 @@ fn apply_views(
             }
         }
     }
+    if to.index_flags.is_none() && from.index_flags.is_some() {
+        // The older snapshot doesn't tell what was in files whose changes the status doesn't show.
+        worktree_writes.retain(|(p, _)| !tx.before.marked.contains_key(p));
+    }
     report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
 
     if !report.conflicts.is_empty() {
@@ -175,8 +192,9 @@ fn apply_views(
     stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.get(p).copied());
     if let Some(blob) = raw_index {
         repo.restore_index_file(&repo.read_blob(parse_id(&blob)?)?).context("could not restore the index")?;
-    } else if !index_change.applied.is_empty() || !stats.is_empty() {
-        repo.write_index_from_flat(&index_change.result, &stats)?;
+        repo.add_index_marks(&marks)?;
+    } else if !index_change.applied.is_empty() || !stats.is_empty() || marks != current_marks {
+        repo.write_index_with_marks(&index_change.result, &stats, &marks)?;
     }
     if !ref_edits.is_empty() {
         repo.set_refs(&ref_edits, "veyra: undo/restore")?;
@@ -322,7 +340,16 @@ impl OpLog<'_> {
         let pick = |t: &FlatTree| -> FlatTree {
             t.iter().filter(|(p, _)| selected(p)).map(|(p, e)| (p.clone(), *e)).collect()
         };
-        let (cur, want) = (pick(&current), pick(&wanted));
+        let (mut cur, want) = (pick(&current), pick(&wanted));
+        if view.index_flags.is_none() {
+            // An older snapshot doesn't tell what was in files whose changes the status doesn't show.
+            for path in tx.before.marked.keys() {
+                match want.get(path) {
+                    Some(entry) => cur.insert(path.clone(), *entry),
+                    None => cur.remove(path),
+                };
+            }
+        }
         if want.is_empty() && !paths.is_empty() {
             bail!(
                 "checkpoint {} has no files under {}",

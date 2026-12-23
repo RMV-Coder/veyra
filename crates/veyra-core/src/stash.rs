@@ -150,7 +150,10 @@ impl Repo {
         }
         let head_flat = self.flat_from_commit(head)?;
         let index = flat::flat_from_index_state(&index_file);
-        let snapshot = self.snapshot(&SnapshotOptions::default())?;
+        let mut snapshot = self.snapshot(&SnapshotOptions::default())?;
+        // Changes that the status doesn't show stay where they are.
+        let target_index = if keep_index { index.clone() } else { head_flat.clone() };
+        self.keep_marked_changes(&snapshot.marked, &index, &target_index, &mut snapshot.flat, false)?;
         let tracked: FlatTree =
             snapshot.flat.iter().filter(|(p, _)| index.contains_key(*p)).map(|(p, e)| (p.clone(), *e)).collect();
         let untracked: FlatTree =
@@ -195,7 +198,6 @@ impl Repo {
 
         // Reset the changes away (keeping the index with --keep-index). Only tracked paths, plus
         // untracked files that went into the stash, are touched; other untracked files stay.
-        let target_index = if keep_index { index.clone() } else { head_flat.clone() };
         let relevant: std::collections::BTreeSet<&BString> = head_flat.keys().chain(index.keys()).collect();
         let mut current: FlatTree =
             snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
@@ -203,7 +205,9 @@ impl Repo {
             current.extend(untracked.iter().map(|(p, e)| (p.clone(), *e)));
         }
         let stats = self.apply_worktree(&current, &target_index, &target_index)?;
-        self.write_index_from_flat(&target_index, &stats)?;
+        let marks = self.index_marks()?.carried_in_move(&index, &target_index);
+        let marks = marks.without_intents(|p| has_untracked && untracked.contains_key(p));
+        self.write_index_with_marks(&target_index, &stats, &marks)?;
         Ok(Some(w))
     }
 
@@ -259,7 +263,8 @@ impl Repo {
         }
         self.checkout_tree(merged, false)?;
         let merged_flat = self.flat_from_tree(merged)?;
-        let changed = flat::diff(&head_flat, &merged_flat).len();
+        let changes = flat::diff(&head_flat, &merged_flat);
+        let changed = changes.len();
 
         // Index: like git, changes come back unstaged, except new files (re-staged so they
         // aren't lost as untracked). With --index, restore the stashed index exactly when possible.
@@ -277,7 +282,12 @@ impl Repo {
             }
             idx
         };
-        self.write_index_from_flat(&new_index, &BTreeMap::new())?;
+        // What comes back has to show in the status, so without marks (as in Git).
+        let mut marks = self.index_marks()?.carried(&merged_flat, &new_index);
+        for change in changes {
+            marks.set(change.path, Default::default());
+        }
+        self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks)?;
 
         if !untracked.is_empty() {
             let writes: Vec<_> = untracked.iter().map(|(p, e)| (p.clone(), Some(*e))).collect();

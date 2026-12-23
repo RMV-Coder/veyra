@@ -117,6 +117,7 @@ hooks that call `git`.
 | Packed refs, loose refs, symbolic refs, reflogs | ✅ | |
 | Reftable (`extensions.refStorage=reftable`) | ❌ | Not supported by gitoxide yet. Veyra refuses such repositories with the fix: `git refs migrate --ref-format=files` (Git 2.46+) |
 | Index v2/v3/v4, split index off | ✅ | Split index and untracked cache are not written |
+| Index entries marked assume-unchanged, skip-worktree or intent-to-add (`git add -N`) | ✅ | Kept as in Git: the first two until the entry is replaced (skip-worktree also when `switch`, `merge` or `reset` replaces it), the last until the file is added, unstaged or reset. As in Git, a command that needs another version of a marked file you edited refuses. Set the marks with `git update-index` and `git add -N`. `reset --hard` keeps files that were only going to be added, and `stash` leaves edited marked files where they are |
 | `.gitattributes` filters (`text`, `eol`, `ident`, external drivers) | ✅ | Through gitoxide's filter pipeline. A checkout reads them from the state being checked out, then from disk, as Git does |
 | Git LFS | ✅ | The filter process stores pointers on `add`, the `pre-push` hook uploads content on `push`, and checkouts smudge it back (tested with git-lfs 3.7) |
 | Sparse checkout (cone mode) | ✅ | Same files and skip-worktree bits as Git |

@@ -1038,9 +1038,12 @@ impl Repo {
         let mut relevant: std::collections::BTreeSet<BString> =
             index.entries().iter().map(|e| e.path(&index).to_owned()).collect();
         relevant.extend(target.keys().cloned());
-        let current: crate::FlatTree = snapshot.flat.into_iter().filter(|(p, _)| relevant.contains(p)).collect();
+        let mut current: crate::FlatTree = snapshot.flat.into_iter().filter(|(p, _)| relevant.contains(p)).collect();
+        let index = crate::flat::flat_from_index_state(&index);
+        self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
         let stats = self.apply_worktree(&current, &target, &target)?;
-        self.write_index_from_flat(&target, &stats)
+        let marks = self.index_marks()?.carried_in_move(&index, &target);
+        self.write_index_with_marks(&target, &stats, &marks)
     }
 
     /// Continue a stopped rebase after resolving conflicts (or skip the stopped commit), or after

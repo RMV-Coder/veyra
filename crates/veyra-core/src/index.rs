@@ -9,6 +9,7 @@ use gix::index::entry::{Flags, Stat};
 
 use crate::Repo;
 use crate::flat::{self, FlatEntry, FlatTree};
+use crate::marks::{IndexMarks, Marks};
 use crate::racy;
 use crate::worktree::Pathspec;
 
@@ -31,10 +32,48 @@ impl AddOutcome {
 
 impl Repo {
     /// Replace the index with `flat`. Entries whose `(mode, id)` are unchanged keep their cached
-    /// stat information; `fresh_stats` supplies stats for files that were just written with the
-    /// content that `flat` has for them.
+    /// stat information and their marks (see [`crate::marks`]), and so do the paths that are only going
+    /// to be added. `fresh_stats` supplies stats for files that were just written with the content that
+    /// `flat` has for them.
     pub fn write_index_from_flat(&self, flat: &FlatTree, fresh_stats: &BTreeMap<BString, Stat>) -> Result<()> {
         let old = self.load_index()?;
+        let marks = self.marks_of(&old)?.carried(&flat::flat_from_index_state(&old), flat);
+        self.replace_entries(&old, flat, fresh_stats, &marks)
+    }
+
+    /// [`Self::write_index_from_flat`], but with exactly these marks. Those that `flat` has no entry or
+    /// no room for are left out.
+    pub fn write_index_with_marks(
+        &self,
+        flat: &FlatTree,
+        fresh_stats: &BTreeMap<BString, Stat>,
+        marks: &IndexMarks,
+    ) -> Result<()> {
+        self.replace_entries(&self.load_index()?, flat, fresh_stats, marks)
+    }
+
+    /// Set these marks on the entries that the index has, if they don't have them yet.
+    pub fn add_index_marks(&self, marks: &IndexMarks) -> Result<()> {
+        let mut index = self.load_index()?;
+        let base = index.checksum();
+        let mut changed = false;
+        for (entry, path) in index.entries_mut_with_paths() {
+            let wanted = marks.get(&path.to_owned());
+            if entry.stage_raw() == 0 && wanted.intent_to_add.is_none() && !entry.flags.contains(wanted.flags()) {
+                entry.flags |= wanted.flags();
+                changed = true;
+            }
+        }
+        if changed { self.write_index_checked(&mut index, base) } else { Ok(()) }
+    }
+
+    fn replace_entries(
+        &self,
+        old: &gix::index::File,
+        flat: &FlatTree,
+        fresh_stats: &BTreeMap<BString, Stat>,
+        marks: &IndexMarks,
+    ) -> Result<()> {
         let base = old.checksum();
         let mut old_entries: BTreeMap<&BStr, (&gix::index::Entry, FlatEntry)> = BTreeMap::new();
         for entry in old.entries() {
@@ -42,7 +81,7 @@ impl Repo {
                 continue;
             }
             if let Some(kind) = FlatEntry::kind_from_index_mode(entry.mode) {
-                old_entries.insert(entry.path(&old), (entry, FlatEntry { kind, id: entry.id }));
+                old_entries.insert(entry.path(old), (entry, FlatEntry { kind, id: entry.id }));
             }
         }
         let sparse = self.sparse()?;
@@ -50,25 +89,38 @@ impl Repo {
         // The kept stats are as trustworthy as they were in the index they come from.
         state.set_timestamp(old.timestamp());
         for (path, entry) in flat {
-            let mut flags = Flags::empty();
+            let mut marks = Some(marks.get(path)).filter(|m| m.intent_to_add.is_none()).unwrap_or_default();
+            if let Some(sparse) = &sparse {
+                // In a sparse checkout Git takes the mark off files that are there.
+                marks.skip_worktree =
+                    !sparse.includes(path.as_ref()) || (marks.skip_worktree && !self.is_there(path)?);
+            }
+            let mut flags = marks.flags();
             let stat = if let Some(stat) = fresh_stats.get(path) {
                 flags |= Flags::UPTODATE;
                 *stat
             } else if let Some((old_entry, old_flat)) = old_entries.get(path.as_bstr())
                 && old_flat == entry
+                && !old_entry.flags.contains(Flags::INTENT_TO_ADD)
             {
                 old_entry.stat
             } else {
                 Stat::default()
             };
-            if sparse.as_ref().is_some_and(|s| !s.includes(path.as_ref())) {
-                flags |= Flags::SKIP_WORKTREE | Flags::EXTENDED;
-            }
             state.dangerously_push_entry(stat, entry.id, flags, entry.index_mode(), path.as_ref());
+        }
+        for (path, kind) in marks.intents_beside(flat) {
+            let entry = FlatEntry::new(kind, ObjectId::empty_blob(self.object_hash()));
+            let flags = marks.get(path).flags();
+            state.dangerously_push_entry(Stat::default(), entry.id, flags, entry.index_mode(), path.as_ref());
         }
         state.sort_entries();
         let mut file = gix::index::File::from_state(state, self.index_path());
         self.write_index_checked(&mut file, base)
+    }
+
+    fn is_there(&self, path: &BString) -> Result<bool> {
+        Ok(self.workdir()?.join(crate::repo::fs_path(path.as_ref())?).symlink_metadata().is_ok())
     }
 
     /// Write `index` to `.git/index` atomically, but only if the file on disk is still the one
@@ -298,13 +350,17 @@ impl Repo {
         let index = self.load_index()?;
         let head = self.flat_head()?;
         let staged = flat::flat_from_index_state(&index);
+        let marks = self.marks_of(&index)?;
         let changes = self.worktree_changes()?;
-        let dirty = changes.dirty_tracked();
+        let mut dirty = changes.dirty_tracked();
+        let marked = self.changed_marked_files(&index, |p| spec.matches(p))?;
+        dirty.extend(marked.into_iter().filter(|(_, m)| !m.deleted).map(|(p, _)| p));
 
         let mut targets = Vec::new();
         for arg in &spec.args {
             let (text, rela) = (&arg.text, &arg.path);
-            let matches: Vec<BString> = staged.keys().filter(|p| arg.matches(p.as_ref())).cloned().collect();
+            let tracked = staged.keys().chain(marks.intents().map(|(p, _)| p));
+            let matches: Vec<BString> = tracked.filter(|p| arg.matches(p.as_ref())).cloned().collect();
             if matches.is_empty() {
                 bail!("pathspec '{text}' did not match any tracked files");
             }
@@ -334,7 +390,8 @@ impl Repo {
         for path in &targets {
             flat.remove(path);
         }
-        self.write_index_from_flat(&flat, &BTreeMap::new())?;
+        let marks = marks.carried(&staged, &flat).without_intents(|p| targets.binary_search(p).is_ok());
+        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks)?;
         if !cached {
             self.delete_from_worktree(&targets)?;
         }
@@ -345,8 +402,11 @@ impl Repo {
     pub fn rename_path(&self, from: &BStr, to: &BStr, force: bool) -> Result<()> {
         crate::worktree::validate_worktree_path(to)?;
         let mut flat = self.flat_index()?;
-        let moved: Vec<(BString, FlatEntry)> =
-            flat.iter().filter(|(p, _)| flat::path_is_within(p.as_ref(), from)).map(|(p, e)| (p.clone(), *e)).collect();
+        let mut marks = self.index_marks()?;
+        // (Paths that are only going to be added have no entry.)
+        let tracked = flat.iter().map(|(p, e)| (p, Some(*e))).chain(marks.intents().map(|(p, _)| (p, None)));
+        let moved: Vec<(BString, Option<FlatEntry>)> =
+            tracked.filter(|(p, _)| flat::path_is_within(p.as_ref(), from)).map(|(p, e)| (p.clone(), e)).collect();
         if moved.is_empty() {
             bail!("'{from}' is not tracked");
         }
@@ -354,7 +414,7 @@ impl Repo {
         let src = workdir.join(crate::repo::fs_path(from)?);
         let dst = workdir.join(crate::repo::fs_path(to)?);
         // A link in the place of a directory with tracked files is not that directory.
-        if !flat.contains_key(from.as_bstr()) && crate::repo::is_certainly_symlink(&src) {
+        if !moved.iter().any(|(p, _)| p == from) && crate::repo::is_certainly_symlink(&src) {
             bail!("'{from}' is not tracked");
         }
         let dst = if dst.is_dir() && !dst.is_symlink() {
@@ -381,9 +441,14 @@ impl Repo {
             let suffix = &path[from.len()..];
             let mut new_path = to_rel.clone();
             new_path.extend_from_slice(suffix);
-            flat.insert(new_path, entry);
+            marks.set(new_path.clone(), marks.get(&path));
+            marks.set(path, Marks::default());
+            match entry {
+                Some(entry) => flat.insert(new_path, entry),
+                None => flat.remove(&new_path),
+            };
         }
-        self.write_index_from_flat(&flat, &BTreeMap::new())
+        self.write_index_with_marks(&flat, &BTreeMap::new(), &marks)
     }
 }
 

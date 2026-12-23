@@ -152,6 +152,7 @@ A **view** is a full description of repository state at one moment:
   "refs": { "refs/heads/main": "<oid>", "refs/tags/v1": "<oid>", ... },  // everything except refs/veyra/*
   "index_tree": "<tree oid>",       // stage-0 index entries written as a tree (dedupes subtrees)
   "index_conflicts": false,         // true → the raw index file is also stored, as index_blob
+  "index_flags": "<blob oid>",      // entries marked assume-unchanged, skip-worktree or intent-to-add ("" → none)
   "worktree": "<tree oid>"          // snapshot of tracked + untracked, non-ignored files
 }
 ```
@@ -203,6 +204,8 @@ A snapshot is the tree that `git add -A` *would* produce, written without touchi
 * It starts from the index's stage-0 entries.
 * Modified and untracked files (found by gix's stat-cached status) are hashed **through the clean
   filter**, so CRLF handling matches Git exactly.
+* Files marked assume-unchanged or skip-worktree are captured as they are, although the status
+  doesn't show their changes (the skip-worktree ones if they exist).
 * Ignored files are excluded, and so are paths matching `veyra.checkpointExclude`.
 * Files larger than `veyra.checkpointMaxFileSize` (default 20 MiB) are skipped with a warning.
 * When nothing has changed, the snapshot *is* the index tree and costs only a status scan.
@@ -222,6 +225,11 @@ for each key k where X.before[k] ≠ X.after[k]:
     else: CONFLICT(k)             # changed again since X: refuse unless --force
 ```
 
+The marks in `index_flags` go the same way, except that one the user changed since is left as it is
+instead of being a conflict. A change of only the marks by plain `git` isn't recorded as an
+`external` operation. Undoing an external operation leaves the marks of entries alone that it didn't
+change.
+
 Redo is the same function with `before` and `after` swapped. Because the undo is itself recorded
 as an operation, and its `before` view includes a fresh snapshot, even `undo --force` can be
 undone.
@@ -239,7 +247,7 @@ and worktree) match that operation's `after` view. Current state is snapshotted 
 
 `refs/veyra/keep` points at one synthetic commit:
 
-* **Tree:** `ops/<id[0..2]>/<id>/{before,after}-{worktree,index}` entries, which keep every
+* **Tree:** `ops/<id[0..2]>/<id>/{before,after}-{worktree,index,index-raw,index-flags}` entries, which keep every
   retained snapshot reachable. The two-level fan-out keeps per-operation rewrites small.
 * **Parents:** commits that an operation **orphaned**, meaning a ref moved from A to B where A is
   not an ancestor of B, or a ref was deleted. These are exactly the commits a user might want back.

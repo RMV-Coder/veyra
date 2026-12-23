@@ -5887,3 +5887,380 @@ fn submodule_add_refuses_a_linked_gitmodules() {
     assert!(!env.repo.join("sub2").exists());
     assert!(!env.git(&["ls-files"]).contains(".gitmodules"));
 }
+
+/// Mark `a` and `b` in the index.
+const MARK: &[&str] = &["update-index --assume-unchanged a", "update-index --skip-worktree b"];
+
+/// Copy a repository, with its files and `.git`.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let copy = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_dir(&path, &copy);
+        } else {
+            std::fs::copy(&path, &copy).unwrap();
+        }
+    }
+}
+
+impl Env {
+    /// Branches `main`, `other` (changes `a`, `b` and `e`) and `side` (changes `e`, adds `new`).
+    fn with_branches() -> Env {
+        let env = Env::new();
+        for file in ["a", "b", "c", "d", "e"] {
+            env.write(file, &format!("{file}\n"));
+        }
+        env.git(&["add", "."]);
+        env.git(&["commit", "-qm", "1"]);
+        env.steps(&["switch -qc other", "a=other a", "b=other b", "e=other e", "commit -qam other"]);
+        env.steps(&["switch -qc side main", "e=side e", "new=new", "add .", "commit -qm side"]);
+        env.steps(&["switch -q main", "m=m", "add m", "commit -qm 2"]);
+        env
+    }
+
+    /// [`Self::with_branches`], where `a` is assumed unchanged and `b` has the skip-worktree mark.
+    fn with_marks() -> Env {
+        let env = Env::with_branches();
+        env.steps(MARK);
+        env
+    }
+
+    /// `file=content` writes a file, `!file` deletes one, anything else is a Git command.
+    fn steps(&self, steps: &[&str]) {
+        for step in steps {
+            if let Some(file) = step.strip_prefix('!') {
+                std::fs::remove_file(self.repo.join(file)).unwrap();
+            } else if let Some((file, content)) = step.split_once('=').filter(|(f, _)| !f.contains(' ')) {
+                self.write(file, &format!("{content}\n"));
+            } else {
+                self.git(&step.split(' ').collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// The index with its marks, what `git status` says, and the files.
+    fn marked_state(&self) -> String {
+        let git = |args: &[&str]| self.git(args);
+        let files = format!("{:?}", exact_files(&self.repo));
+        format!("{}{}{}{files}", git(&["ls-files", "-v"]), git(&["ls-files", "-s"]), git(&["status", "--short"]))
+    }
+}
+
+/// What Veyra does to entries that are marked assume-unchanged (`h`) or skip-worktree (`S`) or only
+/// going to be added (`git add -N`) is what Git does.
+#[test]
+fn index_marks_survive_what_they_survive_in_git() {
+    require_git!();
+    /// `n` is only going to be added.
+    const N: &[&str] = &["n=n", "add -N n"];
+    const STAGED: &[&str] = &["n=n", "add -N n", "c=staged", "add c"];
+    /// Marked entries with staged changes.
+    const MARKED: &[&str] = &[
+        "update-index --no-assume-unchanged a",
+        "update-index --no-skip-worktree b",
+        "a=x",
+        "b=x",
+        "add a b",
+        MARK[0],
+        MARK[1],
+    ];
+    // What happens before, Veyra's command, and Git's if it's another one.
+    let cases: &[(&[&str], &str, &str)] = &[
+        (STAGED, "restore --staged c", ""),
+        (STAGED, "restore --staged .", ""),
+        (STAGED, "unstage c", "reset -q -- c"),
+        (N, "restore --staged n", ""),
+        (MARKED, "restore --staged a b", ""),
+        (MARKED, "reset -- a b", ""),
+        (MARKED, "reset", ""),
+        (MARKED, "reset --hard", ""),
+        (MARKED, "stash", ""),
+        (&["c=x", "stash -q", "update-index --assume-unchanged c"], "stash pop", ""),
+        (&[], "restore --source=other --staged --worktree a b", ""),
+        (N, "rm --cached d", ""),
+        (N, "rm --cached n", ""),
+        (N, "rm --cached a", ""),
+        (N, "rm d", ""),
+        (STAGED, "reset -- c", ""),
+        (STAGED, "reset -- n", ""),
+        (STAGED, "reset", ""),
+        (N, "reset HEAD~1", ""),
+        (N, "reset other", ""),
+        (STAGED, "reset --soft HEAD~1", ""),
+        (&["c=staged", "add c"], "reset --hard", ""),
+        (&["c=staged", "add c"], "reset --hard side", ""),
+        (&[], "reset --hard other", ""),
+        (STAGED, "switch -c topic", ""),
+        (N, "switch side", ""),
+        (N, "switch other", ""),
+        (&["switch -qc topic HEAD~1", "n=n", "add -N n"], "merge side", ""),
+        (&[], "merge side", ""),
+        (&[], "merge other", ""),
+        (&["e=mine", "commit -qam e"], "merge side", ""),
+        (&[], "cherry-pick side", ""),
+        (&[], "cherry-pick other", ""),
+        (&[], "revert HEAD", ""),
+        (&[], "rebase side", ""),
+        (&[], "rebase other", ""),
+        (&["c=x"], "stash", ""),
+        (&["c=x", "stash -q"], "stash pop", ""),
+        (&["c=x", "add c", "stash -q"], "stash pop --index", ""),
+        (N, "mv c c2", ""),
+        (N, "mv a a2", ""),
+        (N, "mv b b2", ""),
+        (N, "mv n n2", ""),
+        (&["dir/x=x", "dir/y=y", "add dir/x", "add -N dir/y"], "mv dir to", ""),
+        (STAGED, "commit -m x", ""),
+        (&["n=n", "add -N n", "a=x", "b=x", "c=x"], "commit -a -m x", ""),
+        (N, "add n", ""),
+        (&["a=x"], "add a", ""),
+        (&["n=n", "add -N n", "c=x"], "checkout -- c", ""),
+        // Files whose changes the marks hide: they are in the way of another version, as any changes.
+        (&["a=mine"], "switch other", ""),
+        (&["b=mine"], "switch other", ""),
+        (&["a=mine", "b=mine"], "switch side", ""),
+        (&["update-index --assume-unchanged m", "m=mine"], "switch side", ""),
+        (&["!b"], "switch other", ""),
+        (&["!a"], "switch other", ""),
+        (&["a=mine"], "reset --hard other", ""),
+        (&["b=mine"], "reset --hard other", ""),
+        (&["update-index --skip-worktree m", "m=mine"], "reset --hard side", ""),
+        (&["a=mine"], "reset --hard", ""),
+        (&["b=mine"], "reset --hard", ""),
+        (&["!a"], "reset --hard", ""),
+        (&["a=mine"], "checkout -- a", ""),
+        (&["a=mine", "b=mine", "c=mine"], "restore .", ""),
+        (&["b=mine"], "restore b", ""),
+        (&["b=mine"], "merge other", ""),
+        (&["a=mine", "b=mine"], "merge side", ""),
+        (&["b=mine"], "cherry-pick other", ""),
+        (&["a=mine"], "rebase other", ""),
+        (&["a=mine"], "rebase side", ""),
+        // `new` is in the way, whether or not it has the same content.
+        (&["new=mine", "add -N new"], "switch side", ""),
+        (&["new=new", "add -N new"], "switch side", ""),
+        (&["new/x=mine", "add -N new/x"], "switch side", ""),
+        (&["new=mine", "add -N new"], "reset side", ""),
+    ];
+    let template = Env::with_branches();
+    let check = |(before, command, git_command): &(&[&str], &str, &str)| {
+        let run = |program: &str, command: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = Env { repo: tmp.path().join("repo"), home: template.home.clone(), _tmp: tmp };
+            copy_dir(&template.repo, &env.repo);
+            // Git doesn't look into marked files whose times aren't those in the index.
+            env.steps(&["update-index --refresh"]);
+            env.steps(MARK);
+            env.steps(before);
+            let args: Vec<&str> = command.split(' ').collect();
+            let mut cmd = if program == "git" { Command::new("git") } else { env.veyra(&[]) };
+            env.apply(&mut cmd);
+            // The same commits get the same conflict markers.
+            for who in ["AUTHOR", "COMMITTER"] {
+                cmd.env(format!("GIT_{who}_DATE"), "2026-01-01T00:00:00Z");
+            }
+            let out = cmd.env("GIT_EDITOR", "true").current_dir(&env.repo).args(&args).output().unwrap();
+            // (Veyra calls the current version by the name of the branch.)
+            let state = env.marked_state().replace("<<<<<<< main", "<<<<<<< HEAD");
+            (out.status.success(), state, String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let git = run("git", if git_command.is_empty() { command } else { git_command });
+        let veyra = run("veyra", command);
+        ((veyra.0, &veyra.1) != (git.0, &git.1))
+            .then(|| format!("{before:?}, {command}:\nveyra {veyra:?}\ngit   {git:?}"))
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let parts = cases.chunks(cases.len().div_ceil(4));
+        let threads: Vec<_> = parts.map(|part| s.spawn(|| part.iter().filter_map(check).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{} of {} differ from Git:\n{}", wrong.len(), cases.len(), wrong.join("\n\n"));
+}
+
+/// Where Veyra keeps something that Git throws away without a way back, or lets a command go on that Git
+/// refuses, the marks and the files with them are still there.
+#[test]
+fn index_marks_where_veyra_is_more_careful_than_git() {
+    require_git!();
+    let tags = |env: &Env| env.git(&["ls-files", "-v"]).replace('\n', " ");
+    // Git deletes `n`.
+    let env = Env::with_marks();
+    env.steps(&["n=n", "add -N n"]);
+    env.ok(&["reset", "--hard"]);
+    assert_eq!(tags(&env), "h a S b H c H d H e H m ");
+    assert_eq!(env.read("n").as_deref(), Some("n\n"));
+    env.ok(&["undo"]);
+    assert_eq!(tags(&env), "h a S b H c H d H e H m H n ");
+
+    // Git refuses to stash with an intent to add, and resets `a` without stashing its content.
+    env.steps(&["a=mine", "b=mine", "c=x"]);
+    env.ok(&["stash"]);
+    assert_eq!(tags(&env), "h a S b H c H d H e H m H n ");
+    assert_eq!(env.git(&["status", "--short"]), " A n\n");
+    assert_eq!(env.git(&["show", "stash@{0}:a"]), "a\n");
+    env.ok(&["stash", "pop"]);
+    assert_eq!(tags(&env), "h a S b H c H d H e H m H n ");
+    assert_eq!(env.git(&["status", "--short"]), " M c\n A n\n");
+    for (file, content) in [("a", "mine\n"), ("b", "mine\n"), ("c", "x\n"), ("n", "n\n")] {
+        assert_eq!(env.read(file).as_deref(), Some(content), "{file}");
+    }
+
+    // Git deletes `a`, which isn't what is committed.
+    env.veyra(&["rm", "a"]).assert().failure().stderr(predicate::str::contains("local changes"));
+    // A hidden change doesn't show in `status` and `diff`, as in Git.
+    env.ok(&["checkout", "--", "c"]);
+    assert_eq!(env.ok(&["status", "--short"]), " M n\n");
+    assert!(!env.ok(&["diff"]).contains("mine"));
+}
+
+#[test]
+fn undo_brings_index_marks_back() {
+    require_git!();
+    let env = Env::with_marks();
+    env.steps(&["n=n", "add -N n", "c=staged", "add c"]);
+    // Each of these takes some of the marks away, or moves them.
+    let commands: &[&[&str]] = &[
+        &["switch", "-f", "other"],
+        &["reset", "side"],
+        &["reset", "--hard", "other"],
+        &["restore", "--staged", "."],
+        &["restore", "--staged", "n"],
+        &["rm", "--cached", "a", "b", "n"],
+        &["mv", "a", "a2"],
+        &["add", "n"],
+        &["stash", "-u"],
+        &["commit", "-am", "x"],
+    ];
+    for command in commands {
+        let before = env.marked_state();
+        env.ok(command);
+        let after = env.marked_state();
+        assert_ne!(before, after, "{command:?}");
+        env.ok(&["undo"]);
+        assert_eq!(env.marked_state(), before, "undo {command:?}");
+        env.ok(&["redo"]);
+        assert_eq!(env.marked_state(), after, "redo {command:?}");
+        env.ok(&["undo"]);
+    }
+
+    // Marks set after the operation stay when it is undone, and undoing what Git did leaves marks alone
+    // that were set in between.
+    env.ok(&["unstage", "c"]);
+    env.git(&["update-index", "--assume-unchanged", "d"]);
+    env.ok(&["undo"]);
+    assert!(env.git(&["ls-files", "-v"]).contains("h d\n"));
+    env.steps(&["update-index --assume-unchanged e", "add d", "c=again", "add c"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.git(&["show", ":c"]), "staged\n");
+    assert!(env.git(&["ls-files", "-v"]).contains("h e\n"));
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+/// The checkpoint has what is really in a file whose changes a mark hides.
+#[test]
+fn hidden_changes_are_checkpointed_and_come_back() {
+    require_git!();
+    let env = Env::with_marks();
+    env.steps(&["a=mine", "b=mine"]);
+    let mine = |env: &Env| (env.read("a").unwrap(), env.read("b").unwrap());
+    let both = ("mine\n".to_owned(), "mine\n".to_owned());
+    env.veyra(&["switch", "other"]).assert().failure().stderr(predicate::str::contains("marked assume-unchanged"));
+    env.veyra(&["reset", "--hard", "other"]).assert().failure().stderr(predicate::str::contains("take the mark off"));
+    assert_eq!(mine(&env), both);
+    env.ok(&["switch", "--force", "other"]);
+    assert_eq!(mine(&env), ("other a\n".into(), "other b\n".into()));
+    env.ok(&["undo"]);
+    assert_eq!(mine(&env), both);
+    env.ok(&["reset", "--hard"]);
+    assert_eq!(mine(&env), ("a\n".into(), "mine\n".into()));
+    env.ok(&["undo"]);
+    assert_eq!(mine(&env), both);
+
+    env.ok(&["checkpoint", "-m", "mine"]);
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["checkpoint", "list", "--json"])).unwrap();
+    let id = list[0]["id"].as_str().unwrap().to_owned();
+    env.steps(&["a=lost", "b=lost"]);
+    env.ok(&["checkpoint", "restore", &id]);
+    assert_eq!(mine(&env), both);
+    assert!(env.git(&["ls-files", "-v"]).starts_with("h a\nS b\n"));
+
+    // A checkpoint from before Veyra 1.3.25 has the staged content instead. It must not be taken for theirs.
+    let journal = env.repo.join(".git/veyra/oplog.jsonl");
+    env.steps(&["update-index --no-assume-unchanged a", "update-index --no-skip-worktree b"]);
+    env.steps(&["a=a", "b=b", "c=then"]);
+    env.ok(&["checkpoint", "-m", "old"]);
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let old = text.replace("\"index_flags\"", "\"unknown_field\"");
+    assert_ne!(text, old);
+    std::fs::write(&journal, old).unwrap();
+    env.steps(&["update-index --assume-unchanged a", "update-index --skip-worktree b", "a=mine", "b=mine", "c=now"]);
+    let list: serde_json::Value = serde_json::from_str(&env.ok(&["checkpoint", "list", "--json"])).unwrap();
+    let id = list[0]["id"].as_str().unwrap().to_owned();
+    env.ok(&["checkpoint", "restore", &id]);
+    assert_eq!(env.read("c").as_deref(), Some("then\n"));
+    assert_eq!(mine(&env), both);
+    env.steps(&["c=now"]);
+    env.ok(&["op", "restore", &id]);
+    assert_eq!(env.read("c").as_deref(), Some("then\n"));
+    assert_eq!(mine(&env), both);
+}
+
+#[test]
+fn a_failed_commit_leaves_index_marks_alone() {
+    require_git!();
+    let env = Env::with_marks();
+    env.steps(&["n=n", "add -N n", "c=x"]);
+    let hook = env.repo.join(".git/hooks/commit-msg");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let before = env.marked_state();
+    env.veyra(&["commit", "-am", "x"]).assert().failure();
+    assert_eq!(env.marked_state(), before);
+}
+
+/// A sparse checkout decides about the skip-worktree marks, as in Git.
+#[test]
+fn sparse_checkout_and_index_marks_agree_with_git() {
+    require_git!();
+    let run = |veyra: bool| {
+        let env = Env::with_marks();
+        env.steps(&["in/x=x", "in/y=y", "out/z=z", "add .", "commit -qm dirs"]);
+        let mut states = Vec::new();
+        let step = |args: &[&str]| {
+            if veyra {
+                env.ok(args);
+            } else {
+                let args: Vec<&str> = args.iter().map(|a| if *a == "sparse" { "sparse-checkout" } else { a }).collect();
+                env.git(&args);
+            }
+        };
+        let mut look = || states.push(env.marked_state());
+        step(&["sparse", "set", "in"]);
+        look();
+        // Not there and marked by hand: stays so while only the index changes.
+        env.steps(&["update-index --skip-worktree in/x", "!in/x", "c=staged", "add c"]);
+        step(&["restore", "--staged", "c"]);
+        look();
+        step(&["switch", "-c", "topic"]);
+        look();
+        env.steps(&["checkout -q -- c"]);
+        step(&["sparse", "set", "out"]);
+        look();
+        step(&["sparse", "disable"]);
+        look();
+        states
+    };
+    assert_eq!(run(true), run(false));
+
+    // A file that was put where the sparse checkout has none is not deleted if it was edited.
+    let env = Env::with_marks();
+    env.steps(&["in/x=x", "out/z=z", "add .", "commit -qm dirs"]);
+    env.ok(&["sparse", "set", "in"]);
+    env.steps(&["out/z=mine"]);
+    env.veyra(&["sparse", "set", "in", "docs"]).assert().failure().stderr(predicate::str::contains("local changes"));
+    assert_eq!(env.read("out/z").as_deref(), Some("mine\n"));
+}

@@ -124,6 +124,16 @@ impl Repo {
     }
 }
 
+/// Does the file with this metadata look like it is as recorded in `entry`? Not if in doubt.
+pub(crate) fn is_as_recorded(index: &State, entry: &Entry, meta: &gix::index::fs::Metadata) -> bool {
+    let Ok(stat) = Stat::from_fs(meta) else { return false };
+    let marked_as_edited = entry.stat.size == 0 && !entry.id.is_empty_blob();
+    stat.mtime == entry.stat.mtime
+        && stat.size == entry.stat.size
+        && !marked_as_edited
+        && i64::from(entry.stat.mtime.secs) < index_tick(index).0
+}
+
 fn entry_tick(entry: &Entry) -> Tick {
     Tick(entry.stat.mtime.secs.into(), entry.stat.mtime.nsecs)
 }

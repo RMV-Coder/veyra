@@ -251,7 +251,7 @@ fn commit_stat(repo: &Repo, c: &veyra_core::commit::CommitInfo) -> Result<Option
 
 /// Worktree state restricted to paths tracked in `tracked_in` (git diff ignores untracked files).
 fn worktree_flat(repo: &Repo, tracked_in: &[&FlatTree]) -> Result<FlatTree> {
-    let snap = repo.snapshot(&SnapshotOptions::default())?;
+    let snap = repo.snapshot(&SnapshotOptions { marked_files: false, ..Default::default() })?;
     let tracked: BTreeSet<_> = tracked_in.iter().flat_map(|t| t.keys()).collect();
     Ok(snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect())
 }

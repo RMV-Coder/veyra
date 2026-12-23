@@ -16,6 +16,7 @@ use gix::objs::tree::EntryKind;
 
 use crate::Repo;
 use crate::flat::{self, FlatEntry, FlatTree, PathChange};
+use crate::marks::MarkedChanges;
 
 /// Index-vs-worktree differences for tracked files, plus untracked files.
 #[derive(Debug, Default, Clone)]
@@ -71,8 +72,10 @@ pub struct Snapshot {
     pub flat: FlatTree,
     /// Untracked or modified files that were too large to snapshot.
     pub skipped: Vec<BString>,
-    /// Number of paths that differ from the index.
+    /// Number of paths that differ from the index, not counting `marked`.
     pub changed_vs_index: usize,
+    /// The files that differ from the index without the status showing it.
+    pub marked: MarkedChanges,
 }
 
 /// Options for [`Repo::snapshot`].
@@ -82,11 +85,14 @@ pub struct SnapshotOptions {
     pub max_file_size: u64,
     /// Extra glob patterns to exclude (in addition to `.gitignore`).
     pub exclude: Vec<String>,
+    /// Capture files as they are even if they are marked assume-unchanged or skip-worktree (default).
+    /// Otherwise those count as unchanged, like in the status.
+    pub marked_files: bool,
 }
 
 impl Default for SnapshotOptions {
     fn default() -> Self {
-        SnapshotOptions { max_file_size: 20 * 1024 * 1024, exclude: Vec::new() }
+        SnapshotOptions { max_file_size: 20 * 1024 * 1024, exclude: Vec::new(), marked_files: true }
     }
 }
 
@@ -661,12 +667,16 @@ impl Repo {
         let mut flat = flat::flat_from_index_state(&index);
         let excluded = |path: &BStr| options.exclude.iter().any(|p| pattern_selects(p, path));
 
+        let marked =
+            if options.marked_files { self.changed_marked_files(&index, |_| true)? } else { Default::default() };
+
         let mut skipped = Vec::new();
         let mut changed = 0usize;
         if !(changes.modified.is_empty()
             && changes.deleted.is_empty()
             && changes.untracked.is_empty()
-            && changes.conflicted.is_empty())
+            && changes.conflicted.is_empty()
+            && marked.is_empty())
         {
             let (mut pipeline, _) = self.git.filter_pipeline(None)?;
             let mut batch = crate::objects::BlobBatch::new(self);
@@ -676,7 +686,8 @@ impl Repo {
                     changed += 1;
                 }
             }
-            for path in changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked) {
+            let visible = changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked);
+            for path in visible.chain(marked.keys()) {
                 if excluded(path.as_ref()) {
                     continue;
                 }
@@ -690,12 +701,12 @@ impl Repo {
                 let previous = flat.get(path).map(|e| e.kind);
                 match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
                     Some((entry, _)) => {
-                        if flat.insert(path.clone(), entry) != Some(entry) {
+                        if flat.insert(path.clone(), entry) != Some(entry) && !marked.contains_key(path) {
                             changed += 1;
                         }
                     }
                     None => {
-                        if flat.remove(path).is_some() {
+                        if flat.remove(path).is_some() && !marked.contains_key(path) {
                             changed += 1;
                         }
                     }
@@ -704,7 +715,7 @@ impl Repo {
             batch.finish()?;
         }
         let tree = self.write_flat(&flat)?;
-        Ok(Snapshot { tree, flat, skipped, changed_vs_index: changed })
+        Ok(Snapshot { tree, flat, skipped, changed_vs_index: changed, marked })
     }
 
     /// What `commit -a` would record, without touching the index: the index's entries with every

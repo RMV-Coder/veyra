@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use veyra_core::gix::bstr::ByteSlice;
+use veyra_core::marks::{IndexMarks, MarkedChanges};
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{FlatTree, HeadState, ObjectId, Repo};
 
@@ -29,6 +30,12 @@ pub struct View {
     /// Raw `.git/index` bytes, stored only when the index has conflict stages (which a tree can't hold).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_blob: Option<String>,
+    /// Id of a blob with the marks of index entries: assume-unchanged, skip-worktree and intent to add
+    /// (see [`IndexMarks::encode`]). Empty if there are none, and absent from records made before
+    /// Veyra 1.3.25, which also have the content from the index for files whose changes such a mark
+    /// hides from the status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_flags: Option<String>,
     /// Commit being merged (`MERGE_HEAD`), if a merge was in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_head: Option<String>,
@@ -42,6 +49,7 @@ pub struct View {
 
 impl View {
     /// Do two views describe the same refs, HEAD, index and merge state (ignoring the worktree)?
+    /// The marks of index entries don't count: a change of just those is no operation of its own.
     pub fn same_repository_state(&self, other: &View) -> bool {
         self.head == other.head
             && self.refs == other.refs
@@ -55,6 +63,15 @@ impl View {
         match &self.head {
             HeadView::Detached(hex) => parse_id(hex).ok(),
             HeadView::Symbolic(name) => self.refs.get(name).and_then(|hex| parse_id(hex).ok()),
+        }
+    }
+
+    /// The marks of index entries, if they were recorded.
+    pub fn index_marks(&self, repo: &Repo) -> Result<Option<IndexMarks>> {
+        match self.index_flags.as_deref() {
+            None => Ok(None),
+            Some("") => Ok(Some(IndexMarks::default())),
+            Some(hex) => Ok(Some(IndexMarks::decode(&repo.read_blob(parse_id(hex)?)?)?)),
         }
     }
 
@@ -84,6 +101,8 @@ pub struct Captured {
     pub view: View,
     /// The worktree as a flat tree, when a snapshot was taken.
     pub worktree_flat: Option<FlatTree>,
+    /// The files in it whose changes the status doesn't show.
+    pub marked: MarkedChanges,
     /// Paths that differ between the index and the worktree.
     pub worktree_changes: usize,
 }
@@ -104,9 +123,11 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     } else {
         None
     };
+    let marks = repo.marks_of(&index)?;
+    let index_flags = if marks.is_empty() { String::new() } else { repo.write_blob(&marks.encode())?.to_string() };
     let merge_head = repo.merge_head()?.map(|id| id.to_string());
 
-    let (worktree, worktree_flat, skipped, changes) = match snapshot {
+    let (worktree, worktree_flat, skipped, changes, marked) = match snapshot {
         Some(opts) if repo.git().workdir().is_some() => {
             let snap = repo.snapshot(opts)?;
             (
@@ -114,13 +135,24 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
                 Some(snap.flat),
                 snap.skipped.iter().map(|p| p.to_str_lossy().into_owned()).collect(),
                 snap.changed_vs_index,
+                snap.marked,
             )
         }
-        _ => (None, None, Vec::new(), 0),
+        _ => (None, None, Vec::new(), 0, MarkedChanges::new()),
     };
     Ok(Captured {
-        view: View { head, refs, index_tree, index_blob, merge_head, worktree, skipped },
+        view: View {
+            head,
+            refs,
+            index_tree,
+            index_blob,
+            index_flags: Some(index_flags),
+            merge_head,
+            worktree,
+            skipped,
+        },
         worktree_flat,
+        marked,
         worktree_changes: changes,
     })
 }

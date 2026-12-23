@@ -48,7 +48,7 @@ pub(crate) fn scope(repo: &Repo, args: &ScopeArgs) -> Result<(FlatTree, FlatTree
         return Ok((head, index, "staged changes".into()));
     }
     // Uncommitted changes: tracked files as they are on disk (the snapshot stores their blobs).
-    let snap = repo.snapshot(&SnapshotOptions::default())?;
+    let snap = repo.snapshot(&SnapshotOptions { marked_files: false, ..Default::default() })?;
     let tracked: BTreeSet<_> = head.keys().chain(index.keys()).cloned().collect();
     let new: FlatTree = snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect();
     Ok((head, new, "uncommitted changes".into()))

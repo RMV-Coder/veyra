@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use gix::ObjectId;
-use gix::bstr::{BString, ByteSlice};
+use gix::bstr::BString;
 
 use crate::Repo;
-use crate::flat::{self, FlatTree};
+use crate::flat::{self, FlatTree, ancestors};
+use crate::marks::IndexMarks;
 use crate::worktree::{AttributeSource, Pathspec, SnapshotOptions, is_attributes_file};
 
 /// Why a path blocks a checkout.
@@ -57,16 +58,24 @@ impl Repo {
     /// changes (like `git switch`). HEAD itself is not changed.
     pub fn checkout_tree(&self, target_tree: ObjectId, force: bool) -> Result<usize> {
         let head = self.flat_head()?;
-        let index = self.flat_index()?;
+        let index_file = self.load_index()?;
+        let index = flat::flat_from_index_state(&index_file);
         let target = self.flat_from_tree(target_tree)?;
         let changes = self.worktree_changes()?;
         let dirty: BTreeSet<BString> = changes.dirty_tracked();
-        let untracked: BTreeSet<BString> = changes.untracked.iter().cloned().collect();
+        // A file that is only going to be added is as untracked as the others: nothing has its content.
+        let mut untracked: BTreeSet<BString> = changes.untracked.iter().cloned().collect();
+        let marks = self.marks_of(&index_file)?;
+        untracked.extend(marks.intents().map(|(p, _)| p.clone()));
+        let moves = flat::diff(&head, &target);
+        let moved: BTreeSet<&BString> = moves.iter().map(|c| &c.path).collect();
+        let marked = self.changed_marked_files(&index_file, |p| moved.contains(&p.to_owned()))?;
+        let sparse = self.sparse()?;
 
         let mut new_index = index.clone();
         let mut writes = Vec::new();
         let mut blockers = Vec::new();
-        for change in flat::diff(&head, &target) {
+        for change in &moves {
             let p = &change.path;
             let staged = index.get(p).copied();
             if staged != change.old {
@@ -78,6 +87,15 @@ impl Repo {
             }
             if dirty.contains(p) {
                 blockers.push(Blocker { path: p.clone(), reason: "local changes" });
+                continue;
+            }
+            // (What the sparse checkout leaves out isn't written, only deleted.)
+            let left_out = change.new.is_some() && sparse.as_ref().is_some_and(|s| !s.includes(p.as_ref()));
+            if marked.get(p).is_some_and(|m| !m.deleted) && !left_out {
+                blockers.push(Blocker {
+                    path: p.clone(),
+                    reason: "local changes; the file is marked assume-unchanged or skip-worktree",
+                });
                 continue;
             }
             if change.old.is_none() && change.new.is_some() {
@@ -117,7 +135,7 @@ impl Repo {
         }
         let count = writes.len();
         let stats = self.write_worktree(&writes, AttributeSource::Target(&new_index))?;
-        self.write_index_from_flat(&new_index, &stats)?;
+        self.write_index_with_marks(&new_index, &stats, &marks.carried_in_move(&index, &new_index))?;
         Ok(count)
     }
 
@@ -149,16 +167,21 @@ impl Repo {
         let old = self.head_commit_id()?;
         let target_tree = self.commit_tree_id(commit)?;
         let target = self.flat_from_tree(target_tree)?;
+        // Like in Git, the index has nothing but the target afterwards, so no intents to add.
+        let marks_after = |index: &FlatTree| -> Result<IndexMarks> {
+            Ok(self.index_marks()?.carried_in_move(index, &target).without_intents(|_| true))
+        };
         if mode == ResetMode::Hard {
             let index = self.flat_index()?;
             let snapshot = self.snapshot(&SnapshotOptions::default())?;
             let relevant: BTreeSet<&BString> = index.keys().chain(target.keys()).collect();
-            let current: FlatTree =
+            let mut current: FlatTree =
                 snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
+            self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
             let stats = self.apply_worktree(&current, &target, &target)?;
-            self.write_index_from_flat(&target, &stats)?;
+            self.write_index_with_marks(&target, &stats, &marks_after(&index)?)?;
         } else if mode == ResetMode::Mixed {
-            self.write_index_from_flat(&target, &BTreeMap::new())?;
+            self.write_index_with_marks(&target, &BTreeMap::new(), &marks_after(&self.flat_index()?)?)?;
         }
         let reflog = format!("reset: moving to {}", crate::short(&commit));
         self.update_head_target(commit, old, &reflog)?;
@@ -175,9 +198,11 @@ impl Repo {
         };
         let snapshot = self.snapshot(&SnapshotOptions::default())?;
         let tracked: BTreeSet<&BString> = index.keys().chain(source.keys()).collect();
+        // Like in Git, files that are marked as not being in the worktree are left alone.
+        let left_alone = |p: &BString| snapshot.marked.get(p).is_some_and(|m| m.marks.skip_worktree);
         let pick = |t: &FlatTree| -> FlatTree {
             t.iter()
-                .filter(|(p, _)| tracked.contains(p) && spec.matches(p.as_ref()))
+                .filter(|(p, _)| tracked.contains(p) && spec.matches(p.as_ref()) && !left_alone(p))
                 .map(|(p, e)| (p.clone(), *e))
                 .collect()
         };
@@ -188,6 +213,13 @@ impl Repo {
             && !spec.is_all()
             && let Some(arg) = spec.args.first()
         {
+            if snapshot.marked.keys().any(|p| spec.matches(p.as_ref())) {
+                bail!(
+                    "'{}' is marked skip-worktree, so your version of it is kept\n  \
+                     hint: `git update-index --no-skip-worktree <file>` takes the mark off",
+                    arg.text
+                );
+            }
             bail!("pathspec '{}' did not match any tracked file", arg.text);
         }
         let changed: Vec<BString> = flat::diff(&current, &target).into_iter().map(|c| c.path).collect();
@@ -210,7 +242,8 @@ impl Repo {
     }
 
     /// `git restore --staged [--source=<tree>] <paths>` — make index entries match HEAD (or a tree).
-    pub fn restore_staged(&self, spec: &Pathspec, source_tree: Option<ObjectId>) -> Result<Vec<BString>> {
+    /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks.
+    pub fn restore_staged(&self, spec: &Pathspec, source_tree: Option<ObjectId>, reset: bool) -> Result<Vec<BString>> {
         let index = self.flat_index()?;
         let source = match source_tree {
             Some(t) => self.flat_from_tree(t)?,
@@ -228,8 +261,15 @@ impl Repo {
             };
             changed.push(change.path);
         }
+        let marks = self.index_marks()?;
+        let marks = if reset { marks.carried_in_move(&index, &new_index) } else { marks.carried(&index, &new_index) };
+        // An intent to add is something staged that the source doesn't have.
+        let forgotten: BTreeSet<BString> =
+            marks.intents().map(|(p, _)| p.clone()).filter(|p| spec.matches(p.as_ref())).collect();
+        changed.extend(forgotten.iter().filter(|p| !new_index.contains_key(*p)).cloned());
         if !changed.is_empty() {
-            self.write_index_from_flat(&new_index, &BTreeMap::new())?;
+            let marks = marks.without_intents(|p| forgotten.contains(p));
+            self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks)?;
         }
         Ok(changed)
     }
@@ -242,10 +282,4 @@ pub enum SwitchTarget {
     Branch(String),
     /// Detach HEAD at a commit.
     Detach(ObjectId),
-}
-
-/// All proper ancestors of a slash-separated path, nearest first: `a/b/c` → `a/b`, `a`.
-fn ancestors(path: &BString) -> impl Iterator<Item = BString> + '_ {
-    let bytes = path.as_bytes();
-    bytes.iter().enumerate().rev().filter(|(_, b)| **b == b'/').map(move |(i, _)| BString::from(&bytes[..i]))
 }

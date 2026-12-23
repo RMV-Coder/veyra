@@ -145,6 +145,12 @@ pub fn path_is_within(path: &BStr, prefix: &BStr) -> bool {
     path == prefix || (path.starts_with(prefix.as_bytes()) && path.get(prefix.len()) == Some(&b'/'))
 }
 
+/// All proper ancestors of a slash-separated path, nearest first: `a/b/c` → `a/b`, `a`.
+pub(crate) fn ancestors(path: &BString) -> impl Iterator<Item = BString> + '_ {
+    let bytes = path.as_bytes();
+    bytes.iter().enumerate().rev().filter(|(_, b)| **b == b'/').map(move |(i, _)| BString::from(&bytes[..i]))
+}
+
 impl Repo {
     /// Flatten the tree `tree_id` (recursively) into a [`FlatTree`].
     pub fn flat_from_tree(&self, tree_id: ObjectId) -> Result<FlatTree> {

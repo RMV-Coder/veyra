@@ -310,7 +310,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     let changed = journal(ctx, &repo, if args.staged { "unstage" } else { "restore" }, touches_worktree, || {
         let mut changed = Vec::new();
         if args.staged {
-            changed.extend(repo.restore_staged(&spec, source_tree)?);
+            changed.extend(repo.restore_staged(&spec, source_tree, false)?);
         }
         if touches_worktree {
             changed.extend(repo.restore_worktree(&spec, if args.staged { None } else { source_tree })?);
@@ -551,10 +551,11 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     let log = veyra_ops::OpLog::open(&repo)?;
     let tx = log.begin(if args.amend { "amend" } else { "commit" }, &ctx.argv, false)?;
     let original_index = tx.before.view.index_tree_id()?;
+    let original_marks = repo.index_marks()?;
     // Like git's temporary index for `commit -a`: if anything below fails, the index is put back.
     let restore_index = |repo: &veyra_core::Repo| -> Result<()> {
         let flat = repo.flat_from_tree(original_index)?;
-        repo.write_index_from_flat(&flat, &Default::default())
+        repo.write_index_with_marks(&flat, &Default::default(), &original_marks)
     };
     let prepared = (|| -> Result<String> {
         if args.all {

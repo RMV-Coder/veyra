@@ -484,7 +484,7 @@ pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: V
         }
         let spec = pathspec(ctx, &repo, &all)?;
         let changed = journal(ctx, &repo, "unstage", false, || {
-            let changed = repo.restore_staged(&spec, None)?;
+            let changed = repo.restore_staged(&spec, None, true)?;
             let n = changed.len();
             Ok((changed, format!("unstage {}", plural(n, "path"))))
         })?;

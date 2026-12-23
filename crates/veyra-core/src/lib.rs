@@ -25,6 +25,7 @@ pub mod hooks;
 pub mod impact;
 pub mod index;
 pub mod maintenance;
+pub mod marks;
 pub mod merge;
 pub mod notes;
 pub mod objects;
@@ -49,6 +50,7 @@ pub mod worktree;
 pub mod worktrees;
 
 pub use flat::{FlatEntry, FlatTree, PathChange};
+pub use marks::IndexMarks;
 pub use repo::{HeadState, Repo};
 
 /// Re-export of the gitoxide crate so downstream crates use the exact same version.

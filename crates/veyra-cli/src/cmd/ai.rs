@@ -227,14 +227,15 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
 
     let trailer = ("Assisted-by".to_owned(), assisted_by(&reply, &settings(&repo)));
     let mut chosen: Vec<&veyra_core::patch::ChangeUnit> = Vec::new();
+    let marks = repo.index_marks()?;
     for (c, ids) in plan.commits.iter().zip(&groups) {
         chosen.extend(units.iter().filter(|u| ids.contains(&u.id)));
         let partial = repo.apply_units(&head, &index, &chosen)?;
-        repo.write_index_from_flat(&partial, &Default::default())?;
+        repo.write_index_with_marks(&partial, &Default::default(), &marks)?;
         let message = veyra_core::commit::add_trailers(&c.message, std::slice::from_ref(&trailer));
         if let Err(err) = super::repo::commit(ctx, commit_args_like(&args, message)) {
             // Put the full staged state back so nothing is lost; earlier commits stay (undoable).
-            repo.write_index_from_flat(&index, &Default::default())?;
+            repo.write_index_with_marks(&index, &Default::default(), &marks)?;
             return Err(err);
         }
     }
