@@ -5900,7 +5900,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         if path.is_dir() {
             copy_dir(&path, &copy);
         } else {
-            std::fs::copy(&path, &copy).unwrap();
+            std::fs::copy(&path, &copy).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
     }
 }
@@ -5909,6 +5909,10 @@ impl Env {
     /// Branches `main`, `other` (changes `a`, `b` and `e`) and `side` (changes `e`, adds `new`).
     fn with_branches() -> Env {
         let env = Env::new();
+        // The repository gets copied, and Git's maintenance goes on in the background after a commit,
+        // with files that come and go.
+        env.git(&["config", "maintenance.auto", "false"]);
+        env.git(&["config", "gc.auto", "0"]);
         for file in ["a", "b", "c", "d", "e"] {
             env.write(file, &format!("{file}\n"));
         }

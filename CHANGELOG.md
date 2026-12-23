@@ -3,6 +3,11 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.26
+
+- 1.3.25 as described below, which was tagged but not published: one of its new tests failed on macOS.
+  The fault was in the test. Veyra itself is the same.
+
 ## 1.3.25
 
 - **Fixed:** commands that rewrite the index dropped the marks that `git update-index
