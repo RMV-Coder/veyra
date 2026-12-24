@@ -338,6 +338,7 @@ impl Repo {
     /// link, wherever that leads. Fails if the path is outside the repository or goes through a link
     /// in it: what is below a link is somewhere else.
     pub fn to_repo_path(&self, cwd: &Path, user_path: &str) -> Result<BString> {
+        crate::worktree::refuse_empty(user_path)?;
         let workdir = std::fs::canonicalize(self.workdir()?)?;
         let outside = || anyhow!("'{user_path}' is outside the repository at {}", without_verbatim_prefix(&workdir));
         // `..` is relative to where the current directory really is.
@@ -408,7 +409,7 @@ fn path_below<'p>(path: &'p Path, workdir: &Path) -> Option<&'p Path> {
 }
 
 /// Is `path` written in a way (`dir/`, `dir/.`) that only a directory can have?
-fn names_a_directory(path: &str) -> bool {
+pub(crate) fn names_a_directory(path: &str) -> bool {
     let path = path.strip_suffix('.').unwrap_or(path);
     path.ends_with(std::path::is_separator)
 }

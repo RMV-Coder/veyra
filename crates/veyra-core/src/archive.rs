@@ -215,6 +215,7 @@ impl Repo {
     pub fn archive(&self, commit: ObjectId, format: ArchiveFormat, prefix: &str, paths: &[String]) -> Result<Vec<u8>> {
         let info = self.commit_info(commit)?;
         let flat = self.flat_from_tree(info.tree)?;
+        paths.iter().try_for_each(|p| crate::worktree::refuse_empty(p))?;
         let selects =
             |wanted: &str, p: &str| p == wanted || p.starts_with(&format!("{}/", wanted.trim_end_matches('/')));
         // (Plain names also work without a working tree.)

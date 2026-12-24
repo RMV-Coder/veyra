@@ -8612,7 +8612,7 @@ fn magic_differs_from_git(template: &Env, dir: &str, command: &str, undo: bool) 
             // Git calls them differently, and `veyra` has no `-q` here.
             "discard" if !veyra => args[0] = "restore",
             "unstage" if !veyra => args.splice(..1, ["restore", "--staged"]).for_each(drop),
-            "clean" if veyra => args[1] = "-fd",
+            "clean" if veyra => args[1] = if args[1] == "-fq" { "-f" } else { "-fd" },
             _ => {}
         }
         let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
@@ -8628,7 +8628,8 @@ fn magic_differs_from_git(template: &Env, dir: &str, command: &str, undo: bool) 
             veyra.0, veyra.1, git.0, git.1
         ));
     }
-    if undo {
+    // (There is nothing to undo if nothing changed.)
+    if undo && veyra.1 != before {
         env.ok(&["undo"]);
         assert_eq!(env.marked_state(), before, "undo {command}");
         env.ok(&["redo"]);
@@ -8676,10 +8677,7 @@ fn pathspec_magic_selects_what_it_does_in_git_to_look_at() {
     }
     assert_all(&cases, |(dir, command)| {
         let run = |veyra: bool| {
-            let mut args: Vec<&str> = command.split(' ').collect();
-            if !veyra && args[0] == "grep" {
-                args.insert(1, "--full-name");
-            }
+            let args: Vec<&str> = command.split(' ').collect();
             let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), String::from_utf8(out.stdout).unwrap(), said)
@@ -9640,4 +9638,533 @@ fn saved_ignored_files_are_never_sent() {
     assert!(!git_cmd(&env, &["cat-file", "-e", secret]).output().unwrap().status.success());
     env.ok(&["switch", "o"]);
     env.ok(&["undo"]);
+}
+
+/// Commands touch the files that the paths name, and no others: those that Git touches, also in a directory.
+#[test]
+fn paths_name_the_files_that_they_do_in_git() {
+    require_git!();
+    let template = magic_env();
+    // `f` and `u` are files. An argument after a space that nothing follows is empty.
+    let both = [
+        "f/",
+        "f/ g",
+        "d/f/",
+        "f/.",
+        "./f//",
+        "d/",
+        "d/s/ g",
+        "./",
+        "*/",
+        "d*/",
+        ":(literal)f/",
+        ":(icase)F/",
+        "",
+        "f ",
+    ];
+    let commands = [
+        "add",
+        "add -u",
+        "restore",
+        "restore --staged",
+        "restore --source=old -S -W",
+        "checkout old --",
+        "reset old --",
+        "rm -rfq",
+        "clean -fq",
+    ];
+    let mut cases: Vec<(&str, String)> = Vec::new();
+    for command in commands {
+        // (Git for Windows doesn't say that `add f/` finds nothing, see below.)
+        let is_same = |paths: &&&str| command != "add" || !paths.to_lowercase().contains("f/");
+        cases.extend(both.iter().filter(is_same).map(|paths| ("", format!("{command} {paths}"))));
+        if command == "add" {
+            continue;
+        }
+        cases.extend(["../f/", "f/", ":/f/", "s/ ../g", ""].iter().map(|paths| ("d", format!("{command} {paths}"))));
+    }
+    let more = [
+        ("", "restore --source=old f/"),
+        ("", "restore --source=old gone/"),
+        ("", "checkout f/"),
+        ("", "checkout "),
+        ("", "checkout old "),
+        ("", "checkout old f/"),
+        ("", "checkout -- f/"),
+        ("", "reset -- f/"),
+        ("", "reset "),
+        ("", "rm -fq --cached f/"),
+        ("", "rm -rfq --cached "),
+        ("", "clean -fdq u/"),
+        ("", "clean -fdq "),
+        ("", "clean -fdq u n/"),
+        ("", "mv f/ z"),
+        ("", "mv  z"),
+        ("", "mv f "),
+    ];
+    cases.extend(more.map(|(dir, command)| (dir, command.to_owned())));
+    assert_all(&cases, |(dir, command)| magic_differs_from_git(&template, dir, command, false));
+
+    let env = template.copy();
+    let before = env.marked_state();
+    for args in ["f/", "f/ g", "u/", "g u/", "-f u/", "-A f/", "f/.", "./f//", ":(literal)f/", ":(icase)F/", "../d/f/"]
+    {
+        let dir = if args.starts_with("..") { "d" } else { "." };
+        let out = env.veyra(&[&["-C", dir, "add"][..], &args.split(' ').collect::<Vec<_>>()].concat()).assert().code(1);
+        assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("did not match"), "{args}");
+        assert_eq!(env.marked_state(), before, "add {args}");
+    }
+}
+
+/// The directory of a submodule is a directory, so `sub/` is its entry in the index.
+#[test]
+fn a_submodule_can_be_named_as_a_directory() {
+    require_git!();
+    let env = Env::new();
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.steps(&["f=f", "add f", "commit -qm f"]);
+    let id = env.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    env.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{id},sub")]);
+    std::fs::create_dir(env.repo.join("sub")).unwrap();
+    for command in ["reset -- sub/", "restore --staged sub/", "rm -rfq --cached sub/", "reset -- sub/.", "reset -- f/"]
+    {
+        assert_eq!(magic_differs_from_git(&env, "", command, false), None);
+    }
+    for path in ["sub/", "sub", "sub/x"] {
+        let args = ["diff", "--staged", "--name-only", "--", path];
+        assert_eq!(env.ok(&args), env.git(&args), "{path}");
+    }
+}
+
+/// `add -u` never adds a file that isn't tracked, whatever paths it is given.
+#[test]
+fn add_u_with_paths_leaves_untracked_files_alone() {
+    require_git!();
+    let template = magic_env();
+    // A file in the place of a directory with tracked files, and the other way round; and one only going to be added.
+    template.steps(&["rm -q -r -f --cached d/i", "d/new=new", "add -N d/new", "!g", "g/in=in", "!a.rs"]);
+    std::fs::remove_dir_all(template.repo.join("d/s")).unwrap();
+    template.steps(&["d/s=file"]);
+    let paths =
+        ["", ".", "d", "d/s", "g", "g/in", "u", "n", "d/u", "f u", "a.rs", "nope", ":/", "*", "*u", ":!f", "d :!d/f"];
+    let mut cases: Vec<(&str, String)> = Vec::new();
+    for paths in paths {
+        cases.extend(["", "d"].map(|dir| (dir, format!("add -u {paths}").trim_end().to_owned())));
+    }
+    cases.extend(
+        ["add -A", "add -A d", "add -A .", "add d/s", "add -f -u d", "add g/in", "add d/new"]
+            .map(|c| ("", c.to_owned())),
+    );
+    cases.extend(["add -A", "add -A .", "add -A s"].map(|command| ("d", command.to_owned())));
+    assert_all(&cases, |(dir, command)| magic_differs_from_git(&template, dir, command, command == "add -u d"));
+
+    let env = template.copy();
+    env.steps(&["d/secret.txt=s"]);
+    let said = env.ok(&["add", "-u", "d"]);
+    assert!(!said.contains("secret"), "{said}");
+    assert!(git_status(&env).contains("?? d/secret.txt\n"));
+}
+
+/// `clean` stays in the current directory, unless paths say otherwise. With paths, `-d` changes nothing, as in Git.
+#[test]
+fn clean_removes_what_git_does() {
+    require_git!();
+    let template = magic_env();
+    template.write(".git/info/exclude", "*.ign\n");
+    template.steps(&["n/i.ign=i", "d/i.ign=i", "o/i.ign=i", "n/s/t/z=u", "(n)/x=u"]);
+    let cases = [
+        ("", ""),
+        ("d", ""),
+        ("d/s", ""),
+        ("n", ""),
+        ("n/s", ""),
+        ("", "."),
+        ("", "./"),
+        ("d", "."),
+        ("d", ".."),
+        ("n", "."),
+        ("n", "s"),
+        ("", "n"),
+        ("", "n/"),
+        ("", "n*"),
+        ("", "n/*"),
+        ("", "n/s"),
+        ("", "n/s/"),
+        ("", "n/s/y"),
+        ("", "u"),
+        ("", "u n/x"),
+        ("", "d"),
+        ("", "d/n"),
+        ("d", "n"),
+        ("d", ":/n"),
+        ("d", ":/"),
+        ("d", "../n/s ."),
+        ("", "?"),
+        ("", "*"),
+        ("", "*/s"),
+        ("", "n/?/"),
+        ("", "n/*/"),
+        ("", "n/s/?/"),
+        ("", "(?)/"),
+        ("", "(*/"),
+        ("", "n/?"),
+        ("", "(n)"),
+        ("", ":(icase)N"),
+        ("", ":(glob)n"),
+        ("", ":(glob)*"),
+        ("", ":(glob)n/*"),
+        ("", ":(glob)n/*/"),
+        ("", ":(glob)(*/"),
+        ("", ":(glob)*/x"),
+        ("", ":(glob)**/x"),
+        ("", "f"),
+        ("", "nope"),
+        ("", "o"),
+        ("", "n/i.ign"),
+        ("", ":!n"),
+        ("d", ":!u"),
+    ];
+    let mut all: Vec<(&str, String)> = Vec::new();
+    for (dir, paths) in cases {
+        all.extend(["clean -fq", "clean -fdq"].map(|c| (dir, format!("{c} {paths}").trim_end().to_owned())));
+    }
+    assert_all(&all, |(dir, command)| magic_differs_from_git(&template, dir, command, *dir == "d"));
+
+    // `-n` says what `-f` does.
+    for (dir, args) in [("d", &[][..]), ("d", &["-d"]), ("", &["n"]), ("d", &["../n/s", "u"])] {
+        let env = template.copy();
+        let dry = env.ok(&[&["-C", &format!("./{dir}"), "clean", "-n"], args].concat());
+        let done = env.ok(&[&["-C", &format!("./{dir}"), "clean", "-f"], args].concat());
+        assert_eq!(dry.replace("Would remove ", "Removing "), done, "{args:?} in {dir}");
+        assert!(!done.is_empty());
+    }
+
+    // Ignored files stay. (With such a pattern, Git deletes those too.)
+    let env = template.copy();
+    env.ok(&["clean", "-f", "*/"]);
+    let left = ["n/x", "n/s/y", "n/i.ign", "o/i.ign", "d/i.ign"].map(|path| env.repo.join(path).exists());
+    assert_eq!(left, [false, false, true, true, true]);
+    // `?/` doesn't match `n/s/`, so it isn't for all that is in `n`.
+    let env = template.copy();
+    let before = env.marked_state();
+    env.ok(&["clean", "-f", "?/"]);
+    assert_eq!(env.marked_state(), before);
+
+    // Another repository stays, and so does an empty directory. (Git deletes an empty one.)
+    let env = template.copy();
+    env.write("n/repo/x", "x\n");
+    git_in(&env, &env.repo.join("n/repo"), &["init", "-q"]);
+    std::fs::create_dir(env.repo.join("empty")).unwrap();
+    env.ok(&["clean", "-f", "."]);
+    assert_eq!(env.read("n/repo/x").as_deref(), Some("x\n"));
+    assert!(env.repo.join("n/repo/.git").is_dir() && env.repo.join("empty").is_dir());
+}
+
+/// `reset <commit> -- <paths>` puts the commit's version of these files into the index, and changes nothing else.
+#[test]
+fn reset_of_paths_to_a_commit_matches_git() {
+    require_git!();
+    let template = old_and_new_env();
+    template.steps(&[
+        "f=staged",
+        "d/a=staged",
+        "add f d/a",
+        "f=mine",
+        "more=staged",
+        "add more",
+        "add -N new",
+        "un=un",
+    ]);
+    // In the commits, `swap` is a file or `swap/in` is.
+    let swapped = template.copy();
+    swapped.steps(&["rm -q -r --cached swap"]);
+    std::fs::remove_dir_all(swapped.repo.join("swap")).unwrap();
+    swapped.steps(&["swap=file", "add swap"]);
+    let cases = [
+        ("", "reset old -- f"),
+        ("", "reset old f"),
+        ("", "reset old -- ."),
+        ("", "reset old ."),
+        ("", "reset HEAD~1 -- f x"),
+        ("", "reset old^{tree} -- f"),
+        ("", "reset HEAD -- f"),
+        ("", "reset new -- f"),
+        // Only in the commit, only in the index, in neither.
+        ("", "reset old -- gone"),
+        ("", "reset old gone"),
+        ("", "reset old -- new"),
+        ("", "reset old -- more"),
+        ("", "reset old -- un"),
+        ("", "reset old -- nope"),
+        ("", "reset old nope"),
+        ("", "reset old -- d"),
+        ("", "reset old d/"),
+        ("", "reset old -- d/*"),
+        ("", "reset old -- :!f"),
+        ("", "reset old . :!d"),
+        ("", "reset --mixed old -- f"),
+        ("d", "reset old -- a"),
+        ("d", "reset old a"),
+        ("d", "reset old -- ../f"),
+        ("d", "reset old -- ."),
+        ("d", "reset old -- :/f"),
+        ("d", "reset old:d -- :/a"),
+        // Mistakes.
+        ("", "reset nope -- f"),
+        ("", "reset old:f -- f"),
+        ("", "reset f -- d"),
+        ("", "reset nope f"),
+        ("", "reset f nope"),
+        ("", "reset f d"),
+        ("", "reset --hard old -- f"),
+        ("", "reset --hard old f"),
+        ("", "reset --hard -- f"),
+        ("", "reset --soft old -- f"),
+        ("", "reset --soft -- f"),
+        // A file in the place of a directory.
+        ("", "reset old -- swap"),
+        ("", "reset old -- swap/in"),
+        ("", "reset old swap"),
+    ];
+    let check = |template: &Env, (dir, command): &(&str, &str)| {
+        magic_differs_from_git(template, dir, command, !command.contains("nope"))
+    };
+    assert_all(&cases, |case| check(&template, case));
+    let cases = [
+        "reset new -- swap/in",
+        "reset new -- swap",
+        "reset old -- swap",
+        "reset -- swap/in",
+        "reset -- .",
+        "reset new swap/in",
+    ];
+    assert_all(&cases.map(|command| ("", command)), |case| check(&swapped, case));
+
+    let env = template.copy();
+    let said = env.ok(&["reset", "old", "--", "f"]);
+    assert!(said.contains('f') && said.contains("old"), "{said}");
+    let undone = env.ok(&["undo"]);
+    assert!(undone.starts_with("Undid reset"), "{undone}");
+}
+
+/// The index never has both a file and something in a directory of that name. Git can't make a commit from that.
+#[test]
+fn the_index_never_has_a_file_and_a_directory_of_one_name() {
+    require_git!();
+    let env = Env::new();
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.steps(&[
+        "pit/in=in",
+        "k=k",
+        "add .",
+        "commit -qm dir",
+        "tag dir",
+        "rm -q -r pit",
+        "pit=file",
+        "add pit",
+        "commit -qm file",
+        "tag file",
+    ]);
+    // Staged as a file, and a directory on disk; and the other way round.
+    let dir_on_disk = env.copy();
+    dir_on_disk.steps(&["!pit", "pit/in=in", "pit/more=more"]);
+    let file_on_disk = env.copy();
+    file_on_disk.steps(&["reset -q --hard dir"]);
+    std::fs::remove_dir_all(file_on_disk.repo.join("pit")).unwrap();
+    file_on_disk.steps(&["pit=file"]);
+    for template in [&dir_on_disk, &file_on_disk] {
+        for command in ["add pit/in", "add pit", "add -u pit", "add -u", "add .", "add -A", "commit -qam x"] {
+            assert_eq!(magic_differs_from_git(template, "", command, false), None);
+        }
+    }
+    let one_of_them = |env: &Env| {
+        let index = env.git(&["ls-files"]);
+        assert!(!(index.contains("pit\n") && index.contains("pit/")), "{index}");
+        env.git(&["write-tree"]);
+        env.ok(&["status"]);
+    };
+    // These refuse, where Git replaces the staged file (see COMPATIBILITY.md). Whatever they do, the index is valid.
+    for (template, at) in [(&env, "dir"), (&dir_on_disk, "dir"), (&file_on_disk, "file"), (&file_on_disk, "dir")] {
+        for command in ["restore --staged", "restore --staged --worktree", "restore", "checkout", "reset"] {
+            for path in ["pit/in", "pit", "."] {
+                let env = template.copy();
+                let mut args: Vec<&str> = command.split(' ').collect();
+                let source = format!("--source={at}");
+                args.extend(if command.starts_with("restore") {
+                    vec![source.as_str(), path]
+                } else {
+                    vec![at, "--", path]
+                });
+                let _ = env.veyra(&args).output().unwrap();
+                one_of_them(&env);
+            }
+        }
+    }
+}
+
+/// `grep` searches the current directory, and names the files as they are named from there, like Git.
+#[test]
+fn grep_in_a_directory_matches_git() {
+    require_git!();
+    let env = magic_env();
+    env.steps(&["tag new HEAD"]);
+    let searches = [
+        "mine",
+        "-l mine",
+        "-c mine",
+        "-n mine",
+        "--cached -l staged",
+        "-l old old",
+        "old old",
+        "-c old old",
+        "mine -- .",
+        "-l mine -- s",
+        "-l mine -- ..",
+        "-l mine -- :/",
+        "-c mine -- ../f",
+        "mine -- :!f",
+        "-l mine -- f/",
+        "-l mine -- ",
+        "-l old old -- :/f",
+        "-l --full-name mine",
+        "--full-name old old -- :/",
+        "nothing-like-it",
+    ];
+    let cases: Vec<(&str, &str)> = ["", "d", "d/s", "n"].iter().flat_map(|dir| searches.map(|s| (*dir, s))).collect();
+    assert_all(&cases, |(dir, search)| {
+        let args: Vec<&str> = std::iter::once("grep").chain(search.split(' ')).collect();
+        let [git, veyra] = [false, true].map(|veyra| {
+            let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        });
+        (git != veyra).then(|| format!("grep {search} in {dir:?}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+    // `--json` has paths from the top, as everywhere.
+    let found: serde_json::Value = serde_json::from_str(&env.ok(&["-C", "d/s", "grep", "--json", "mine"])).unwrap();
+    assert_eq!(found, serde_json::json!([{"path": "d/s/f", "line": 1, "text": "mine"}]));
+}
+
+/// The commands that only look take paths as Git does.
+#[test]
+fn paths_name_the_files_that_they_do_in_git_to_look_at() {
+    require_git!();
+    let env = magic_env();
+    let mut cases: Vec<(&str, String)> = Vec::new();
+    for paths in ["f/", "d/", "d/f/ g", "", "f ", ".", "*/", ":(icase)F/"] {
+        let commands =
+            ["diff --name-only --", "diff --staged --name-only --", "diff --name-only old --", "log --format=%s --"];
+        cases.extend(commands.map(|command| ("", format!("{command} {paths}"))));
+    }
+    cases.extend(
+        ["diff --name-only ", "log --format=%s ", "archive HEAD f/", "archive HEAD "].map(|c| ("", c.to_owned())),
+    );
+    cases.extend(
+        ["diff --name-only -- ", "diff --name-only", "log --format=%s -- ../f/", "log --format=%s"]
+            .map(|c| ("d", c.to_owned())),
+    );
+    assert_all(&cases, |(dir, command)| {
+        let run = |veyra: bool| {
+            let mut args: Vec<&str> = command.split(' ').collect();
+            if veyra && args[0] == "log" {
+                args[1] = "--json";
+            }
+            let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
+            let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+            if veyra && args[0] == "log" && out.status.success() {
+                let log: serde_json::Value = serde_json::from_str(&said).unwrap();
+                said =
+                    log.as_array().unwrap().iter().map(|c| format!("{}\n", c["summary"].as_str().unwrap())).collect();
+            }
+            (out.status.success(), if args[0] == "archive" { String::new() } else { said })
+        };
+        let (git, veyra) = (run(false), run(true));
+        (git != veyra).then(|| format!("{command} in {dir:?}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+}
+
+/// An empty path is what a script passes if a variable isn't set. It never means everything: every command that takes
+/// paths refuses it before anything happens.
+#[test]
+fn an_empty_path_is_refused_by_every_command() {
+    require_git!();
+    let env = old_and_new_env().copy();
+    env.steps(&["n1=n1", "f=staged", "d/a=staged", "add f d/a", "f=mine", "d/a=mine"]);
+    env.ok(&["checkpoint", "-m", "x"]);
+    let id: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let id = id[0]["id"].as_str().unwrap().to_owned();
+    let before = env.marked_state();
+    let journal = || std::fs::read(env.repo.join(".git/veyra/oplog.jsonl")).unwrap();
+    let entries = journal();
+    let commands = [
+        "restore",
+        "restore --staged",
+        "restore -S -W",
+        "restore --source=old",
+        "discard",
+        "unstage",
+        "checkout --",
+        "checkout old --",
+        "checkout old",
+        "checkout f",
+        "checkout",
+        "reset",
+        "reset --",
+        "reset old --",
+        "reset old",
+        "reset --hard",
+        "add",
+        "add -u",
+        "add -A",
+        "add -p",
+        "rm -r -f",
+        "rm --cached -r -f",
+        "rm -n -r",
+        "rm -r --ignore-unmatch",
+        "mv f",
+        "clean -f",
+        "clean -f -d",
+        "clean -n",
+        "diff --",
+        "diff",
+        "diff --staged --stat --",
+        "log --",
+        "log",
+        "grep mine --",
+        "archive HEAD",
+        "blame",
+        "checkpoint diff ID --",
+        "checkpoint restore ID",
+        "submodule init",
+        "submodule update",
+        "ai resolve",
+        "intent suggest --dry-run",
+        "rerere forget",
+    ];
+    let refuses = |dir: &str, args: &[&str]| {
+        let said = env.veyra(args).current_dir(env.repo.join(dir)).assert().code(1).stdout("");
+        assert_eq!(env.marked_state(), before, "{args:?} in {dir:?}");
+        assert!(journal() == entries, "{args:?} is in the journal");
+        String::from_utf8_lossy(&said.get_output().stderr).into_owned()
+    };
+    for command in commands {
+        let args: Vec<&str> = command.split(' ').map(|a| if a == "ID" { id.as_str() } else { a }).collect();
+        for dir in ["", "d"] {
+            let said = refuses(dir, &[&args[..], &[""]].concat());
+            assert!(said.contains("empty"), "{command}: {said}");
+        }
+    }
+    refuses("", &["restore", "f", ""]);
+    refuses("", &["clean", "-f", "", "n1"]);
+    refuses("", &["add", "", ":!f"]);
+    refuses("d", &["mv", "", "x"]);
+    refuses("d", &["mv", "a", ""]);
+    // Also in a list.
+    for (list, nul) in [("f\n\nd/a\n", false), ("\n", false), ("f\0\0", true), ("\"\"\n", false)] {
+        env.write(".git/list", list);
+        let list = format!("--pathspec-from-file={}", env.repo.join(".git/list").display());
+        for command in [&["rm", "-r", "-f"][..], &["restore"], &["restore", "-S", "-W"], &["restore", "--staged"]] {
+            let nul: &[&str] = if nul { &["--pathspec-file-nul"] } else { &[] };
+            refuses("d", &[command, &[&list], nul].concat());
+        }
+    }
 }

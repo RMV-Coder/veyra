@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::commit::CommitRequest;
 use veyra_core::index::RemoveOptions;
+use veyra_core::worktree::Pathspec;
 use veyra_core::{HeadState, Repo};
 
 use super::{given_paths, journal, maybe_auto_checkpoint, pathspec, pathspec_from_here, plural};
@@ -243,8 +244,8 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) 
         bail!("nothing specified, nothing added\n  hint: maybe you wanted `veyra add .` or `veyra add -A`");
     }
     let outcome = journal(ctx, &repo, "add", false, || {
-        let out = if update && paths.is_empty() {
-            repo.add_tracked()?
+        let out = if update {
+            repo.add_tracked(&pathspec(ctx, &repo, &paths)?)?
         } else if all && paths.is_empty() {
             repo.add_all()?
         } else {
@@ -620,7 +621,7 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     };
     let prepared = (|| -> Result<String> {
         if args.all {
-            repo.add_tracked()?;
+            repo.add_tracked(&Pathspec::all())?;
         }
         if !args.no_verify {
             repo.run_hook("pre-commit", &[], None)?;
@@ -735,6 +736,8 @@ pub fn clean(ctx: &Ctx, force: bool, dry_run: bool, dirs: bool, paths: Vec<Strin
              (except those that veyra.checkpointExclude leaves out)"
         );
     }
+    // As in Git, the current directory is meant without paths. With paths, everything untracked that they select goes.
+    let (paths, dirs) = if paths.is_empty() { (vec![".".to_owned()], dirs) } else { (paths, true) };
     let spec = pathspec_from_here(ctx, &repo, &paths)?;
     let removed = if dry_run {
         repo.clean(&spec, dirs, true)?

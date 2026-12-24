@@ -283,8 +283,11 @@ pub enum Command {
         mixed: bool,
         #[arg(long, group = "mode")]
         hard: bool,
-        /// A commit, optionally followed by paths (after `--`) to unstage.
+        /// A commit. If paths follow, only what is staged for them is made to match it (default: HEAD).
         target: Option<String>,
+        /// Paths can also be given without `--` if that isn't ambiguous.
+        #[arg(value_name = "PATHS")]
+        more: Vec<String>,
         #[arg(last = true)]
         paths: Vec<String>,
     },
@@ -364,8 +367,8 @@ pub enum Command {
         #[arg(short, long)]
         force: bool,
     },
-    /// Remove untracked files (checkpointed first, so `veyra undo` brings them back, except those that
-    /// veyra.checkpointExclude leaves out).
+    /// Remove the untracked files in the current directory, or those that the paths select (checkpointed first,
+    /// so `veyra undo` brings them back, except those that veyra.checkpointExclude leaves out).
     Clean {
         /// Required unless --dry-run (like git's clean.requireForce).
         #[arg(short, long)]
@@ -373,10 +376,10 @@ pub enum Command {
         /// Only show what would be removed.
         #[arg(short = 'n', long)]
         dry_run: bool,
-        /// Also remove files in untracked directories.
+        /// Also remove files in untracked directories. With paths, that is always so, as in git.
         #[arg(short)]
         d: bool,
-        /// Limit to these paths.
+        /// Remove the untracked files that these select, instead of those in the current directory.
         paths: Vec<String>,
     },
     /// Set local changes aside (git-compatible refs/stash) and restore them later.
@@ -688,6 +691,10 @@ pub struct GrepArgs {
     /// Search the staged versions.
     #[arg(long)]
     pub cached: bool,
+    /// Print paths from the top of the repository, not from the current directory.
+    #[arg(long)]
+    pub full_name: bool,
+    /// Search only these (default: the current directory).
     #[arg(last = true)]
     pub paths: Vec<String>,
 }

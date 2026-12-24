@@ -8,7 +8,7 @@ use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::magic::is_certainly_magic;
-use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards};
+use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, refuse_empty};
 use veyra_core::{BString, FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
@@ -311,6 +311,7 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
     {
         args.paths = args.revisions.split_off(first);
     }
+    args.revisions.iter().try_for_each(|arg| refuse_empty(arg))?;
     maybe_auto_checkpoint(ctx, &repo);
     let spec = pathspec(ctx, &repo, &args.paths)?;
     let mut on_disk = BTreeSet::new();

@@ -3,6 +3,32 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.36
+
+- **Fixed: `clean` in a directory deleted files in the whole repository.** `veyra clean -f` and `clean -f -d` without paths
+  now remove only what is untracked **in the current directory and below**, as in Git. Use `clean -f :/` for the whole
+  repository. (`clean -n` shows the same.)
+- **Changed to match Git: `clean` with paths doesn't need `-d`.** `clean -f build` or `clean -f .` now removes everything
+  untracked that the paths select, also whole directories. Before, it left untracked directories alone without a word.
+  Files left out with `':!path'`, ignored files and other repositories still stay, and `veyra undo` brings the rest back.
+- **Fixed: an empty path meant everything in the current directory.** With an unset variable, `restore "$file"`,
+  `clean -f "$file"` or `add "$file"` in a script restored, deleted or staged all of it. Now every command that takes paths
+  refuses an empty one before it changes anything, also in a list for `--pathspec-from-file`.
+- **Fixed: `add -u <paths>` also staged untracked files,** which could be secrets. It now only stages changes and deletions
+  of tracked files, and names paths that match none. `add -u` and `commit -a` also added what is in a new directory that
+  took the place of a tracked file.
+- **Fixed: `reset <commit> -- <paths>` ignored the commit** and reset the paths to HEAD. It now makes what is staged for
+  them match the commit (or tree), including files that only one side has, and replaces a staged file where a directory has
+  to go. `reset <commit> <paths>` works without `--`. A mistyped commit or path is an error, and so are `--hard` and `--soft`
+  with paths, which were ignored.
+- **Fixed: `a/` was taken as the file `a`** by `add`, `restore`, `checkout`, `reset`, `rm`, `clean`, `diff`, `log` and `grep`,
+  and `*/` as `*`. As in Git, such a path only selects what is in a directory.
+- **Fixed: `grep` in a directory searched the whole repository.** It now searches the current directory, and prints paths as
+  they are written there, as in Git. `-- :/` searches everything, and the new `--full-name` prints paths from the top.
+  `--json` always has those.
+- **Fixed: `add pit/in` left an index with both `pit` and `pit/in`** if `pit` was staged as a file before, from which no
+  commit could be made. The file is now replaced, as in Git. And no other command writes such an index any more.
+
 ## 1.3.35
 
 - **Fixed: ignored, excluded and very large files could be lost for good.** The checkpoint before a command doesn't have

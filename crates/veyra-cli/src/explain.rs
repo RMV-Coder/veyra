@@ -61,7 +61,7 @@ const KB: &[Entry] = &[
         pattern: &[&["reset"]],
         steps: &[
             "With a commit: like `reset --mixed` (moves the branch, resets the index).",
-            "With paths (`git reset <file>`): unstages those files only.",
+            "With paths (`git reset [<commit>] <file>`): makes what is staged for those files match HEAD, or the commit.",
         ],
         risk: Risk::Caution,
         risk_note: "Staging is lost; file content is kept.",
@@ -145,7 +145,11 @@ const KB: &[Entry] = &[
     },
     Entry {
         pattern: &[&["clean"]],
-        steps: &["Deletes untracked files from the working tree (-d: directories too, -x: ignored files too)."],
+        steps: &[
+            "Without paths: deletes the untracked files in the current directory and below (-d: untracked directories too).",
+            "With paths: deletes everything untracked that they select, also whole directories, without -d.",
+            "With -x: ignored files too.",
+        ],
         risk: Risk::Destructive,
         risk_note: "Untracked files were never in Git; deleted files are gone.",
         recovery: "None. Always run `git clean -n` (dry run) first.",

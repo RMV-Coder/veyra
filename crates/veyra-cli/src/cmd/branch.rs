@@ -7,6 +7,7 @@ use veyra_core::checkout::{ResetMode, SwitchTarget};
 use veyra_core::magic::is_magic;
 use veyra_core::merge::MergeOutcome;
 use veyra_core::refs::{branch_full_name, tag_full_name};
+use veyra_core::worktree::{Pathspec, has_wildcards};
 
 use super::{journal, pathspec, plural};
 use crate::cli::{BranchArgs, BranchCommand, TagArgs, TagCommand};
@@ -383,13 +384,10 @@ pub fn checkout(
     if repo.rev_parse_commit(&target).is_ok() {
         return switch(ctx, Some(target), None, true, force);
     }
-    // Not a branch or commit: maybe a path, like `git checkout file.txt`.
-    if is_magic(&target) {
-        return super::repo::restore(ctx, crate::cli::RestoreArgs { paths: vec![target], ..Default::default() });
-    }
-    if repo.flat_index()?.keys().any(|p| {
-        veyra_core::flat::path_is_within(p.as_ref(), repo.to_repo_path(&ctx.cwd, &target).unwrap_or_default().as_ref())
-    }) {
+    // Not a branch or commit: maybe a path, like `git checkout file.txt`. (Or a wrong one: `restore` says why.)
+    let index = repo.flat_index()?;
+    let is_tracked = |spec: Pathspec| index.keys().any(|p| spec.matches(p.as_ref()));
+    if is_magic(&target) || pathspec(ctx, &repo, std::slice::from_ref(&target)).map_or(true, is_tracked) {
         return super::repo::restore(ctx, crate::cli::RestoreArgs { paths: vec![target], ..Default::default() });
     }
     resolve_switch_target(&repo, &target).map(|_| ()).and_then(|_| switch(ctx, Some(target), None, false, force))
@@ -525,28 +523,96 @@ pub fn merge(
     Ok(())
 }
 
-pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: Vec<String>) -> Result<()> {
+/// The arguments of `reset`: the commit, if one is given, and the paths. Without `--`, the first argument is a commit if
+/// there is one of that name, and otherwise has to be a path.
+fn reset_arguments(
+    ctx: &Ctx,
+    repo: &Repo,
+    first: Option<String>,
+    more: Vec<String>,
+    after_dashes: Vec<String>,
+) -> Result<(Option<String>, Vec<String>)> {
+    if !after_dashes.is_empty() {
+        if let Some(arg) = more.first() {
+            bail!("unexpected argument '{arg}'\n  hint: paths go after `--`");
+        }
+        return Ok((first, after_dashes));
+    }
+    let Some(first) = first else { return Ok((None, Vec::new())) };
+    // For paths, a tree is enough.
+    let is_commit = match more.is_empty() {
+        true => repo.rev_parse_commit(&first).is_ok(),
+        false => repo.rev_parse_tree(&first).is_ok(),
+    };
+    if is_commit {
+        if !more.is_empty() && ctx.cwd.join(&first).symlink_metadata().is_ok() {
+            bail!("'{first}' is both a commit and a file\n  hint: put `--` before the paths");
+        }
+        return Ok((Some(first), more));
+    }
+    let paths = [vec![first], more].concat();
+    let (spec, first) = (pathspec(ctx, repo, &paths)?, &paths[0]);
+    if !is_magic(first) && !has_wildcards(first) {
+        let (path, index) = (&spec.args[0], repo.load_index()?);
+        let is_there =
+            ctx.cwd.join(first).symlink_metadata().is_ok_and(|md| md.is_dir() || !path.is_written_as_directory());
+        if !is_there
+            && !index.entries().iter().any(|e| path.matches(e.path(&index)))
+            && !repo.flat_head()?.keys().any(|p| path.matches(p.as_ref()))
+        {
+            bail!("'{first}' is neither a commit nor a path, so nothing was changed");
+        }
+    }
+    Ok((None, paths))
+}
+
+/// `reset [<commit>] -- <paths>`: make what is staged for these paths match the commit, or HEAD.
+fn reset_paths(ctx: &Ctx, repo: &Repo, commit: Option<String>, paths: &[String]) -> Result<()> {
+    let spec = pathspec(ctx, repo, paths)?;
+    let tree = commit.as_deref().map(|c| repo.rev_parse_tree(c)).transpose()?;
+    let other = match (commit, tree) {
+        (Some(commit), Some(tree)) if repo.head_tree_id()? != tree => Some(commit),
+        _ => None,
+    };
+    let changed = journal(ctx, repo, if other.is_some() { "reset" } else { "unstage" }, false, || {
+        let changed = repo.restore_staged(&spec, tree, true)?;
+        let n = plural(changed.len(), "path");
+        Ok((changed, if let Some(commit) = &other { format!("reset {n} to {commit}") } else { format!("unstage {n}") }))
+    })?;
+    for p in changed {
+        match &other {
+            Some(commit) => anstream::println!("Staged {p} as in {commit}"),
+            None => anstream::println!("Unstaged {p}"),
+        }
+    }
+    Ok(())
+}
+
+pub fn reset(
+    ctx: &Ctx,
+    soft: bool,
+    hard: bool,
+    target: Option<String>,
+    more: Vec<String>,
+    paths: Vec<String>,
+) -> Result<()> {
     let repo = ctx.repo()?;
-    if let Some(target) = target.as_deref().filter(|t| !soft && !hard && repo.rev_parse_commit(t).is_ok()) {
+    if let Some(target) = target.as_deref().filter(|t| {
+        // (After `--`, there is no doubt.)
+        paths.is_empty() && !soft && !hard && repo.rev_parse_commit(t).is_ok()
+    }) {
         refuse_commit_or_path(ctx, &repo, target)?;
     }
-    // `veyra reset <paths>` / `veyra reset -- <paths>`: unstage.
-    let target_is_commit = target.as_deref().is_some_and(|t| repo.rev_parse_commit(t).is_ok());
-    if !paths.is_empty() || (target.is_some() && !target_is_commit) {
-        let mut all = paths;
-        if let Some(t) = target.filter(|_| !target_is_commit) {
-            all.insert(0, t);
+    let (target, paths) = reset_arguments(ctx, &repo, target, more, paths)?;
+    if !paths.is_empty() {
+        if soft || hard {
+            bail!(
+                "--{} is for the whole repository, not for paths, so nothing was changed\n  \
+                 hint: `veyra restore --source=<commit> --staged --worktree <paths>` restores files",
+                if soft { "soft" } else { "hard" }
+            );
         }
-        let spec = pathspec(ctx, &repo, &all)?;
-        let changed = journal(ctx, &repo, "unstage", false, || {
-            let changed = repo.restore_staged(&spec, None, true)?;
-            let n = changed.len();
-            Ok((changed, format!("unstage {}", plural(n, "path"))))
-        })?;
-        for p in changed {
-            anstream::println!("Unstaged {p}");
-        }
-        return Ok(());
+        return reset_paths(ctx, &repo, target, &paths);
     }
     let mode = if soft {
         ResetMode::Soft

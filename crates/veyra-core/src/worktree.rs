@@ -19,6 +19,7 @@ use crate::conflicts::IndexConflicts;
 use crate::flat::{self, FlatEntry, FlatTree, PathChange};
 use crate::magic::{self, Magic, Wildcards};
 use crate::marks::MarkedChanges;
+use crate::repo::names_a_directory;
 
 /// Index-vs-worktree differences for tracked files, plus untracked files.
 #[derive(Debug, Default, Clone)]
@@ -160,6 +161,8 @@ pub struct PathArg {
     /// The argument as a repository path.
     pub path: BString,
     wildcard: Option<Wildcard>,
+    /// It is written as a directory (`a/`), so it isn't the file of that name.
+    directory: bool,
     /// From this byte on, upper and lower case are the same. The part before is the current directory.
     any_case_from: Option<usize>,
 }
@@ -191,7 +194,7 @@ impl Wildcard {
 
 impl PathArg {
     fn name(text: impl Into<String>, path: BString) -> Self {
-        PathArg { text: text.into(), path, wildcard: None, any_case_from: None }
+        PathArg { text: text.into(), path, wildcard: None, directory: false, any_case_from: None }
     }
 
     pub fn matches(&self, path: &BStr) -> bool {
@@ -202,7 +205,14 @@ impl PathArg {
     fn names(&self, path: &BStr) -> bool {
         let len = self.path.len();
         len == 0
-            || path.len() >= len && self.same_start(path, self.path.iter()) && path.get(len).is_none_or(|b| *b == b'/')
+            || path.len() >= len
+                && self.same_start(path, self.path.iter())
+                && path.get(len).map_or(!self.directory, |b| *b == b'/')
+    }
+
+    /// Is this written as a directory, like `a/`? Then it doesn't select a file of that name.
+    pub fn is_written_as_directory(&self) -> bool {
+        self.directory
     }
 
     /// Is `path` in the directory with the name of this argument?
@@ -268,6 +278,7 @@ impl Pathspec {
         }
         let mut spec = Pathspec { all: false, args: Vec::new(), excluded: Vec::new() };
         for text in args {
+            refuse_empty(text)?;
             let (mut magic, path) = magic::parse(text)?;
             if how.names && !magic::is_magic(text) {
                 magic.wildcards = Wildcards::Literal;
@@ -293,6 +304,8 @@ impl Pathspec {
                 spec.excluded.push(arg);
             } else {
                 refuse_directory_elsewhere(repo, &arg)?;
+                // (What is left out is left out as a file too.)
+                arg.directory = !arg.path.is_empty() && names_a_directory(path) && !is_submodule(repo, &arg.path)?;
                 spec.args.push(arg);
             }
         }
@@ -312,6 +325,14 @@ impl Pathspec {
     /// Does an argument select `path`, whether or not another one leaves it out?
     pub fn selects(&self, path: &BStr) -> bool {
         self.all || self.args.iter().any(|a| a.matches(path))
+    }
+
+    /// Does a wildcard match the name of the directory `dir`, like `*/`? Files in there aren't selected by that, see
+    /// [`Repo::clean`].
+    pub fn wildcard_selects_directory(&self, dir: &BString) -> bool {
+        let dir = BString::from([dir.as_bytes(), b"/"].concat());
+        self.args.iter().any(|arg| arg.wildcard.is_some() && arg.matches(dir.as_ref()))
+            && !self.leaves_out(dir.as_ref())
     }
 
     /// Is `path` one of those that are left out with `:!path`?
@@ -351,9 +372,20 @@ impl Pathspec {
     }
 }
 
+/// Fail if this path argument is empty, as Git does. That is what a script passes if a variable isn't set, and it doesn't
+/// mean the current directory with everything in it.
+pub fn refuse_empty(arg: &str) -> Result<()> {
+    if arg.is_empty() {
+        bail!("an empty path isn't valid\n  hint: use `.` for everything in the current directory");
+    }
+    Ok(())
+}
+
 /// Fail if one of these path arguments uses Git's pathspec magic, for the commands that don't support it: those that
 /// don't look paths up with a [`Pathspec`]. Taken as a name, `:!a` would select nothing, and `a` wouldn't be left out.
+/// An empty one isn't valid anywhere.
 pub fn refuse_magic(args: &[String]) -> Result<()> {
+    args.iter().try_for_each(|arg| refuse_empty(arg))?;
     match args.iter().find(|arg| magic::is_magic(arg)) {
         Some(arg) => bail!(
             "'{arg}' uses Git's pathspec magic, which isn't supported by this command\n  \
@@ -389,6 +421,12 @@ pub fn parse_path_list(data: &[u8], nul: bool) -> Result<Vec<String>> {
             Ok(path.to_owned())
         })
         .collect()
+}
+
+/// Is there a submodule at `path`? Its directory is one entry, which `path/` selects too.
+fn is_submodule(repo: &Repo, path: &BString) -> Result<bool> {
+    Ok(repo.load_index()?.entry_by_path(path.as_ref()).is_some_and(|e| e.mode == gix::index::entry::Mode::COMMIT)
+        || repo.workdir()?.join(crate::repo::fs_path(path.as_ref())?).join(".git").exists())
 }
 
 /// Git tracks the files below a junction. Veyra takes it as a link, so it names files that are
@@ -441,7 +479,11 @@ fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str, magic: Magic) -> Result<Path
     let name = BString::from(parts.join("/"));
     // If it names something that exists, take the spelling on disk, as for any other path.
     let path = if cwd.join(&slashed).exists() { repo.to_repo_path(cwd, &slashed).unwrap_or(name) } else { name };
-    let pattern = parts[dir_len..].join("/");
+    let mut pattern = parts[dir_len..].join("/");
+    // `*/` matches directories, not files. (But an exclusion leaves out more rather than less.)
+    if names_a_directory(&slashed) && !magic.exclude {
+        pattern.push('/');
+    }
     let mut dir = parts[..dir_len].join("/");
     if !dir.is_empty() {
         dir.push('/');
@@ -453,7 +495,7 @@ fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str, magic: Magic) -> Result<Path
         glob: magic.wildcards == Wildcards::Glob,
         any_case: magic.icase,
     });
-    Ok(PathArg { text: arg.to_owned(), path, wildcard, any_case_from })
+    Ok(PathArg { text: arg.to_owned(), path, wildcard, directory: false, any_case_from })
 }
 
 /// Does a configured `pattern` (a file, a directory, or a wildcard; relative to the repository's
@@ -631,6 +673,44 @@ mod pathspec_tests {
         assert!(selected("", "src/[xy]").is_empty());
         // The current directory is a name, not part of the pattern.
         assert_eq!(selected("src/[id]", "*.tsx"), ["src/[id]/page.tsx", "src/[id]/deep/q.tsx"]);
+    }
+
+    /// `a/` is not the file `a`, and `*/` matches no files.
+    #[test]
+    fn a_path_written_as_a_directory_is_no_file() {
+        for arg in ["k/", "k/.", "k//", "./k/", "src/[idx]/", ":(literal)k/", ":(icase)K/", "*/", "k*/", ":(glob)*/"] {
+            assert!(selected("", arg).is_empty(), "{arg}");
+        }
+        assert_eq!(selected("src", ":/k/"), [""; 0]);
+        for arg in ["src/b/", "src/b/.", ":(glob)src/b/", ":(icase)SRC/B/", "src/b/*"] {
+            assert_eq!(selected("", arg), ["src/b/x.rs"], "{arg}");
+        }
+        for (cwd, arg) in [("", "./"), ("", ":/"), ("src", "../"), ("src/b", ":(top)")] {
+            assert_eq!(selected(cwd, arg).len(), 7, "{arg} in {cwd}");
+        }
+        // What is left out is left out as a file too.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        std::fs::write(dir.path().join("k"), "").unwrap();
+        let spec = Pathspec::new(&repo, dir.path(), &[".".into(), ":!k/".into(), ":!m*/".into()]).unwrap();
+        assert!(!spec.matches("k".into()) && !spec.matches("mm".into()) && spec.matches("l".into()));
+        // The entry of a submodule is a directory.
+        std::fs::create_dir_all(dir.path().join("sub/.git")).unwrap();
+        assert!(Pathspec::new(&repo, dir.path(), &["sub/".into()]).unwrap().matches("sub".into()));
+    }
+
+    #[test]
+    fn an_empty_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        for args in [&[""][..], &["a", ""], &["", ":!a"]] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let err = Pathspec::new(&repo, dir.path(), &args).unwrap_err().to_string();
+            assert!(err.contains("empty path") && err.contains("`.`"), "{err}");
+            assert!(refuse_magic(&args).is_err());
+        }
+        assert!(repo.to_repo_path(dir.path(), "").is_err());
+        assert!(refuse_magic(&[]).is_ok());
     }
 
     #[test]

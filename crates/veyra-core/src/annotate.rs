@@ -1,6 +1,6 @@
 //! History views: `blame`, `log --graph`, and `clean`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow};
 use gix::ObjectId;
@@ -8,6 +8,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 
 use crate::Repo;
 use crate::commit::CommitInfo;
+use crate::flat;
 use crate::log::LogEntry;
 use crate::worktree::TrackedDirectories;
 
@@ -68,16 +69,20 @@ impl Repo {
         Ok(out)
     }
 
-    /// Remove untracked (non-ignored) files. Without `dirs`, files inside wholly untracked
-    /// directories are left alone, like `git clean` without `-d`. Returns the removed paths.
+    /// Remove the untracked (non-ignored) files that `paths` selects. Without `dirs`, files inside wholly untracked
+    /// directories are left alone, like `git clean` without `-d` and without paths. Returns the removed paths.
     pub fn clean(&self, paths: &crate::worktree::Pathspec, dirs: bool, dry_run: bool) -> Result<Vec<BString>> {
         let changes = self.worktree_changes()?;
         let index = self.flat_index()?;
         let tracked_dirs = TrackedDirectories::of(index.keys());
+        let whole_dirs = self.untracked_directories_selected(paths, &changes.untracked, &tracked_dirs)?;
         let doomed: Vec<BString> = changes
             .untracked
             .iter()
-            .filter(|p| paths.selects(p.as_ref()) && !paths.leaves_out_untracked(p, &tracked_dirs, true))
+            .filter(|p| {
+                (paths.selects(p.as_ref()) || flat::ancestors(p).any(|dir| whole_dirs.contains(&dir)))
+                    && !paths.leaves_out_untracked(p, &tracked_dirs, true)
+            })
             .filter(|p| {
                 dirs || match p.rfind_byte(b'/') {
                     None => true,
@@ -92,6 +97,37 @@ impl Repo {
             self.delete_from_worktree(&doomed)?;
         }
         Ok(doomed)
+    }
+
+    /// The directories without tracked files that a wildcard selects with everything in them. As in Git, it has to match
+    /// all directories in there too: `*/` matches `a/` and `a/b/`, but `?/` only `a/`, so `a` isn't deleted.
+    fn untracked_directories_selected(
+        &self,
+        paths: &crate::worktree::Pathspec,
+        untracked: &[BString],
+        tracked_dirs: &TrackedDirectories,
+    ) -> Result<BTreeSet<BString>> {
+        fn selects_all_below(paths: &crate::worktree::Pathspec, name: &BString, dir: &std::path::Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else { return false };
+            paths.wildcard_selects_directory(name)
+                && entries.into_iter().all(|entry| {
+                    let Ok(entry) = entry else { return false };
+                    let Ok(kind) = entry.file_type() else { return false };
+                    let Ok(file) = gix::path::os_string_into_bstring(entry.file_name()) else { return !kind.is_dir() };
+                    let below = BString::from([name.as_slice(), b"/", file.as_slice()].concat());
+                    !kind.is_dir() || selects_all_below(paths, &below, &entry.path())
+                })
+        }
+        let dirs: BTreeSet<BString> = untracked.iter().flat_map(flat::ancestors).collect();
+        let mut selected = BTreeSet::new();
+        for dir in dirs {
+            if !tracked_dirs.contains(&dir)
+                && selects_all_below(paths, &dir, &self.workdir()?.join(crate::repo::fs_path(dir.as_ref())?))
+            {
+                selected.insert(dir);
+            }
+        }
+        Ok(selected)
     }
 }
 

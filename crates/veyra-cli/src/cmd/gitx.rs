@@ -13,7 +13,7 @@ use veyra_core::magic::{is_certainly_magic, is_magic};
 use veyra_core::patches::ApplyTo;
 use veyra_core::{ByteSlice, ObjectId, Repo};
 
-use super::{journal, pathspec_from_here, plural};
+use super::{journal, path_from, pathspec_from_here, plural};
 use crate::cli::{BisectCommand, BundleCommand, GrepArgs, NotesCommand, ReleaseCommand};
 use crate::{Ctx, Reported, ui};
 
@@ -102,11 +102,18 @@ pub fn grep(ctx: &Ctx, args: GrepArgs) -> Result<()> {
         (None, true) => GrepSource::Index,
         (None, false) => GrepSource::Worktree,
     };
+    // As in Git, the current directory is meant without paths. (A bare repository has none.)
+    let here = repo.workdir().is_ok().then(|| repo.to_repo_path(&ctx.cwd, ".")).transpose()?.unwrap_or_default();
+    let paths = if paths.is_empty() && !here.is_empty() { vec![".".to_owned()] } else { paths };
     let spec = pathspec_from_here(ctx, &repo, &paths)?;
-    let matches = repo.grep(&re, source, &spec)?;
+    let mut matches = repo.grep(&re, source, &spec)?;
     if ctx.json {
         ui::json(&serde_json::to_value(&matches)?);
     } else {
+        if !args.full_name {
+            let here = here.to_string();
+            matches.iter_mut().for_each(|m| m.path = path_from(&here, &m.path));
+        }
         let prefix = revision.as_deref().map(|r| format!("{r}:")).unwrap_or_default();
         let mut last = "";
         for m in &matches {

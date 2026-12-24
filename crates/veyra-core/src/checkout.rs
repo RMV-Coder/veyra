@@ -486,8 +486,9 @@ impl Repo {
     }
 
     /// `git restore --staged [--source=<tree>] <paths>` — make index entries match HEAD (or a tree).
-    /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks and also forgets
-    /// files in conflict that the tree doesn't have.
+    /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks, forgets files in
+    /// conflict that the tree doesn't have, and puts a file in the place of what is staged where it needs a directory,
+    /// or the other way round.
     ///
     /// Unlike `reset`, `restore` refuses if an argument selects nothing.
     pub fn restore_staged(&self, spec: &Pathspec, source_tree: Option<ObjectId>, reset: bool) -> Result<Vec<BString>> {
@@ -521,6 +522,16 @@ impl Repo {
                 None => new_index.remove(&change.path),
             };
             changed.push(change.path);
+        }
+        if reset {
+            let new_files: BTreeSet<&BString> = changed.iter().filter(|p| new_index.contains_key(*p)).collect();
+            let new_dirs: BTreeSet<BString> = new_files.iter().flat_map(|p| ancestors(p)).collect();
+            let in_the_way = |p: &&BString| new_dirs.contains(*p) || ancestors(p).any(|dir| new_files.contains(&dir));
+            let replaced: Vec<BString> = new_index.keys().filter(in_the_way).cloned().collect();
+            for path in replaced {
+                new_index.remove(&path);
+                changed.push(path);
+            }
         }
         // A file in conflict gets the source's version. If the source doesn't have it, `reset` forgets the file.
         // (`restore` refused.)

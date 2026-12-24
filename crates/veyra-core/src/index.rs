@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::State;
-use gix::index::entry::{Flags, Mode, Stat};
+use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::objs::tree::EntryKind;
 
 use crate::Repo;
@@ -209,7 +209,10 @@ impl Repo {
     /// The timestamp of `index` must be that of the index its entries come from. Entries that were
     /// racy in it (see [`crate::racy`]) are compared with the worktree. Flag those whose content was
     /// looked at just now with [`Flags::UPTODATE`] to save reading their files again.
+    ///
+    /// Whatever command this is for, an index that Git couldn't make a commit from is never written.
     pub fn write_index_checked(&self, index: &mut gix::index::File, base: Option<ObjectId>) -> Result<()> {
+        refuse_invalid_index(index)?;
         index.remove_tree();
         self.replace_index(base, |out, now| {
             let hidden = self.newly_hidden_edits(index, now);
@@ -290,6 +293,15 @@ impl Repo {
     /// Stage changes for the paths in `spec` (like `git add`, which also stages deletions).
     /// With `force`, explicitly named ignored files are added too.
     pub fn add(&self, spec: &Pathspec, force: bool) -> Result<AddOutcome> {
+        self.stage(spec, force, false)
+    }
+
+    /// Stage changes and deletions of the tracked files that `spec` selects, and nothing else, like `git add -u`.
+    pub fn add_tracked(&self, spec: &Pathspec) -> Result<AddOutcome> {
+        self.stage(spec, false, true)
+    }
+
+    fn stage(&self, spec: &Pathspec, force: bool, tracked_only: bool) -> Result<AddOutcome> {
         let changes = self.worktree_changes()?;
         let mut index = self.load_index()?;
         let (mut pipeline, _) = self.git.filter_pipeline(None)?;
@@ -328,7 +340,7 @@ impl Repo {
             .iter()
             .map(|p| (p, false))
             .chain(changes.conflicted.iter().map(|p| (p, false)))
-            .chain(changes.untracked.iter().map(|p| (p, true)));
+            .chain(changes.untracked.iter().filter(|_| !tracked_only).map(|p| (p, true)));
         for (path, is_new) in candidates {
             note_match(path.as_ref());
             if !spec.matches(path.as_ref()) || is_new && spec.leaves_out_untracked(path, &tracked_dirs, false) {
@@ -344,6 +356,13 @@ impl Repo {
         // Explicitly named, ignored files: only with --force.
         for (i, arg) in spec.args.iter().enumerate() {
             let (text, rela) = (&arg.text, &arg.path);
+            if tracked_only {
+                // (`.` in the top directory is everything, even if that is nothing.)
+                if !matched_args[i] && !rela.is_empty() {
+                    bail!("pathspec '{text}' did not match any tracked file, so nothing was staged");
+                }
+                continue;
+            }
             // A wildcard that matched other files can still name an ignored one: `[id]` and `i`.
             let done = matched_args[i] && !(force && arg.is_wildcard() && index.entry_by_path(rela.as_ref()).is_none());
             // An entry must be added only once, even if the file is named twice.
@@ -351,7 +370,9 @@ impl Repo {
                 continue;
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
-            if fs_path.is_file() || fs_path.is_symlink() {
+            if fs_path.is_file() && arg.is_written_as_directory() {
+                bail!("pathspec '{text}' did not match any files: it is written as a directory, but that is a file");
+            } else if fs_path.is_file() || fs_path.is_symlink() {
                 if force && spec.leaves_out_untracked(rela, &tracked_dirs, false) {
                     continue;
                 }
@@ -379,6 +400,20 @@ impl Repo {
             refuse_to_replace_left_out(spec, upserts.iter().map(|(p, ..)| p), &tracked)?;
         }
         batch.finish()?;
+
+        // A new file takes the place of a staged one where it needs a directory, and of what is staged below it.
+        let new_files: BTreeSet<&BString> = upserts.iter().filter(|(.., is_new)| *is_new).map(|(p, ..)| p).collect();
+        let new_dirs: BTreeSet<BString> = new_files.iter().flat_map(|p| flat::ancestors(p)).collect();
+        if !new_files.is_empty() {
+            for entry in index.entries().iter().filter(|e| e.stage_raw() == 0) {
+                let path = entry.path(&index).to_owned();
+                if new_dirs.contains(&path) || flat::ancestors(&path).any(|dir| new_files.contains(&dir)) {
+                    removals.push(path);
+                }
+            }
+            removals.sort();
+            removals.dedup();
+        }
 
         // Apply to the index.
         let removal_set: std::collections::BTreeSet<&BString> = removals.iter().collect();
@@ -420,16 +455,6 @@ impl Repo {
     /// Stage everything (tracked modifications, deletions, and new files) — `git add -A`.
     pub fn add_all(&self) -> Result<AddOutcome> {
         self.add(&Pathspec::all(), false)
-    }
-
-    /// Stage modifications and deletions of tracked files only — `git add -u` / `commit -a`.
-    pub fn add_tracked(&self) -> Result<AddOutcome> {
-        let changes = self.worktree_changes()?;
-        let paths = changes.dirty_tracked();
-        if paths.is_empty() {
-            return Ok(AddOutcome::default());
-        }
-        self.add(&Pathspec::literal(&paths), false)
     }
 
     /// What [`Self::remove`] would remove with these options, or why it would refuse to. Changes nothing.
@@ -674,6 +699,27 @@ pub(crate) fn refuse_to_replace_left_out<'a>(
     Ok(())
 }
 
+/// Fail if a file in `index` has the name of a directory with others. (While a file is in conflict, that can be.)
+fn refuse_invalid_index(index: &State) -> Result<()> {
+    let mut last_dir: Option<&BStr> = None;
+    for entry in index.entries().iter().filter(|e| e.stage_raw() == 0) {
+        let path = entry.path(index);
+        let dir = path.rfind_byte(b'/').map(|at| &path[..at]);
+        if dir.is_none() || dir == last_dir {
+            continue;
+        }
+        last_dir = dir;
+        let is_file = |dir: &BString| index.entry_by_path_and_stage(dir.as_ref(), Stage::Unconflicted).is_some();
+        if let Some(file) = flat::ancestors(&path.to_owned()).find(is_file) {
+            bail!(
+                "the index would have both a file '{file}' and '{path}', which needs a directory there, so it was not \
+                 written\n  hint: `veyra rm --cached '{file}'` takes the file out of it"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The checksum trailer of the index file at `path` (`None` if there is no file, or it was written
 /// with `index.skipHash`, which leaves the trailer zeroed).
 fn on_disk_checksum(path: &std::path::Path, kind: gix::hash::Kind) -> Result<Option<ObjectId>> {
@@ -696,6 +742,8 @@ fn on_disk_checksum(path: &std::path::Path, kind: gix::hash::Kind) -> Result<Opt
 
 #[cfg(test)]
 mod guard_tests {
+    use gix::index::entry::{Flags, Stage};
+
     use crate::Repo;
     use crate::worktree::Pathspec;
 
@@ -721,5 +769,36 @@ mod guard_tests {
         let mut fresh = repo.load_index().unwrap();
         let base = fresh.checksum();
         repo.write_index_checked(&mut fresh, base).unwrap();
+    }
+
+    /// The last line of defence, whatever command made the index: Git can't make a tree from this.
+    #[test]
+    fn an_index_with_a_file_and_a_directory_of_one_name_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        for path in ["a/b/c", "a/b/d", "a-b", "a.b", "d", "d.x/y"] {
+            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(path), "x").unwrap();
+        }
+        repo.add(&Pathspec::all(), false).unwrap();
+        let write = |file: &str, stage: Flags| {
+            let mut index = repo.load_index().unwrap();
+            let base = index.checksum();
+            let entry = index.entries()[0].clone();
+            index.dangerously_push_entry(entry.stat, entry.id, stage, entry.mode, file.into());
+            index.sort_entries();
+            let before = repo.flat_index().unwrap();
+            repo.write_index_checked(&mut index, base).inspect_err(|_| {
+                assert_eq!(repo.flat_index().unwrap(), before);
+            })
+        };
+        for (file, why) in [("a", "'a' and 'a/b/c'"), ("a/b", "'a/b' and 'a/b/c'"), ("d/x/y", "'d' and 'd/x/y'")] {
+            let err = write(file, Flags::empty()).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}");
+        }
+        // Beside what is in conflict, that is how Git says it.
+        write("a/b", Flags::from_stage(Stage::Ours)).unwrap();
+        write("a/b/e", Flags::empty()).unwrap();
+        write("d.x/z", Flags::empty()).unwrap();
     }
 }

@@ -35,6 +35,8 @@ their own ideas about `!`, `*` and `(`.
 | Path | Selects |
 |---|---|
 | `src`, `*.rs` | A file, a directory with everything in it, or what the pattern matches (`*` also matches `/`) |
+| `src/`, `*/` | Only a directory: `a/` never means the file `a` |
+| (an empty path) | An error, before anything happens: a script passes that if a variable isn't set. Use `.` for the current directory |
 | `:!a`, `:^a`, `:(exclude)a` | Leaves out `a`, whatever the other paths select and in any order. If there are only such paths, everything else is meant: in the whole repository, or for `rm`, `clean` and `grep` in the current directory |
 | `:/a`, `:(top)a` | `a` in the top directory of the repository, wherever you are. `:/` is everything |
 | `:(icase)a` | `a` or `A` |
@@ -59,7 +61,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
 | `git add <paths>` / `.` | `veyra add <paths>` (alias `stage`) | ✅ | Globs (`*.rs`) work even in PowerShell. As in Git, a path with wildcard characters also names the file or directory called exactly that, such as `"src/[id]/page.tsx"` (this goes for every command that takes paths). Paths can be left out with `':!a'`, see [Paths](#paths). A symbolic link is staged as a link, wherever it leads; paths through one (`linkdir/x`) are refused. Stages deletions, like Git 2.x. Named ignored paths are reported (exit 1) while the rest is still staged, like Git. |
-| `git add -A` / `-u` | `veyra add -A` / `-u` | ✅ | |
+| `git add -A` / `-u` | `veyra add -A [paths]` / `-u [paths]` | ✅ | Without paths, the whole repository, wherever you are. `-u` only stages files that are tracked already, also in the paths it is given |
 | `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
 | `git rm [--cached] [-r] [-f] [-n] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=<file> [--pathspec-file-nul]]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`; files that are already gone are just taken out of the index. `--cached` keeps the file, and refuses if what is staged is in neither the file nor HEAD. Files outside the sparse checkout, or marked skip-worktree, stay without `--sparse`. Removing a file in conflict resolves it. `-n` only shows what would be removed |
@@ -91,7 +93,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
 | `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json`. One range, written as for `log` |
 | `git describe [--tags] [--long] [--always] [--dirty]` | `veyra describe` | ✅ | Same names as `git describe` |
-| `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [rev] [-- paths]` | `veyra grep` | ✅ | `--name-only` is `-l`, as in Git. Rust regex syntax; exits 1 when nothing matches, like Git |
+| `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [--full-name] [rev] [-- paths]` | `veyra grep` | ✅ | Searches the current directory unless paths say otherwise (`-- :/` for everything), and prints paths as they are written there, as in Git. `--full-name`, and always `--json`, gives them from the top of the repository. `--name-only` is `-l`, as in Git. Rust regex syntax; exits 1 when nothing matches, like Git |
 | `git bisect start/good/bad/skip/run/log/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. |
 | `git format-patch [-o dir] [--stdout] <range>` | `veyra format-patch` | ✅ | mbox files that `git am` applies |
 | `git apply [--cached\|--index] [--check] [-R]` | `veyra apply` | ✅ | Git and plain unified diffs. Hunks apply at their position or where their context matches exactly, never fuzzily; nothing is written unless every file applies. Binary patches are refused. Journaled. |
@@ -124,7 +126,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
 | `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log |
 | `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
-| `git reset <paths>` | `veyra reset <paths>` / `unstage` | ✅ | |
+| `git reset [rev] [--] <paths>` | `veyra reset [rev] [--] <paths>` / `unstage` | ✅ | Makes what is staged for the paths match HEAD, or the commit or tree. The files and the branch stay as they are |
 | `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
 | `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |
 | `git rebase <upstream> [--onto X]` | `veyra rebase` | ✅ | Defaults to the branch's upstream. `--continue` / `--skip` / `--abort`. State lives in Git's `.git/rebase-merge`, so a rebase started by either tool can be continued or aborted by the other. `veyra undo` restores the pre-rebase branch. |
@@ -150,7 +152,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
 | `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. |
-| `veyra clean -f [-d] [-n] [paths]` | ✅ | Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
+| `veyra clean -f [-d] [-n] [paths]` | ✅ | Without paths, removes the untracked files in the current directory, and with `-d` also the untracked directories there. With paths, removes everything untracked that they select, with or without `-d`. Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
 
 ### What undo can restore
 

@@ -118,7 +118,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let options = branch::merge_options(strategy.as_deref(), &strategy_option, ff_only, no_ff, message)?;
             branch::merge(ctx, revisions, options, abort, continue_, assist)
         }
-        Reset { soft, mixed: _, hard, target, paths } => branch::reset(ctx, soft, hard, target, paths),
+        Reset { soft, mixed: _, hard, target, more, paths } => branch::reset(ctx, soft, hard, target, more, paths),
         Tag(args) => branch::tag(ctx, args),
         CherryPick(args) => sequence::pick(ctx, veyra_core::pick::PickKind::CherryPick, args),
         Revert(args) => sequence::pick(ctx, veyra_core::pick::PickKind::Revert, args),
@@ -281,6 +281,15 @@ pub(crate) fn pathspec_from_here(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Re
     Pathspec::read(repo, &ctx.cwd, paths, PathReading { from_here: true, ..Default::default() })
 }
 
+/// `path`, which is from the top of the repository, as it is written in its directory `dir`.
+pub(crate) fn path_from(dir: &str, path: &str) -> String {
+    let dirs: Vec<&str> = dir.split('/').filter(|name| !name.is_empty()).collect();
+    let above = path.split('/').count() - 1;
+    let common = path.split('/').take(above).zip(&dirs).take_while(|(a, b)| a == *b).count();
+    let rest: Vec<&str> = path.split('/').skip(common).collect();
+    "../".repeat(dirs.len() - common) + &rest.join("/")
+}
+
 /// The paths to work on: those on the command line, or those in the file given with `--pathspec-from-file`.
 pub(crate) fn given_paths(
     ctx: &Ctx,
@@ -343,4 +352,23 @@ pub(crate) fn report_auto_resolutions(repo: &Repo) {
 
 pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paths_as_written_in_a_directory() {
+        for (dir, path, written) in [
+            ("", "a/b", "a/b"),
+            ("a", "a/b", "b"),
+            ("a", "b", "../b"),
+            ("a", "a", "../a"),
+            ("a", "ab/c", "../ab/c"),
+            ("a/b", "a/c/d", "../c/d"),
+            ("a/b", "c", "../../c"),
+            ("a/b", "a/b/c/d", "c/d"),
+        ] {
+            assert_eq!(super::path_from(dir, path), written, "{path} in {dir}");
+        }
+    }
 }

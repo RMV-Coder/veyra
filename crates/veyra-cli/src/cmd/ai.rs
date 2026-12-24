@@ -192,7 +192,7 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         bail!("--split can't be used while merging, cherry-picking or amending");
     }
     if args.all {
-        repo.add_tracked()?;
+        repo.add_tracked(&veyra_core::worktree::Pathspec::all())?;
     }
     repo.refuse_conflicts("commit")?;
     let head = repo.flat_head()?;

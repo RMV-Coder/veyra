@@ -71,6 +71,14 @@ and what is not supported yet.
   `a` also if it is a file. With `add src/ ':!*.log'` (not `add src`), Git skips all untracked files in `src`, because the
   exclusion starts with `*`; Veyra adds those that aren't left out. `:(attr:…)` isn't supported, and neither is any magic in `submodule`,
   `rerere forget`, `ai resolve` and `intent suggest`: those refuse it.
+* **Which files a command touches.** The suite gives Git and Veyra the same paths, from the top and from a directory:
+  `a/` for a file, empty ones, `.`, `*/`, untracked and deleted files and directories, and none at all, and compares the
+  index, the files and the success of `add` (also `-u` and `-A`), `restore`, `checkout`, `reset` (also with a commit),
+  `rm` and `clean`, and the output of `diff`, `log` and `grep`. Deliberate differences: `add a/` for a file `a` is an
+  error on every platform (Git for Windows says nothing and stages nothing); `reset x` without `--` also takes a deleted
+  file that is still in the index or in HEAD; `add -u -A` is `add -u`; and `clean` deletes less: empty directories stay,
+  because `veyra undo` couldn't bring them back, ignored files stay with every pattern (`git clean -f '*/'` deletes them),
+  and `:(glob)a/*` only deletes the files in `a` itself (Git sometimes also deletes the directories in there).
 * **Restoring files.** The suite compares the index with its marks, `git status`, the files and the success of
   `restore` with Git's, with `--staged`, `--worktree`, both, `--source` and lists of paths: files that are edited, staged,
   staged and then edited, missing, only going to be added, in conflict, marked or outside the sparse checkout, tracked files
@@ -85,7 +93,9 @@ and what is not supported yet.
   difference: if the file can't be saved, because it matches `veyra.checkpointExclude` or is over 512 MiB, the command
   refuses, unless it is there to discard changes. Then it names the file.
 * **A staged file where a directory has to go.** Git's `switch` replaces such a file. Veyra's `switch`, `merge`,
-  `stash pop`, `restore --staged` and `apply --index` refuse, also with `--force`, and change nothing.
+  `stash pop`, `restore --staged` and `apply --index` refuse, also with `--force`, and change nothing. `add` and
+  `reset -- <paths>` replace it, as in Git. No command ever writes an index with both a file and something in a directory
+  of that name, except `undo`, if that is how the index was before.
 * **Paths in deleted directories.** The suite deletes a directory and gives Git and Veyra the same
   paths below it (plain, `./`, `..`, a wildcard, absolute, and from another directory) for `add`,
   `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
