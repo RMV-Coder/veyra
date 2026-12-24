@@ -18,7 +18,7 @@ pub enum NewSide {
 }
 
 /// One file's diff.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FileDiff {
     pub path: BString,
     pub old: Option<FlatEntry>,
@@ -28,6 +28,15 @@ pub struct FileDiff {
     pub hunks: String,
     pub added: usize,
     pub removed: usize,
+    /// The file is in conflict: the index has no version of it that could be compared.
+    pub unmerged: bool,
+}
+
+impl FileDiff {
+    /// The file `path`, which is in conflict.
+    pub fn unmerged(path: BString) -> FileDiff {
+        FileDiff { path, unmerged: true, ..Default::default() }
+    }
 }
 
 /// Heuristic used by Git: a NUL byte in the first 8000 bytes means binary.
@@ -99,6 +108,7 @@ impl Repo {
                 hunks,
                 added,
                 removed,
+                unmerged: false,
             });
         }
         Ok(out)
@@ -111,17 +121,19 @@ impl Repo {
 }
 
 /// One file's entry in a diffstat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatFile {
     pub path: String,
     pub added: usize,
     pub removed: usize,
     /// For binary files: the blob sizes before and after, in bytes.
     pub binary: Option<(u64, u64)>,
+    /// The file is in conflict, so there is nothing to count.
+    pub unmerged: bool,
 }
 
-/// One rendered diffstat line: `text` (` name | count`, or the `Bin a -> b bytes` form), followed,
-/// when `plus + minus > 0`, by a space and `plus` `+` signs then `minus` `-` signs.
+/// One rendered diffstat line: `text` (` name | count`, or the forms with `Bin a -> b bytes` and `Unmerged`),
+/// followed, when `plus + minus > 0`, by a space and `plus` `+` signs then `minus` `-` signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatRow {
     pub text: String,
@@ -153,22 +165,27 @@ impl StatRow {
 ///   signs. Insertions and deletions are scaled separately; when their signs add up to more than
 ///   the scaled total, the side with more changed lines (insertions on a tie) gives one sign up,
 ///   keeping at least one.
+/// * A file in conflict has the word `Unmerged` in place of count and graph. It takes as much room from the
+///   names as a graph of 4 columns, and the summary doesn't count it.
 pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
     const WIDTH: usize = 80;
     const NAME_SHARE: usize = WIDTH * 5 / 8;
-    let count_width = files
+    const UNMERGED_NEED: usize = 4;
+    let counted: Vec<&StatFile> = files.iter().filter(|f| !f.unmerged).collect();
+    let count_width = counted
         .iter()
         .map(|f| if f.binary.is_some() { 3 } else { (f.added + f.removed).to_string().len() })
         .max()
         .unwrap_or(1);
     let name_need = files.iter().map(|f| f.path.chars().count()).max().unwrap_or(0);
-    let max_change = files.iter().filter(|f| f.binary.is_none()).map(|f| f.added + f.removed).max().unwrap_or(0);
+    let max_change = counted.iter().filter(|f| f.binary.is_none()).map(|f| f.added + f.removed).max().unwrap_or(0);
+    let graph_need = if counted.len() < files.len() { max_change.max(UNMERGED_NEED) } else { max_change };
     // Leading space, " | ", the count and the space before the graph; one column stays free.
     let room = (WIDTH - 1).saturating_sub(5 + count_width);
-    let (name_width, graph_width) = if name_need + max_change <= room {
-        (name_need, max_change)
+    let (name_width, graph_width) = if name_need + graph_need <= room {
+        (name_need, graph_need)
     } else {
-        let name = room.saturating_sub(max_change).max(name_need.min(NAME_SHARE)).min(name_need);
+        let name = room.saturating_sub(graph_need).max(name_need.min(NAME_SHARE)).min(name_need);
         (name, room.saturating_sub(name))
     };
     let scale = |n: usize| {
@@ -178,6 +195,9 @@ pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
         .iter()
         .map(|f| {
             let name = shorten_name(&f.path, name_width);
+            if f.unmerged {
+                return StatRow { text: format!(" {name:<name_width$} | Unmerged"), plus: 0, minus: 0 };
+            }
             match f.binary {
                 Some((old, new)) => StatRow {
                     text: format!(" {name:<name_width$} | {:>count_width$} {old} -> {new} bytes", "Bin"),
@@ -205,7 +225,10 @@ pub fn diffstat(files: &[StatFile]) -> (Vec<StatRow>, String) {
     let insertions: usize = files.iter().map(|f| f.added).sum();
     let deletions: usize = files.iter().map(|f| f.removed).sum();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut summary = format!(" {}", plural(files.len(), "file changed", "files changed"));
+    let mut summary = format!(" {}", plural(counted.len(), "file changed", "files changed"));
+    if counted.is_empty() {
+        return (rows, summary);
+    }
     if insertions > 0 || deletions == 0 {
         summary.push_str(&format!(", {}", plural(insertions, "insertion(+)", "insertions(+)")));
     }
@@ -231,8 +254,11 @@ fn shorten_name(name: &str, width: usize) -> String {
 
 /// Render a file diff in `git diff` format (without colour).
 pub fn render(diff: &FileDiff, worktree_new_id: Option<ObjectId>) -> String {
-    let mut out = String::new();
     let p = diff.path.to_str_lossy();
+    if diff.unmerged {
+        return format!("* Unmerged path {p}\n");
+    }
+    let mut out = String::new();
     out.push_str(&format!("diff --git a/{p} b/{p}\n"));
     let null = "0000000";
     let old_id = diff.old.map(|e| crate::short(&e.id)).unwrap_or_else(|| null.into());
@@ -283,11 +309,15 @@ mod tests {
     }
 
     fn stat(files: &[(&str, usize, usize)]) -> Vec<String> {
-        let files: Vec<_> = files
-            .iter()
-            .map(|(p, a, r)| StatFile { path: (*p).into(), added: *a, removed: *r, binary: None })
-            .collect();
-        let (rows, summary) = diffstat(&files);
+        stat_beside(files, &[])
+    }
+
+    /// The diffstat of these files, followed by files in conflict.
+    fn stat_beside(files: &[(&str, usize, usize)], unmerged: &[&str]) -> Vec<String> {
+        let files =
+            files.iter().map(|(p, a, r)| StatFile { path: (*p).into(), added: *a, removed: *r, ..Default::default() });
+        let unmerged = unmerged.iter().map(|p| StatFile { path: (*p).into(), unmerged: true, ..Default::default() });
+        let (rows, summary) = diffstat(&files.chain(unmerged).collect::<Vec<_>>());
         rows.iter().map(StatRow::plain).chain([summary]).collect()
     }
 
@@ -357,13 +387,42 @@ mod tests {
     #[test]
     fn diffstat_binary_files() {
         let files = [
-            StatFile { path: "k".into(), added: 1000, removed: 0, binary: None },
-            StatFile { path: "z".into(), added: 0, removed: 0, binary: Some((0, 1)) },
+            StatFile { path: "k".into(), added: 1000, ..Default::default() },
+            StatFile { path: "z".into(), binary: Some((0, 1)), ..Default::default() },
         ];
         let (rows, summary) = diffstat(&files);
         assert_eq!(rows[0].plain(), format!(" k | 1000 {}", "+".repeat(69)));
         assert_eq!(rows[1].plain(), " z |  Bin 0 -> 1 bytes");
         assert_eq!(summary, " 2 files changed, 1000 insertions(+)");
+    }
+
+    // Observed from `git diff --staged --stat` during a merge (Git 2.52).
+    #[test]
+    fn diffstat_files_in_conflict() {
+        assert_eq!(stat_beside(&[], &["c", "d/c"]), [" c   | Unmerged", " d/c | Unmerged", " 0 files changed"]);
+        let graph = "+".repeat(65);
+        assert_eq!(
+            stat_beside(&[("big", 300, 1), ("small", 1, 0)], &["c"]),
+            [
+                &format!(" big   | 301 {graph}-"),
+                " small |   1 +",
+                " c     | Unmerged",
+                " 2 files changed, 301 insertions(+), 1 deletion(-)"
+            ]
+        );
+        // The room for names: 69 columns, and less beside a graph of more than 4.
+        let m = |n: usize| "m".repeat(n);
+        assert_eq!(stat_beside(&[], &[&m(69)])[0], format!(" {} | Unmerged", m(69)));
+        assert_eq!(stat_beside(&[], &[&m(70)])[0], format!(" ...{} | Unmerged", m(66)));
+        assert_eq!(stat_beside(&[("f", 4, 0)], &[&m(90)])[1], format!(" ...{} | Unmerged", m(66)));
+        assert_eq!(stat_beside(&[("f", 5, 0)], &[&m(90)])[1], format!(" ...{} | Unmerged", m(65)));
+        assert_eq!(stat_beside(&[("f", 100, 0)], &[&m(90)])[1], format!(" ...{} | Unmerged", m(47)));
+        assert_eq!(stat_beside(&[("f", 100, 0)], &[&m(90)])[0], format!(" {:<50} | 100 {}", "f", "+".repeat(21)));
+    }
+
+    #[test]
+    fn a_file_in_conflict_is_only_named() {
+        assert_eq!(render(&FileDiff::unmerged("d/c".into()), None), "* Unmerged path d/c\n");
     }
 
     #[test]

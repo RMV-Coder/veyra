@@ -227,7 +227,7 @@ fn print_diffs(repo: &Repo, diffs: &[FileDiff], stat: bool, name_only: bool, nam
     if name_status {
         for d in diffs {
             let change = PathChange { path: d.path.clone(), old: d.old, new: d.new };
-            anstream::println!("{}\t{}", change.status_letter(), d.path);
+            anstream::println!("{}\t{}", if d.unmerged { 'U' } else { change.status_letter() }, d.path);
         }
         return;
     }
@@ -252,6 +252,7 @@ fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
             added: d.added,
             removed: d.removed,
             binary: d.binary.then(|| (size(d.old), size(d.new))),
+            unmerged: d.unmerged,
         })
         .collect()
 }
@@ -299,8 +300,16 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     maybe_auto_checkpoint(ctx, &repo);
     let spec = pathspec(ctx, &repo, &args.paths)?;
     let (old, new) = match (args.staged, args.revisions.as_slice()) {
-        (true, []) => (repo.flat_head()?, repo.flat_index()?),
-        (true, [rev]) => (repo.flat_from_tree(repo.rev_parse_tree(rev)?)?, repo.flat_index()?),
+        (true, []) => {
+            let head = repo.flat_head()?;
+            let index = repo.flat_staged(&head)?;
+            (head, index)
+        }
+        (true, [rev]) => {
+            let base = repo.flat_from_tree(repo.rev_parse_tree(rev)?)?;
+            let index = repo.flat_staged(&base)?;
+            (base, index)
+        }
         (false, []) => {
             let index = repo.flat_index()?;
             let wt = worktree_flat(&repo, &[&index])?;
@@ -329,7 +338,13 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     if args.semantic {
         return print_semantic(ctx, &repo.semantic_diff_changes(&changes)?);
     }
-    let diffs = repo.diff_changes(&changes, NewSide::Objects, args.context)?;
+    let mut diffs = repo.diff_changes(&changes, NewSide::Objects, args.context)?;
+    if args.staged {
+        // Files in conflict are named, like in Git, whatever the index is compared with.
+        let conflicts = repo.index_conflicts()?;
+        diffs.extend(conflicts.paths().filter(|p| spec.matches(p.as_ref())).cloned().map(FileDiff::unmerged));
+        diffs.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     print_diffs(&repo, &diffs, args.stat, args.name_only, args.name_status);
     Ok(())
 }

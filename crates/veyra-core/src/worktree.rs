@@ -15,6 +15,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::objs::tree::EntryKind;
 
 use crate::Repo;
+use crate::conflicts::IndexConflicts;
 use crate::flat::{self, FlatEntry, FlatTree, PathChange};
 use crate::marks::MarkedChanges;
 
@@ -45,7 +46,7 @@ impl WorktreeChanges {
 /// `git status`, structured.
 #[derive(Debug, Default, Clone)]
 pub struct Status {
-    /// HEAD → index.
+    /// HEAD → index. (Files in conflict are only in [`WorktreeChanges::conflicted`].)
     pub staged: Vec<PathChange>,
     /// Index → worktree, for tracked files.
     pub worktree: WorktreeChanges,
@@ -486,9 +487,29 @@ impl Repo {
         }
     }
 
-    /// The index's stage-0 entries as a flat tree.
+    /// The index's stage-0 entries as a flat tree. Files in conflict aren't in it. What compares it with a
+    /// commit takes them for deleted, so use [`Self::flat_staged`] for that.
     pub fn flat_index(&self) -> Result<FlatTree> {
         Ok(flat::flat_from_index_state(&*self.load_index()?))
+    }
+
+    /// The index as it is to be compared with `base`, usually HEAD, to see what is staged. Nothing is staged for
+    /// files in conflict, so they are as in `base`.
+    pub fn flat_staged(&self, base: &FlatTree) -> Result<FlatTree> {
+        let index = self.load_index()?;
+        let mut flat = flat::flat_from_index_state(&index);
+        for path in IndexConflicts::of(&index).paths() {
+            if let Some(entry) = base.get(path) {
+                flat.entry(path.clone()).or_insert(*entry);
+            }
+        }
+        Ok(flat)
+    }
+
+    /// The staged changes: HEAD → index.
+    pub fn staged_changes(&self) -> Result<Vec<PathChange>> {
+        let head = self.flat_head()?;
+        Ok(flat::diff(&head, &self.flat_staged(&head)?))
     }
 
     /// Compare index and worktree. Uses gix's stat cache, so unchanged files are not re-read.
@@ -630,9 +651,7 @@ impl Repo {
 
     /// Full status: staged changes (HEAD → index) and worktree changes (index → worktree).
     pub fn status(&self) -> Result<Status> {
-        let head = self.flat_head()?;
-        let index = self.flat_index()?;
-        Ok(Status { staged: flat::diff(&head, &index), worktree: self.worktree_changes()? })
+        Ok(Status { staged: self.staged_changes()?, worktree: self.worktree_changes()? })
     }
 
     /// Hash a worktree file through the clean filter and write it to the object database.
@@ -804,16 +823,22 @@ impl Repo {
         let changed: BTreeSet<&BString> =
             changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked).collect();
         let links_supported = self.git.filesystem_options()?.symlink;
-        let index = self.flat_index()?;
+        let index = self.load_index()?;
+        let conflicts = IndexConflicts::of(&index);
+        let index = flat::flat_from_index_state(&index);
         let mut through_link: BTreeMap<PathBuf, bool> = BTreeMap::new();
         let mut out = Vec::new();
-        for path in index.keys().chain(&changes.untracked).collect::<BTreeSet<_>>() {
+        for path in index.keys().chain(&changes.conflicted).chain(&changes.untracked).collect::<BTreeSet<_>>() {
             if deleted.contains(path) {
                 continue;
             }
             let file = workdir.join(crate::repo::fs_path(path.as_ref())?);
+            // A file in conflict may be missing, for example because one side deleted it.
+            if conflicts.contains(path) && !file.is_file() {
+                continue;
+            }
             // Without support for links, a tracked one is a file that holds the target.
-            let tracked_link = index.get(path).is_some_and(|e| e.kind == EntryKind::Link);
+            let tracked_link = index.get(path).is_some_and(|e| e.kind == EntryKind::Link) || conflicts.is_link(path);
             let is_link = if changed.contains(path) {
                 file.is_symlink() || (tracked_link && !links_supported)
             } else {

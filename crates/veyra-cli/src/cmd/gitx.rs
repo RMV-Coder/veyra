@@ -75,11 +75,7 @@ pub fn describe(ctx: &Ctx, revision: Option<String>, tags: bool, long: bool, alw
     })?;
     let suffix = if dirty && revision.is_none() {
         let s = repo.status()?;
-        if s.staged.is_empty() && s.worktree.modified.is_empty() && s.worktree.deleted.is_empty() {
-            ""
-        } else {
-            "-dirty"
-        }
+        if s.staged.is_empty() && s.worktree.is_clean() { "" } else { "-dirty" }
     } else {
         ""
     };

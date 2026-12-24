@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::diff::NewSide;
 use veyra_core::{BString, flat};
-use veyra_ops::{ApplyReport, OpLog, Operation, parse_id, targets};
+use veyra_ops::{ApplyReport, OpLog, Operation, targets};
 
 use super::plural;
 use crate::cli::{CheckpointArgs, CheckpointCommand, OpCommand};
@@ -74,9 +74,7 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
         anstream::println!("  (nothing needed to change)");
     }
     if !dry_run {
-        if matches!(target.kind.as_str(), "commit" | "amend")
-            && !veyra_core::flat::diff(&repo.flat_head()?, &repo.flat_index()?).is_empty()
-        {
+        if matches!(target.kind.as_str(), "commit" | "amend") && !repo.staged_changes()?.is_empty() {
             ui::hint(
                 "the commit's changes are still staged: `veyra unstage <paths>` keeps them in your files, \
                  `veyra restore --staged --worktree <paths>` discards them",
@@ -183,14 +181,8 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
                     anstream::println!("Ref:      {} {} → {}", veyra_core::refs::shorten(n), short(b), short(a));
                 }
             }
-            if o.before.index_tree != o.after.index_tree {
-                let changes = flat::diff(
-                    &repo.flat_from_tree(parse_id(&o.before.index_tree)?)?,
-                    &repo.flat_from_tree(parse_id(&o.after.index_tree)?)?,
-                );
-                for c in changes {
-                    anstream::println!("Index:    {} {}", c.status_letter(), c.path);
-                }
+            for (path, change) in o.before.index_changes(&o.after, &repo)? {
+                anstream::println!("Index:    {change} {path}");
             }
             if let (Some(b), Some(a)) = (o.before.worktree_id(), o.after.worktree_id())
                 && b != a

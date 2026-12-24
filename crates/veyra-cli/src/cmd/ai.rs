@@ -303,7 +303,8 @@ fn empty_commit_args() -> CommitArgs {
 pub(crate) fn smart_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if args.dry_run {
         let repo = ctx.repo()?;
-        let (head, index) = (repo.flat_head()?, repo.flat_index()?);
+        let head = repo.flat_head()?;
+        let index = repo.flat_staged(&head)?;
         let request = tasks::commit_message(&diff_text(&repo, &head, &index)?, &recent_subjects(&repo)?);
         send(&repo, &request, true)?;
         return Ok(());

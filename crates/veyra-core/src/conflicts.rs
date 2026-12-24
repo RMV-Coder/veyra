@@ -4,7 +4,8 @@
 //! [`FlatTree`]s don't have them. An index that is built from one without its conflicts looks as if the
 //! files were deleted, and a commit then does delete them. So whatever builds an index from a [`FlatTree`]
 //! has to say which conflicts it keeps, and what can't keep them has to refuse
-//! ([`Repo::refuse_conflicts`]) or be meant to end the merge.
+//! ([`Repo::refuse_conflicts`]) or be meant to end the merge. For the same reason, what compares the index
+//! with a commit uses [`Repo::flat_staged`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,6 +52,11 @@ impl IndexConflicts {
         self.0.contains_key(path)
     }
 
+    /// Is `path` in conflict, and a symbolic link in one of the versions?
+    pub fn is_link(&self, path: &BString) -> bool {
+        self.0.get(path).is_some_and(|versions| versions.iter().any(|v| v.mode == Mode::SYMLINK))
+    }
+
     /// Forget the conflict in `path`, if there is one.
     pub fn remove(&mut self, path: &BString) {
         self.0.remove(path);
@@ -78,6 +84,26 @@ impl IndexConflicts {
 pub struct IndexContent {
     pub entries: FlatTree,
     pub conflicts: IndexConflicts,
+}
+
+impl IndexContent {
+    /// The paths for which `new` has something else, with what became of them: `A`dded, `M`odified (also a
+    /// conflict that was resolved), `D`eleted, or `U`nmerged for a file that is in conflict then.
+    pub fn changes_to(&self, new: &IndexContent) -> BTreeMap<BString, char> {
+        let mut out: BTreeMap<BString, char> = flat::diff(&self.entries, &new.entries)
+            .into_iter()
+            .map(|change| (change.path.clone(), change.status_letter()))
+            .collect();
+        for path in self.conflicts.paths().chain(new.conflicts.paths()) {
+            let conflict = new.conflicts.0.get(path);
+            if conflict == self.conflicts.0.get(path) {
+                continue;
+            }
+            let resolved = if new.entries.contains_key(path) { 'M' } else { 'D' };
+            out.insert(path.clone(), if conflict.is_some() { 'U' } else { resolved });
+        }
+        out
+    }
 }
 
 /// The result of [`three_way`].
@@ -210,5 +236,53 @@ mod tests {
         // Going back to the conflict replaces the resolution, and never adds to it.
         let back = three_way(&to, &from, &now, true);
         assert_eq!(back.result, index(&[("a", &[1]), ("d", &[1, 2, 3])]));
+    }
+
+    #[test]
+    fn changes_tell_conflicts_from_deletions() {
+        let changes = |from: &IndexContent, to: &IndexContent| {
+            from.changes_to(to).iter().map(|(path, what)| format!("{what} {path}")).collect::<Vec<_>>()
+        };
+        let before = index(&[("a", &[1]), ("b", &[1]), ("c", &[1]), ("d", &[1, 2, 3])]);
+        let stopped = index(&[("a", &[2]), ("c", &[1, 2, 3]), ("d", &[1, 2, 3]), ("e", &[1, 2, 3]), ("f", &[1])]);
+        assert_eq!(changes(&before, &stopped), ["M a", "D b", "U c", "U e", "A f"]);
+        // `c` is resolved with a version of it, and `e` by deleting it.
+        let resolved = index(&[("a", &[2]), ("c", &[4]), ("d", &[1, 2, 3]), ("f", &[1])]);
+        assert_eq!(changes(&stopped, &resolved), ["M c", "D e"]);
+        assert_eq!(changes(&resolved, &stopped), ["U c", "U e"]);
+    }
+
+    /// A repository with this index.
+    fn repo_with(index: &IndexContent) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        repo.write_index_with_marks(&index.entries, &BTreeMap::new(), &Default::default(), &index.conflicts).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn nothing_is_staged_for_files_in_conflict() {
+        // (`theirs` is in conflict, and HEAD doesn't have it.)
+        let head = index(&[("a", &[1]), ("c", &[2]), ("gone", &[3]), ("same", &[4])]).entries;
+        let content = index(&[("a", &[9]), ("c", &[1, 2, 3]), ("new", &[5]), ("same", &[4]), ("theirs", &[1, 2, 3])]);
+        let (_dir, repo) = repo_with(&content);
+        let staged = flat::diff(&head, &repo.flat_staged(&head).unwrap());
+        let staged: Vec<_> = staged.iter().map(|c| format!("{} {}", c.status_letter(), c.path)).collect();
+        assert_eq!(staged, ["M a", "D gone", "A new"]);
+    }
+
+    /// Where links aren't supported, one is a file with the target in it.
+    #[test]
+    fn files_in_conflict_are_files_of_the_working_tree() {
+        let mut content = index(&[("c", &[1, 2, 3]), ("gone", &[1, 2, 3])]);
+        let link = [Stage::Ours, Stage::Theirs].map(|stage| ConflictVersion { stage, mode: Mode::SYMLINK, id: id(1) });
+        content.conflicts.set("link".into(), Some(link.into()));
+        let (dir, repo) = repo_with(&content);
+        crate::config::set_in_file(&repo.git_dir().join("config"), "core.symlinks", "false").unwrap();
+        for file in ["c", "link", "new"] {
+            std::fs::write(dir.path().join(file), "x").unwrap();
+        }
+        let repo = Repo::open(dir.path()).unwrap();
+        assert_eq!(repo.worktree_files().unwrap(), ["c", "new"]);
     }
 }

@@ -59,7 +59,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's; works with ranges, paths, `-n` and `--trailer` |
 | `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
 | `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | `--stat` uses the same layout as `log --stat` |
-| `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. |
+| `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. `--staged` names files in conflict as unmerged, like Git. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
 | `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json`. One range, written as for `log` |
@@ -114,7 +114,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `veyra undo commit` | ✅ | The same, but checks that the last operation really is a commit (≈ `git reset --soft HEAD~1`) |
 | `veyra redo [--force]` | ✅ | Re-applies the last undone operation |
 | `veyra op log [-n N] [--all] [--json]` | ✅ | The operation journal, newest first, with `← undo` / `← redo` markers |
-| `veyra op show <id>` | ✅ | Refs, HEAD, index and file changes of one operation |
+| `veyra op show <id>` | ✅ | Refs, HEAD, index and file changes of one operation. `U` marks a file that it left in conflict. |
 | `veyra op restore <id> [--before]` | ✅ | Makes the whole repository match that moment |
 | `veyra op prune --older-than 30d` | ✅ | Retention (the newest 20 are always kept) |
 | `veyra checkpoint [-m msg]` | ✅ | Snapshots tracked and untracked, non-ignored files. No commit, index untouched, never pushed. |

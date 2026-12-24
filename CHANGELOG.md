@@ -3,6 +3,26 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.30
+
+- **Fixed: files in conflict were also listed as deleted.** While a merge, cherry-pick, revert, rebase or `stash pop` is
+  stopped with conflicts, `status` listed each file in conflict that HEAD has twice: under "Unmerged paths", which is
+  right, and as deleted under "Changes to be committed", which is not, because nothing is staged for it. `status --short`
+  was right. The other commands that look at the staged changes had the same mistake:
+  - `status --json` had these files with status `D` in `staged`, and the viewer counted them as staged.
+  - `diff --staged` showed them as deleted. It now names them as unmerged, exactly like Git, also with `--stat`,
+    `--name-only` and `--name-status`. With `--semantic`, it leaves them out.
+  - `impact`, `analyze`, `ai explain`, `ai review` and `ai risks` with `--staged`, and `commit --smart --dry-run` took them
+    for deleted. `analyze` could report that database resources are removed, for example.
+  - When there was nothing to restore, `restore` counted them in its hint about staged changes, and advised a command that
+    would have thrown away the version of the other side. `undo` of a commit could say that its changes are still
+    staged when only conflicts were left.
+  - `intent verify`, with and without `--staged`, said for a guard on a file in conflict that there is no such file.
+  - `op show` listed files that an operation left in conflict as deleted (`D`). It now marks them with `U`.
+- **Fixed:** `security scan`, with and without `--staged`, skipped files in conflict, so it could miss a secret in one.
+- **Fixed:** `describe --dirty` didn't add `-dirty` when all that is left to commit are conflicts in files that HEAD
+  doesn't have.
+
 ## 1.3.29
 
 - **Fixed: `log` refused ranges.** `veyra log A..B` failed with "unknown revision". It now takes what `git log` takes, also

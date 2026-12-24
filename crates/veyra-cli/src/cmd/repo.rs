@@ -324,10 +324,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
         // The worktree already matches the index, but the index may hold changes (e.g. after
         // `veyra undo` of a commit, which leaves its changes staged).
         if !args.staged && source_tree.is_none() {
-            let staged = veyra_core::flat::diff(&repo.flat_head()?, &repo.flat_index()?)
-                .into_iter()
-                .filter(|c| spec.matches(c.path.as_ref()))
-                .count();
+            let staged = repo.staged_changes()?.iter().filter(|c| spec.matches(c.path.as_ref())).count();
             if staged > 0 {
                 ui::hint(&format!(
                     "{} staged changes; `veyra restore --staged --worktree {}` discards those too",

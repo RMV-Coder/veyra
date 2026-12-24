@@ -9,7 +9,7 @@ use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::marks::{IndexMarks, MarkedChanges};
 use veyra_core::pick::PickKind;
 use veyra_core::worktree::SnapshotOptions;
-use veyra_core::{FlatTree, HeadState, ObjectId, Repo};
+use veyra_core::{BString, FlatTree, HeadState, ObjectId, Repo};
 
 /// Where HEAD pointed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +89,14 @@ impl View {
             None => IndexConflicts::default(),
         };
         Ok(IndexContent { entries: repo.flat_from_tree(self.index_tree_id()?)?, conflicts })
+    }
+
+    /// What is different in the index of `later`, see [`IndexContent::changes_to`].
+    pub fn index_changes(&self, later: &View, repo: &Repo) -> Result<BTreeMap<BString, char>> {
+        if self.index_tree == later.index_tree && self.index_blob == later.index_blob {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self.index_content(repo)?.changes_to(&later.index_content(repo)?))
     }
 
     /// The commit HEAD resolves to in this view.

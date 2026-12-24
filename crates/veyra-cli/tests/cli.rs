@@ -7232,6 +7232,207 @@ fn files_in_conflict_are_not_untracked_too() {
     }
 }
 
+/// The entries of a status listing by section, for files in conflict without the kind of conflict, which Veyra doesn't
+/// tell apart as Git does.
+fn status_sections(out: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut sections = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut heading = String::new();
+    for line in listing(out) {
+        let Some(entry) = line.strip_prefix('\t') else {
+            heading = line;
+            continue;
+        };
+        let entry = if heading == "Unmerged paths:" { entry.rsplit(' ').next().unwrap() } else { entry };
+        sections.entry(heading.clone()).or_default().push(entry.to_owned());
+    }
+    sections
+}
+
+/// The index has no entry for a file in conflict that could be compared with HEAD's, so `status` took the file for
+/// deleted, and listed that as staged besides listing the file as unmerged.
+#[test]
+fn files_in_conflict_are_not_staged_deletions_too() {
+    require_git!();
+    let rebased = Env::new();
+    rebased.steps(&["a.txt=1", "add .", "commit -qm 1", "a.txt=2", "commit -qam 2", "a.txt=3", "commit -qam 3"]);
+    rebased.steps(&["switch -qc topic HEAD~1", "a.txt=topic", "b.txt=b", "add .", "commit -qm topic"]);
+    rebased.veyra(&["rebase", "main"]).assert().failure();
+    let template = conflicts_env();
+    let mut stopped = vec![("veyra rebase main".to_owned(), rebased)];
+    stopped.extend(STOPPED.iter().map(|stop| (format!("{stop:?}"), template.stopped_copy(stop))));
+    for (what, env) in &stopped {
+        let (git, veyra) = (run_in(env, "git", &["status"]).1, run_in(env, "veyra", &["status"]).1);
+        assert_eq!(status_sections(&veyra), status_sections(&git), "{what}:\n{veyra}\n{git}");
+
+        let json: serde_json::Value = serde_json::from_str(&env.ok(&["status", "--json"])).unwrap();
+        let staged = json["staged"].as_array().unwrap().iter();
+        let staged = staged.map(|c| format!("{}\t{}\n", c["status"].as_str().unwrap(), c["path"].as_str().unwrap()));
+        assert_eq!(
+            staged.collect::<String>(),
+            env.git(&["diff", "--staged", "--name-status", "--diff-filter=u"]),
+            "{what}"
+        );
+        let unmerged = json["conflicted"].as_array().unwrap().iter().map(|p| format!("{}\n", p.as_str().unwrap()));
+        assert_eq!(unmerged.collect::<String>(), env.git(&["diff", "--name-only", "--diff-filter=U"]), "{what}");
+    }
+
+    // With nothing but conflicts, nothing is staged.
+    let env = template.stopped_copy(STOPPED[0]);
+    env.git(&["reset", "-q", "--", "f"]);
+    for program in ["git", "veyra"] {
+        let (_, out) = run_in(&env, program, &["status"]);
+        assert!(!out.contains("Changes to be committed"), "{program}:\n{out}");
+        assert!(out.contains("no changes added to commit"), "{program}:\n{out}");
+    }
+}
+
+/// `diff --staged` names files in conflict as unmerged, like Git. It showed them as deleted.
+#[test]
+fn diff_staged_names_files_in_conflict_like_git() {
+    require_git!();
+    let template = conflicts_env();
+    let formats = ["", "--stat", "--name-only", "--name-status"];
+    // (Compared with another commit, and for some paths only.)
+    let whats = ["", "near", "theirs", "-- c", "-- d", "-- f", "-- f c", "-- a"];
+    for stop in STOPPED {
+        let env = template.stopped_copy(stop);
+        for what in &whats[..if *stop == STOPPED[0] { whats.len() } else { 1 }] {
+            for format in formats {
+                let command = format!("diff --staged {format} {what}");
+                let args: Vec<&str> = command.split_whitespace().collect();
+                assert_eq!(env.ok(&args), env.git(&args), "{stop:?}, {command}");
+            }
+        }
+        // Nothing can be said about the functions in them.
+        let files: serde_json::Value =
+            serde_json::from_str(&env.ok(&["diff", "--staged", "--semantic", "--json"])).unwrap();
+        let files: Vec<_> = files.as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(files, ["f"], "{stop:?}");
+    }
+}
+
+/// A file in conflict is a change, whether HEAD has it or not.
+#[test]
+fn describe_is_dirty_with_files_in_conflict() {
+    require_git!();
+    let env = conflicts_env();
+    let args = ["describe", "--tags", "--dirty"];
+    assert_eq!(env.ok(&args), env.git(&args));
+    assert!(!git_cmd(&env, &["merge", "theirs"]).output().unwrap().status.success());
+    assert_eq!(env.ok(&args), env.git(&args));
+    env.steps(&["checkout -q HEAD -- c d/c aa ud renx", "rm -q --cached ren"]);
+    assert_eq!(git_status(&env), "DU du\nUA reny\n");
+    assert_eq!(env.ok(&args), env.git(&args));
+    assert!(env.ok(&args).ends_with("-dirty\n"));
+}
+
+/// What looks at the staged changes doesn't take files in conflict for deleted either.
+#[test]
+fn analyses_of_staged_changes_leave_out_files_in_conflict() {
+    require_git!();
+    let template = conflicts_env();
+    fake_ai(&template);
+    let env = template.stopped_copy(STOPPED[0]);
+    let report: serde_json::Value = serde_json::from_str(&env.ok(&["impact", "--staged", "--json"])).unwrap();
+    let changed: Vec<_> =
+        report["changed_files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(changed, ["f"]);
+    for command in ["commit --smart", "ai explain --staged", "ai review --staged", "ai risks --staged"] {
+        let args: Vec<&str> = command.split(' ').chain(["--dry-run"]).collect();
+        let said = env.ok(&args);
+        assert!(said.contains("+staged") && !said.contains("deleted file"), "{command}:\n{said}");
+    }
+
+    // A resource in a file in conflict isn't removed.
+    let env = Env::new();
+    let database = |size: &str| {
+        env.write("main.tf", &format!("resource \"aws_db_instance\" \"main\" {{\n  instance_class = \"{size}\"\n}}\n"))
+    };
+    database("small");
+    env.steps(&["add .", "commit -qm base", "switch -qc theirs"]);
+    database("large");
+    env.steps(&["commit -qam theirs", "switch -q main"]);
+    database("medium");
+    env.steps(&["commit -qam ours"]);
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    let said = env.ok(&["analyze", "--staged", "--fail-on", "high"]);
+    assert!(!said.contains("main.tf"), "{said}");
+}
+
+/// The hint after `restore` advises to discard the staged changes too. For files in conflict that would throw away the
+/// version of the other side.
+#[test]
+fn hints_about_staged_changes_leave_out_files_in_conflict() {
+    require_git!();
+    let template = conflicts_env();
+    let env = template.stopped_copy(STOPPED[0]);
+    let conflicts = env.conflicts();
+    env.ok(&["restore", "g/1"]);
+    let said = all_output(&env, &["restore", "."]);
+    assert!(said.contains("nothing to restore") && said.contains("1 path has staged changes"), "{said}");
+    env.steps(&["reset -q -- f", "checkout -q -- f"]);
+    let said = all_output(&env, &["restore", "."]);
+    assert!(said.contains("nothing to restore") && !said.contains("staged changes"), "{said}");
+    // The merge was the commit's only change, and is in progress again.
+    env.ok(&["commit", "-am", "merged"]);
+    let said = all_output(&env, &["undo"]);
+    assert!(said.contains("Undid commit") && !said.contains("still staged"), "{said}");
+    assert_eq!(env.conflicts(), conflicts);
+}
+
+/// The journal tells a file that an operation left in conflict from one that it deleted.
+#[test]
+fn op_show_tells_files_in_conflict_from_deleted_ones() {
+    require_git!();
+    let env = conflicts_env();
+    let index_changes = || {
+        let ops: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+        let shown = env.ok(&["op", "show", ops[0]["id"].as_str().unwrap()]);
+        shown.lines().filter_map(|l| l.strip_prefix("Index:")).map(|l| l.trim().to_owned()).collect::<Vec<_>>()
+    };
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    assert_eq!(index_changes(), ["U aa", "U c", "U d/c", "U du", "U ren", "U renx", "U reny", "U ud"]);
+    env.ok(&["add", "c"]);
+    assert_eq!(index_changes(), ["M c"]);
+    env.ok(&["rm", "--cached", "ren"]);
+    assert_eq!(index_changes(), ["D ren"]);
+    env.ok(&["undo"]);
+    assert_eq!(index_changes(), ["U ren"]);
+    env.ok(&["rm", "a"]);
+    assert_eq!(index_changes(), ["D a"]);
+}
+
+/// A file in conflict isn't gone: intent guards are checked against it, and it is searched for secrets.
+#[test]
+fn guards_and_secret_scans_read_files_in_conflict() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("pay.txt", "check the key\npay 1\n", "base");
+    env.ok(&["intent", "create", "--title", "t", "--guard-path", "pay.txt", "--guard-contains", "check the key"]);
+    env.steps(&["add .", "commit -qm intent", "switch -qc theirs"]);
+    env.write("pay.txt", "check the key\npay 2\n");
+    env.steps(&["commit -qam theirs", "switch -q main"]);
+    env.write("pay.txt", &format!("check the key\npay ghp_{}\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"));
+    env.steps(&["commit -qam ours"]);
+    env.veyra(&["merge", "theirs"]).assert().failure();
+    assert_eq!(git_status(&env), "UU pay.txt\n");
+    for scope in [&[] as &[&str], &["--staged"]] {
+        env.veyra(&[&["intent", "verify"], scope].concat())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("All guards of 1 intent hold"));
+        env.veyra(&[&["security", "scan"], scope].concat())
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("pay.txt:"));
+    }
+    // Deleted from the working tree, it is gone there.
+    std::fs::remove_file(env.repo.join("pay.txt")).unwrap();
+    env.veyra(&["intent", "verify"]).assert().failure().stdout(predicate::str::contains("POTENTIAL INTENT VIOLATION"));
+    env.ok(&["security", "scan"]);
+    env.ok(&["intent", "verify", "--staged"]);
+}
+
 /// Where Veyra does something else than Git, the conflicts still stay.
 #[test]
 fn what_differs_from_git_keeps_conflicts_too() {

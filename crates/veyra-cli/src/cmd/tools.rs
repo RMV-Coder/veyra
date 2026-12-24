@@ -47,6 +47,11 @@ impl FileSource for TreeSource<'_> {
     }
 }
 
+/// The index. Files in conflict have no version in it that counts, so it has them as HEAD does.
+fn index_source(repo: &Repo) -> Result<TreeSource<'_>> {
+    Ok(TreeSource { repo, flat: repo.flat_staged(&repo.flat_head()?)? })
+}
+
 /// Files in the working tree: tracked (minus deleted) plus untracked, non-ignored. Like in a
 /// [`TreeSource`], links are not files, and what they lead to is not in the repository.
 pub(crate) struct WorktreeSource<'r> {
@@ -244,7 +249,7 @@ pub fn security(ctx: &Ctx, command: SecurityCommand) -> Result<()> {
         SecurityCommand::Scan { staged, rev } => {
             let scanner = Scanner::new(&load_policy(&repo)?)?;
             let (label, findings) = if staged {
-                ("index", scan_source(&scanner, &TreeSource { repo: &repo, flat: repo.flat_index()? }))
+                ("index", scan_source(&scanner, &index_source(&repo)?))
             } else if let Some(rev) = &rev {
                 (
                     "revision",
@@ -422,12 +427,10 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
         }
         IntentCommand::Verify { staged, rev } => {
             let (intents, violations) = if staged || rev.is_some() {
-                let flat = if staged {
-                    repo.flat_index()?
-                } else {
-                    repo.flat_from_tree(repo.rev_parse_tree(rev.as_deref().expect("checked"))?)?
+                let source = match &rev {
+                    Some(rev) => TreeSource { repo: &repo, flat: repo.flat_from_tree(repo.rev_parse_tree(rev)?)? },
+                    None => index_source(&repo)?,
                 };
-                let source = TreeSource { repo: &repo, flat };
                 let intents = intents_in(&source)?;
                 let mut v = Vec::new();
                 for i in &intents {

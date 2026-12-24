@@ -43,10 +43,11 @@ pub(crate) fn scope(repo: &Repo, args: &ScopeArgs) -> Result<(FlatTree, FlatTree
         ));
     }
     let head = repo.flat_head()?;
-    let index = repo.flat_index()?;
     if args.staged {
+        let index = repo.flat_staged(&head)?;
         return Ok((head, index, "staged changes".into()));
     }
+    let index = repo.flat_index()?;
     // Uncommitted changes: tracked files as they are on disk (the snapshot stores their blobs).
     let snap = repo.snapshot(&SnapshotOptions { marked_files: false, ..Default::default() })?;
     let tracked: BTreeSet<_> = head.keys().chain(index.keys()).cloned().collect();
