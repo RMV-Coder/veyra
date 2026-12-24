@@ -80,12 +80,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Rm(args) => repo::rm(ctx, args),
         Mv { source, destination, force } => repo::mv(ctx, &source, &destination, force),
         Restore(args) => repo::restore(ctx, args),
-        Discard { paths } => {
-            repo::restore(ctx, crate::cli::RestoreArgs { paths, staged: false, worktree: false, source: None })
-        }
-        Unstage { paths } => {
-            repo::restore(ctx, crate::cli::RestoreArgs { paths, staged: true, worktree: false, source: None })
-        }
+        Discard { paths } => repo::restore(ctx, crate::cli::RestoreArgs { paths, ..Default::default() }),
+        Unstage { paths } => repo::restore(ctx, crate::cli::RestoreArgs { paths, staged: true, ..Default::default() }),
         Commit(args) => repo::commit(ctx, args),
         Log(args) => history::log(ctx, args),
         Show { revision, stat } => history::show(ctx, revision, stat),
@@ -229,8 +225,27 @@ pub(crate) fn pathspec(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Result<veyra
     veyra_core::worktree::Pathspec::new(repo, &ctx.cwd, paths)
 }
 
+/// The paths to work on: those on the command line, or those in the file given with `--pathspec-from-file`.
+pub(crate) fn given_paths(
+    ctx: &Ctx,
+    paths: Vec<String>,
+    from_file: Option<&std::path::Path>,
+    nul: bool,
+) -> Result<Vec<String>> {
+    let paths = match from_file {
+        Some(file) => read_path_list(ctx, file, nul)?,
+        // (clap doesn't check this if there are paths, which conflict with the option that is missing.)
+        None if nul => anyhow::bail!("--pathspec-file-nul requires --pathspec-from-file"),
+        None => paths,
+    };
+    if paths.is_empty() {
+        anyhow::bail!("no paths given: which files are meant?");
+    }
+    Ok(paths)
+}
+
 /// The paths that `--pathspec-from-file` gives. `-` reads standard input.
-pub(crate) fn read_path_list(ctx: &Ctx, file: &std::path::Path, nul: bool) -> Result<Vec<String>> {
+fn read_path_list(ctx: &Ctx, file: &std::path::Path, nul: bool) -> Result<Vec<String>> {
     use anyhow::Context;
     let data = if file.as_os_str() == "-" {
         let mut data = Vec::new();

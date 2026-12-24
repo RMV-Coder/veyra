@@ -213,12 +213,15 @@ impl Repo {
     pub fn archive(&self, commit: ObjectId, format: ArchiveFormat, prefix: &str, paths: &[String]) -> Result<Vec<u8>> {
         let info = self.commit_info(commit)?;
         let flat = self.flat_from_tree(info.tree)?;
+        let selects =
+            |wanted: &str, p: &str| p == wanted || p.starts_with(&format!("{}/", wanted.trim_end_matches('/')));
+        if let Some(path) = paths.iter().find(|w| !flat.keys().any(|p| selects(w, &p.to_str_lossy()))) {
+            bail!("pathspec '{path}' did not match any files in that commit");
+        }
         let mut entries = Vec::new();
         for (path, e) in &flat {
             let p = path.to_str_lossy();
-            if !paths.is_empty()
-                && !paths.iter().any(|w| p == w.as_str() || p.starts_with(&format!("{}/", w.trim_end_matches('/'))))
-            {
+            if !paths.is_empty() && !paths.iter().any(|w| selects(w, &p)) {
                 continue;
             }
             let full = format!("{prefix}{p}");

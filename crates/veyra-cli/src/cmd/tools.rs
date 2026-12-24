@@ -1330,11 +1330,13 @@ pub fn submodule(ctx: &Ctx, command: crate::cli::SubmoduleCommand) -> Result<()>
             }
         }
         SubmoduleCommand::Init { paths } => {
+            veyra_core::worktree::refuse_magic(&paths)?;
             for name in repo.submodule_init(&paths)? {
                 anstream::println!("Submodule '{name}' registered");
             }
         }
         SubmoduleCommand::Update { init, recursive, paths } => {
+            veyra_core::worktree::refuse_magic(&paths)?;
             let changed = journal(ctx, &repo, "submodule", false, || {
                 let c = repo.submodule_update(init, recursive, &paths)?;
                 let n = c.len();
@@ -1630,6 +1632,7 @@ pub fn rerere(ctx: &Ctx, command: Option<crate::cli::RerereCommand>) -> Result<(
             }
         }
         C::Forget { path } => {
+            veyra_core::worktree::refuse_magic(std::slice::from_ref(&path))?;
             if repo.rerere_forget(&path)? {
                 anstream::println!("Forgot the recorded resolution for {path}.");
             } else {

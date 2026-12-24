@@ -381,11 +381,17 @@ impl OpLog<'_> {
                 };
             }
         }
-        if want.is_empty() && !paths.is_empty() {
+        let is_nowhere =
+            |q: &&BString| !cur.keys().chain(want.keys()).any(|p| flat::path_is_within(p.as_ref(), q.as_ref()));
+        let mut nowhere: Vec<&BString> = paths.iter().filter(is_nowhere).collect();
+        if want.is_empty() && nowhere.is_empty() {
+            nowhere = paths.iter().collect();
+        }
+        if !nowhere.is_empty() {
             bail!(
                 "checkpoint {} has no files under {}",
                 target.short_id(),
-                paths.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                nowhere.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
             );
         }
         let changed: Vec<String> = flat::diff(&cur, &want).into_iter().map(|c| c.path.to_string()).collect();

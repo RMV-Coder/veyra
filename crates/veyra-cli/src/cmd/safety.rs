@@ -317,6 +317,7 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
             }
         }
         CheckpointCommand::Restore { id, paths, before } => {
+            veyra_core::worktree::refuse_magic(&paths)?;
             ctx.confirm_destructive("checkpoint restore")?;
             let rel: Vec<BString> = paths.iter().map(|p| repo.to_repo_path(&ctx.cwd, p)).collect::<Result<_>>()?;
             let op = log.find(&id)?;

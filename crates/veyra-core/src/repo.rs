@@ -201,7 +201,12 @@ impl Repo {
 
     /// Resolve any revision spec (`HEAD~2`, `main`, `v1.0^{tree}`, abbreviated ids…) to an object id.
     pub fn rev_parse(&self, spec: &str) -> Result<ObjectId> {
-        let found = self.git.rev_parse(spec).map_err(|err| anyhow!("unknown revision '{spec}': {err}"))?;
+        let found = self.git.rev_parse(spec).map_err(|err| {
+            if crate::worktree::is_certainly_magic(spec) {
+                return anyhow!(crate::worktree::unsupported_magic(spec));
+            }
+            anyhow!("unknown revision '{spec}': {err}")
+        })?;
         match found.single() {
             Some(id) => Ok(id.detach()),
             None => bail!("'{spec}' is a range of commits, but a single revision is needed here"),

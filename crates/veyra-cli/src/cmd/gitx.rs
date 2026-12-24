@@ -547,6 +547,7 @@ pub fn archive(
 ) -> Result<()> {
     use veyra_core::archive::ArchiveFormat;
     let repo = ctx.repo()?;
+    veyra_core::worktree::refuse_magic(paths)?;
     let commit = repo.rev_parse_commit(revision.as_deref().unwrap_or("HEAD"))?;
     let format = match (&format, &output) {
         (Some(f), _) => ArchiveFormat::parse(f).with_context(|| format!("unknown format '{f}' (tar, tgz, zip)"))?,

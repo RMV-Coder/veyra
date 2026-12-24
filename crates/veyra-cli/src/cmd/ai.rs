@@ -561,6 +561,7 @@ fn conflicted(repo: &Repo) -> Result<Vec<(String, Stages)>> {
 
 /// `veyra ai resolve` / `merge --assist`: propose resolutions for conflicted files.
 pub(crate) fn resolve(ctx: &Ctx, only: &[String], dry_run: bool) -> Result<()> {
+    veyra_core::worktree::refuse_magic(only)?;
     let repo = ctx.repo()?;
     let workdir = repo.workdir()?.to_owned();
     let all = conflicted(&repo)?;
@@ -645,6 +646,7 @@ const MAX_SUGGEST_BYTES: usize = 400_000;
 /// `veyra intent suggest <paths>`: an AI-proposed intent whose guards are checked before you see it.
 pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Result<()> {
     use veyra_intent::FileSource;
+    veyra_core::worktree::refuse_magic(paths)?;
     let repo = ctx.repo()?;
     let root = repo.workdir()?.to_owned();
     let source = super::tools::WorktreeSource::new(&repo)?;

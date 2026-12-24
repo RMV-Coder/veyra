@@ -8,7 +8,7 @@ use veyra_core::commit::CommitRequest;
 use veyra_core::index::RemoveOptions;
 use veyra_core::{HeadState, Repo};
 
-use super::{journal, maybe_auto_checkpoint, pathspec, plural};
+use super::{given_paths, journal, maybe_auto_checkpoint, pathspec, plural};
 use crate::cli::{CommitArgs, RestoreArgs, RmArgs};
 use crate::{Ctx, ui};
 
@@ -274,17 +274,7 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) 
 
 pub fn rm(ctx: &Ctx, args: RmArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    // (clap doesn't check this if there are paths, which conflict with the option that is missing.)
-    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
-        bail!("--pathspec-file-nul requires --pathspec-from-file");
-    }
-    let paths = match &args.pathspec_from_file {
-        Some(file) => super::read_path_list(ctx, file, args.pathspec_file_nul)?,
-        None => args.paths,
-    };
-    if paths.is_empty() {
-        bail!("no paths given: which files should be removed?");
-    }
+    let paths = given_paths(ctx, args.paths, args.pathspec_from_file.as_deref(), args.pathspec_file_nul)?;
     let spec = pathspec(ctx, &repo, &paths)?;
     let options = RemoveOptions {
         cached: args.cached,
@@ -334,24 +324,29 @@ pub fn mv(ctx: &Ctx, source: &str, destination: &str, force: bool) -> Result<()>
 
 pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    let spec = pathspec(ctx, &repo, &args.paths)?;
+    let paths = given_paths(ctx, args.paths, args.pathspec_from_file.as_deref(), args.pathspec_file_nul)?;
+    let spec = pathspec(ctx, &repo, &paths)?;
     let source_tree = args.source.as_deref().map(|s| repo.rev_parse_tree(s)).transpose()?;
     let touches_worktree = !args.staged || args.worktree;
     if touches_worktree {
         ctx.confirm_destructive("restore")?;
     }
-    let changed = journal(ctx, &repo, if args.staged { "unstage" } else { "restore" }, touches_worktree, || {
-        let mut changed = Vec::new();
-        if args.staged {
-            changed.extend(repo.restore_staged(&spec, source_tree, false)?);
-        }
-        if touches_worktree {
-            changed.extend(repo.restore_worktree(&spec, if args.staged { None } else { source_tree })?);
-        }
-        let n = changed.len();
-        let what = if args.staged && !args.worktree { "unstage" } else { "restore" };
-        Ok((changed, format!("{what} {}", plural(n, "path"))))
+    let what = if touches_worktree { "restore" } else { "unstage" };
+    let changed = journal(ctx, &repo, what, touches_worktree, || {
+        let changed = match (args.staged, touches_worktree) {
+            (true, true) => {
+                let options = veyra_ops::Settings::from_repo(&repo).snapshot;
+                repo.restore_index_and_worktree(&spec, source_tree, &options)?
+            }
+            (true, false) => repo.restore_staged(&spec, source_tree, false)?,
+            (false, _) => repo.restore_worktree(&spec, source_tree)?,
+        };
+        let summary = format!("{what} {}", plural(changed.len(), "path"));
+        Ok((changed, summary))
     })?;
+    if args.quiet {
+        return Ok(());
+    }
     if changed.is_empty() {
         anstream::println!("nothing to restore");
         // The worktree already matches the index, but the index may hold changes (e.g. after
@@ -362,13 +357,13 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
                 ui::hint(&format!(
                     "{} staged changes; `veyra restore --staged --worktree {}` discards those too",
                     if staged == 1 { "1 path has".to_owned() } else { format!("{staged} paths have") },
-                    args.paths.join(" ")
+                    paths.join(" ")
                 ));
             }
         }
     } else {
         for p in &changed {
-            anstream::println!("{} {p}", if args.staged && !args.worktree { "unstaged" } else { "restored" });
+            anstream::println!("{} {p}", if touches_worktree { "restored" } else { "unstaged" });
         }
         if touches_worktree {
             ui::hint("the previous contents were checkpointed; `veyra undo` brings them back");

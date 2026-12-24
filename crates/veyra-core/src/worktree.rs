@@ -91,6 +91,13 @@ pub struct SnapshotOptions {
     pub marked_files: bool,
 }
 
+impl SnapshotOptions {
+    /// Is `path` one of those that are not captured?
+    pub fn excludes(&self, path: &BStr) -> bool {
+        self.exclude.iter().any(|p| pattern_selects(p, path))
+    }
+}
+
 impl Default for SnapshotOptions {
     fn default() -> Self {
         SnapshotOptions { max_file_size: 20 * 1024 * 1024, exclude: Vec::new(), marked_files: true }
@@ -177,11 +184,12 @@ impl Pathspec {
         Pathspec { all: false, args }
     }
 
-    /// Build a pathspec from user arguments relative to `cwd`.
+    /// Build a pathspec from user arguments relative to `cwd`. Fails for [pathspec magic](refuse_magic).
     pub fn new(repo: &Repo, cwd: &Path, args: &[String]) -> Result<Self> {
         if args.is_empty() {
             return Ok(Self::all());
         }
+        refuse_magic(args)?;
         let args = args
             .iter()
             .map(|arg| {
@@ -216,6 +224,29 @@ impl Pathspec {
     pub fn reaches_into(&self, dir: &BStr) -> bool {
         self.all || self.args.iter().any(|a| a.reaches_into(dir))
     }
+}
+
+/// Fail if one of these path arguments uses Git's pathspec magic: `:(exclude)a`, `:!a`, `:^a`, `:/a`, and also `:a`
+/// and `:`, as anything that starts with a colon is special to Git. None of it is supported yet. Taken as a name,
+/// `:!a` would select nothing, and `restore . ':!a'` would overwrite just the file to be left out.
+///
+/// Everything that takes paths from the user goes through here: [`Pathspec::new`], or this directly if the paths
+/// are looked up in another way. Support for magic would start here too, with what an argument means.
+pub fn refuse_magic(args: &[String]) -> Result<()> {
+    match args.iter().find(|arg| arg.starts_with(':')) {
+        Some(arg) => bail!("{}", unsupported_magic(arg)),
+        None => Ok(()),
+    }
+}
+
+/// Is this Git's pathspec magic, even where a revision is expected? (There, `:/text` is a commit with that text, and
+/// `:path` a file in the index.)
+pub fn is_certainly_magic(arg: &str) -> bool {
+    arg == ":/" || [":(", ":!", ":^"].iter().any(|magic| arg.starts_with(magic))
+}
+
+pub(crate) fn unsupported_magic(arg: &str) -> String {
+    format!("'{arg}' uses Git's pathspec magic, which isn't supported\n  hint: a file of that name is `./{arg}`")
 }
 
 /// The path arguments in a file made for `--pathspec-from-file`: one per line, in double quotes with C-style
@@ -492,6 +523,30 @@ mod pathspec_tests {
     }
 
     #[test]
+    fn magic_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let new = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            Pathspec::new(&repo, dir.path(), &args).map_err(|err| err.to_string())
+        };
+        for magic in
+            [":(exclude)a", ":(top,icase)a", ":()a", ":!a", ":^a", ":!/a", ":/", ":/a", ":!:a", "::a", ":a", ":"]
+        {
+            let err = new(&["b", magic]).unwrap_err();
+            assert!(err.starts_with(&format!("'{magic}' uses Git's pathspec magic, which isn't supported")), "{err}");
+            assert!(err.ends_with(&format!("`./{magic}`")), "{err}");
+        }
+        // Only at the start.
+        for arg in ["./:!a", "ab:!c", "!a", "^a", "(a)"] {
+            assert!(new(&["b", arg]).is_ok(), "{arg}");
+        }
+        assert!(new(&["./:!a"]).unwrap().matches(":!a".into()));
+        // Paths that don't come from the user are never magic.
+        assert!(Pathspec::literal([&BString::from(":!a")]).matches(":!a".into()));
+    }
+
+    #[test]
     fn a_wildcard_cannot_leave_the_repository() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), Some("main")).unwrap();
@@ -758,7 +813,6 @@ impl Repo {
         let changes = self.worktree_changes()?;
         let index = self.load_index()?;
         let mut flat = flat::flat_from_index_state(&index);
-        let excluded = |path: &BStr| options.exclude.iter().any(|p| pattern_selects(p, path));
 
         let marked =
             if options.marked_files { self.changed_marked_files(&index, |_| true)? } else { Default::default() };
@@ -781,7 +835,7 @@ impl Repo {
             }
             let visible = changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked);
             for path in visible.chain(marked.keys()) {
-                if excluded(path.as_ref()) {
+                if options.excludes(path.as_ref()) {
                     continue;
                 }
                 let fs_path = workdir.join(crate::repo::fs_path(path.as_bstr())?);

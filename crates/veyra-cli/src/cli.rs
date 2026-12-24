@@ -787,9 +787,9 @@ pub enum BundleCommand {
     Unbundle { file: std::path::PathBuf },
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct RestoreArgs {
-    #[arg(required = true)]
+    #[arg(required_unless_present = "pathspec_from_file")]
     pub paths: Vec<String>,
     /// Restore the index instead of the working tree.
     #[arg(short = 'S', long)]
@@ -800,6 +800,15 @@ pub struct RestoreArgs {
     /// Restore from this commit instead of the index (or HEAD for --staged).
     #[arg(short, long)]
     pub source: Option<String>,
+    /// Print nothing but errors.
+    #[arg(short, long)]
+    pub quiet: bool,
+    /// Read the paths from a file, one per line (`-` reads standard input).
+    #[arg(long, value_name = "FILE", conflicts_with = "paths")]
+    pub pathspec_from_file: Option<std::path::PathBuf>,
+    /// The paths in that file are separated by NUL characters and never quoted.
+    #[arg(long)]
+    pub pathspec_file_nul: bool,
 }
 
 #[derive(Args, Debug)]

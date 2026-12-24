@@ -7150,6 +7150,14 @@ fn commands_treat_files_in_conflict_like_git() {
         ("checkout HEAD -- c", ""),
         ("restore --source=HEAD c", ""),
         ("restore --staged --worktree c", ""),
+        ("restore --staged --worktree d", ""),
+        ("restore --staged --worktree f c", ""),
+        ("restore --staged --worktree aa", ""),
+        ("restore --staged --worktree ud", ""),
+        ("restore --staged --worktree du", ""),
+        ("restore --staged --worktree f du", ""),
+        ("restore --staged --worktree .", ""),
+        ("restore g/1 c", ""),
         ("apply --cached HOME/c.patch", ""),
         ("apply --index HOME/c.patch", ""),
         ("reset -- c", ""),
@@ -8161,4 +8169,492 @@ fn rm_reads_paths_from_a_file_like_git() {
     env.veyra(&["rm", "--pathspec-from-file=missing"]).assert().failure();
     env.veyra(&["rm", "--pathspec-file-nul", "f"]).assert().failure();
     env.veyra(&["rm"]).assert().code(2);
+}
+
+/// `restore` and its relatives name what matches nothing and then change nothing, whatever else is named.
+#[test]
+fn restore_refuses_paths_that_match_nothing_like_git() {
+    require_git!();
+    const EDITED: &[&str] = &["f=mine", "d/a=mine", "un=un"];
+    const STAGED: &[&str] = &["f=mine", "d/a=mine", "add .", "un=un"];
+    const SKIPPED: &[&str] = &["update-index --skip-worktree f", "new=mine"];
+    const SKIPPED_AND_GONE: &[&str] = &["update-index --skip-worktree f", "!f", "new=mine"];
+    const SPARSE: &[&str] = &["sparse-checkout set swap", "new=mine"];
+    const MERGE: &[&str] = &["merge side"];
+    let cases: &[(&[&str], &str)] = &[
+        (EDITED, "restore f nowhere"),
+        (EDITED, "restore nowhere f"),
+        (EDITED, "restore nowhere"),
+        (EDITED, "restore f zz*"),
+        (EDITED, "restore f d/zz*"),
+        (EDITED, "restore . nowhere"),
+        (EDITED, "restore f un"),
+        (EDITED, "restore f gone"),
+        (EDITED, "-C d restore a nowhere"),
+        (EDITED, "-C d restore a ../nowhere"),
+        (EDITED, "checkout -- f nowhere"),
+        (EDITED, "checkout -- nowhere f"),
+        (EDITED, "restore --source=old f nowhere"),
+        (EDITED, "restore -S -W f nowhere"),
+        (EDITED, "restore --source=old -S -W f nowhere"),
+        (STAGED, "restore --staged f nowhere"),
+        (STAGED, "restore --staged nowhere f"),
+        (STAGED, "restore --staged nowhere"),
+        (STAGED, "restore --staged f un"),
+        (STAGED, "restore --staged f gone"),
+        (STAGED, "restore --staged f zz*"),
+        (STAGED, "restore --source=old --staged f nowhere"),
+        (STAGED, "restore -S -W f nowhere"),
+        (STAGED, "restore -S -W f un"),
+        // What only the commit or only the index has does match.
+        (EDITED, "restore --source=old f gone"),
+        (EDITED, "restore --source=old f new"),
+        (STAGED, "restore --source=old --staged f gone new"),
+        (EDITED, "restore f f d/a"),
+        (EDITED, "restore d d/a"),
+        (EDITED, "restore same f"),
+        (STAGED, "restore --staged same f"),
+        (EDITED, "restore f*"),
+        // A staged deletion isn't in the index.
+        (&["rm -q f", "new=mine"], "restore new f"),
+        (&["rm -q f", "new=mine"], "restore -S -W new f"),
+        // As in Git, what is marked as not being in the working tree doesn't match while the index has this version.
+        (SKIPPED, "restore f"),
+        (SKIPPED, "restore new f"),
+        (SKIPPED, "restore ."),
+        (SKIPPED, "restore --staged f"),
+        (SKIPPED, "restore -S -W f"),
+        (SKIPPED, "restore -S -W new f"),
+        (SKIPPED_AND_GONE, "restore f"),
+        (SKIPPED_AND_GONE, "restore new f"),
+        (SKIPPED_AND_GONE, "restore ."),
+        (SKIPPED_AND_GONE, "restore --staged f"),
+        (SKIPPED_AND_GONE, "restore -S -W f"),
+        (SKIPPED_AND_GONE, "restore --source=HEAD f"),
+        (SKIPPED_AND_GONE, "restore --source=old f"),
+        (SKIPPED_AND_GONE, "restore --source=old -S -W f"),
+        (SKIPPED_AND_GONE, "checkout -- f"),
+        (SPARSE, "restore d"),
+        (SPARSE, "restore new d"),
+        (SPARSE, "restore --staged d"),
+        (SPARSE, "restore -S -W d"),
+        (SPARSE, "restore -S -W new d"),
+        // In conflict.
+        (MERGE, "restore c"),
+        (MERGE, "restore f c"),
+        (MERGE, "restore --staged f c"),
+        (MERGE, "restore -S -W nowhere c"),
+    ];
+    let template = old_and_new_env();
+    assert_all(cases, |(before, command)| {
+        // (`undo` doesn't know that a file with the skip-worktree mark was missing, and writes it.)
+        let undo = *before != SKIPPED_AND_GONE;
+        template.differs_from_git(before, command, &Compare { undo, redo: *before != MERGE, ..Compare::default() })
+    });
+
+    // All that match nothing are named. `unstage` and `discard` are other names for `restore`.
+    for (before, command) in [
+        (EDITED, "restore f nowhere zz*"),
+        (EDITED, "discard nowhere f zz*"),
+        (EDITED, "checkout -- nowhere zz* f"),
+        (EDITED, "restore -S -W f nowhere zz*"),
+        (STAGED, "restore --staged nowhere f zz*"),
+        (STAGED, "unstage f nowhere zz*"),
+    ] {
+        let env = template.copy();
+        env.steps(before);
+        let start = env.marked_state();
+        let args: Vec<&str> = command.split(' ').collect();
+        let named = predicate::str::contains("'nowhere'").and(predicate::str::contains("'zz*'"));
+        let stderr =
+            named.and(predicate::str::contains("did not match any")).and(predicate::str::contains("'f'").not());
+        env.veyra(&args).assert().code(1).stderr(stderr).stdout("");
+        assert_eq!(env.marked_state(), start, "{command}");
+        assert_eq!(
+            env.ok(&["op", "log"]).lines().filter(|l| l.contains("restore") || l.contains("unstage")).count(),
+            0
+        );
+    }
+}
+
+/// Relatives of `restore` that aren't Git's, and `archive`, which went on without what it didn't find.
+#[test]
+fn other_commands_refuse_paths_that_match_nothing() {
+    require_git!();
+    let env = old_and_new_env().copy();
+    env.steps(&["f=mine", "un=un"]);
+    env.ok(&["checkpoint", "-m", "x"]);
+    let id: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let id = id[0]["id"].as_str().unwrap().to_owned();
+    env.steps(&["f=later", "un=later"]);
+    let before = env.marked_state();
+    let refused = predicate::str::contains("'nowhere'").or(predicate::str::contains(" nowhere"));
+    env.veyra(&["checkpoint", "restore", &id, "f", "nowhere"]).assert().code(1).stderr(refused);
+    assert_eq!(env.marked_state(), before);
+    env.ok(&["checkpoint", "restore", &id, "f", "un"]);
+    assert_eq!((env.read("f").as_deref(), env.read("un").as_deref()), (Some("mine\n"), Some("un\n")));
+
+    fn archive<'a>(paths: &[&'a str]) -> Vec<&'a str> {
+        [&["archive", "HEAD", "-o", "../out.tar"], paths].concat()
+    }
+    let stderr = predicate::str::contains("pathspec 'nowhere' did not match any");
+    assert!(
+        !git_cmd(&env, &["archive", "-o", "../git.tar", "HEAD", "f", "nowhere"]).output().unwrap().status.success()
+    );
+    env.veyra(&archive(&["f", "nowhere"])).assert().code(1).stderr(stderr);
+    assert!(!env.repo.join("../out.tar").exists());
+    env.ok(&archive(&["f", "d"]));
+    assert!(env.repo.join("../out.tar").exists());
+}
+
+/// `restore --staged --worktree` makes both like the source: files that it doesn't have go, if they are tracked.
+#[test]
+fn restore_of_index_and_files_removes_what_the_source_lacks() {
+    require_git!();
+    const STAGED: &[&str] = &["q=q", "add q"];
+    const EDITED: &[&str] = &["q=q", "add q", "q=mine"];
+    const BESIDE: &[&str] = &["d/q=q", "add d/q", "d/u=untracked", "u=untracked"];
+    const INTENT: &[&str] = &["q=q", "add -N q"];
+    const MERGE: &[&str] = &["merge side"];
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "restore --source=old -S -W d"),
+        (&[], "restore --source=old -S -W d/new"),
+        (&[], "restore --source=old -S -W d/*"),
+        (&[], "restore --source=old -S -W new"),
+        (&[], "restore --source=old -S -W new f gone"),
+        (&[], "restore --source=old -S -W ."),
+        (&[], "restore --source=old --staged --worktree swap"),
+        (&[], "restore --source=old -S -W swap/in"),
+        (&["switch -q --detach old"], "restore --source=new -S -W swap"),
+        (&[], "-C d restore --source=old -S -W ."),
+        (&["d/new=mine"], "restore --source=old -S -W d"),
+        (&["d/new=staged", "add d/new", "d/new=mine"], "restore --source=old -S -W d"),
+        (&["rm -q --cached d/new"], "restore --source=old -S -W d"),
+        (&["!d/new"], "restore --source=old -S -W d"),
+        (STAGED, "restore -S -W q"),
+        (STAGED, "restore -S -W q f"),
+        (STAGED, "restore -S -W ."),
+        (STAGED, "restore --source=old -S -W q"),
+        (EDITED, "restore -S -W q"),
+        (EDITED, "restore -S -W ."),
+        (&["q=q", "add q", "!q"], "restore -S -W q"),
+        (&["q=q", "add q", "!q", "q/mine=mine"], "restore -S -W q"),
+        (&["q/q=q", "q/u=u", "add q/q"], "restore -S -W q"),
+        (BESIDE, "restore -S -W d"),
+        (BESIDE, "restore -S -W ."),
+        (BESIDE, "restore -S -W d/q"),
+        (BESIDE, "-C d restore -S -W ."),
+        (BESIDE, "restore --source=old -S -W ."),
+        (&["mv f q"], "restore -S -W ."),
+        (&["mv f q"], "restore -S -W q"),
+        (&["mv f q", "q=mine"], "restore -S -W f"),
+        (&["rm -q f"], "restore -S -W f"),
+        (&["rm -q --cached f", "f=mine"], "restore -S -W f"),
+        (&["rm -rq d", "d=mine", "add d"], "restore -S -W ."),
+        (&["f=staged", "add f", "f=mine"], "restore -S -W f"),
+        (&["f=staged", "add f", "f=two"], "restore -S -W f"),
+        (&["gone=mine"], "restore --source=old -S -W gone"),
+        // Only one of the two: the other stays.
+        (STAGED, "restore -S q"),
+        (STAGED, "restore -S ."),
+        (EDITED, "restore -W q"),
+        (EDITED, "restore --source=HEAD -W q"),
+        (BESIDE, "restore --source=HEAD d"),
+        // Only going to be added.
+        (INTENT, "restore -S -W q"),
+        (INTENT, "restore -S -W ."),
+        (INTENT, "restore -S q"),
+        // Conflicts of other files stay.
+        (MERGE, "restore -S -W c"),
+        (MERGE, "restore --source=old -S -W c new"),
+        (MERGE, "restore --source=old -S -W new"),
+        (MERGE, "restore --source=old -S -W ."),
+        // Marks.
+        (&["q=q", "add q", "update-index --skip-worktree q"], "restore -S -W q"),
+        (&["q=q", "add q", "update-index --skip-worktree q", "f=mine"], "restore -S -W ."),
+        (&["q=q", "add q", "update-index --skip-worktree q"], "restore -S q"),
+        (&["q=q", "add q", "update-index --skip-worktree q", "f=mine", "add f"], "restore -S ."),
+        (&["q=q", "add q", "update-index --assume-unchanged q", "q=mine"], "restore -S -W q"),
+        (&["update-index --assume-unchanged same", "f=mine"], "restore -S -W ."),
+        (&["update-index --skip-worktree f", "f=mine"], "restore --source=old -S -W f"),
+        (&["sparse-checkout set swap", "swap/q=q", "add swap/q"], "restore -S -W swap"),
+    ];
+    let template = old_and_new_env();
+    assert_all(cases, |(before, command)| {
+        // (A look with `git status` at an index with conflicts counts as a change, which ends redo.)
+        template.differs_from_git(before, command, &Compare { redo: *before != MERGE, ..Compare::default() })
+    });
+
+    // Outside the sparse checkout, Veyra changes only the index. (Git writes such a file if its version changes.)
+    let env = template.copy();
+    env.steps(&["sparse-checkout set swap"]);
+    let before = env.marked_state();
+    env.ok(&["restore", "--source=old", "-S", "-W", "d"]);
+    assert_eq!(env.git(&["status", "--short"]), "M  d/a\nA  d/gone\n");
+    assert!(!env.repo.join("d").exists());
+    env.ok(&["undo"]);
+    assert_eq!(env.marked_state(), before);
+}
+
+/// `restore -S -W` is one operation that says each path once, and `undo` brings back the file, the staged version
+/// and the directory.
+#[test]
+fn restore_of_index_and_files_is_one_operation() {
+    require_git!();
+    let template = old_and_new_env();
+    let env = template.copy();
+    env.steps(&["f=staged", "add f", "f=mine", "p/q/r=staged", "add p", "p/q/r=mine", "u=untracked"]);
+    let before = env.marked_state();
+    let said = env.ok(&["restore", "-S", "-W", "f", "p"]);
+    let paths: Vec<&str> = said.lines().filter(|l| l.starts_with("restored ")).collect();
+    assert_eq!(paths, ["restored f", "restored p/q/r"], "{said}");
+    assert_eq!(env.operations(), ["restore"]);
+    assert!(!env.repo.join("p").exists(), "directories left empty go");
+    assert_eq!(env.git(&["status", "--porcelain"]), "?? u\n");
+    let after = env.marked_state();
+    env.ok(&["undo"]);
+    assert_eq!(env.marked_state(), before);
+    assert_eq!((env.read("p/q/r").as_deref(), env.git(&["show", ":p/q/r"])), (Some("mine\n"), "staged\n".to_owned()));
+    env.ok(&["redo"]);
+    assert_eq!(env.marked_state(), after);
+    // Nothing is left to do.
+    assert!(env.ok(&["restore", "-S", "-W", "."]).contains("nothing to restore"));
+
+    // Line endings are what they were.
+    let env = template.copy();
+    std::fs::write(env.repo.join("q"), "a\r\nb\n").unwrap();
+    env.steps(&["add q"]);
+    env.ok(&["restore", "-S", "-W", "q"]);
+    assert!(!env.repo.join("q").exists());
+    env.ok(&["undo"]);
+    assert_eq!(std::fs::read(env.repo.join("q")).unwrap(), b"a\r\nb\n");
+}
+
+/// What a checkpoint doesn't have can't be brought back, so `restore -S -W` doesn't delete or overwrite it.
+#[test]
+fn restore_of_index_and_files_loses_nothing() {
+    require_git!();
+    let template = old_and_new_env();
+    let large = "x".repeat(3000);
+    for (config, before, command) in [
+        ("veyra.checkpointMaxFileSize 2000", &["q=q", "add q"][..], "restore -S -W q"),
+        ("veyra.checkpointMaxFileSize 2000", &["q=q", "add q"], "restore -S -W ."),
+        ("veyra.checkpointExclude q", &["q=q", "add q"], "restore -S -W q f"),
+        ("veyra.checkpointExclude q*", &["q=q", "add q"], "restore -S -W ."),
+        ("user.x y", &["rm -q --cached same", "commit -qm x"], "restore --source=old -S -W same f"),
+    ] {
+        let env = template.copy();
+        std::fs::create_dir_all(env.repo.join(".git/info")).unwrap();
+        std::fs::write(env.repo.join(".git/info/exclude"), "same\n").unwrap();
+        env.steps(&[&format!("config {config}")]);
+        env.steps(before);
+        env.steps(&["f=mine"]);
+        let file = if before.contains(&"add q") { "q" } else { "same" };
+        env.write(file, &large);
+        let state = env.marked_state();
+        let stderr = predicate::str::contains("veyra undo").and(predicate::str::contains(format!("    {file}\n")));
+        env.veyra(&command.split(' ').collect::<Vec<_>>()).assert().code(1).stderr(stderr);
+        assert_eq!(env.marked_state(), state, "{config}, {command}");
+        // Other files can be restored.
+        env.ok(&["restore", "-S", "-W", "f"]);
+        assert_eq!(env.read("f").as_deref(), Some("two\n"));
+    }
+    // What is staged is always saved.
+    let env = template.copy();
+    env.steps(&["config veyra.checkpointMaxFileSize 2000"]);
+    env.write("q", &large);
+    env.steps(&["add q"]);
+    env.ok(&["restore", "-S", "-W", "q"]);
+    assert!(!env.repo.join("q").exists());
+    env.ok(&["undo"]);
+    assert_eq!(env.read("q").as_deref(), Some(large.as_str()));
+
+    // Untracked files in the place of a file: nothing happens at all.
+    for command in ["restore --source=old -S -W swap f", "restore --source=old swap f"] {
+        let env = template.copy();
+        env.steps(&["f=mine", "swap/mine=mine"]);
+        let state = env.marked_state();
+        env.veyra(&command.split(' ').collect::<Vec<_>>())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("swap/mine"));
+        assert_eq!(env.marked_state(), state, "{command}");
+    }
+}
+
+/// Git's pathspec magic isn't supported. Taken as a name, `:!a` selects nothing, and then `restore . ':!a'` restores
+/// `a` too. So every command that takes paths says so and does nothing.
+#[test]
+fn pathspec_magic_is_refused_by_every_command() {
+    require_git!();
+    let template = old_and_new_env();
+    let env = template.copy();
+    env.steps(&["n1=n1", "n2=n2", "f=staged", "d/a=staged", "add f d/a", "f=mine", "d/a=mine"]);
+    env.ok(&["checkpoint", "-m", "x"]);
+    let id: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let id = id[0]["id"].as_str().unwrap().to_owned();
+    let before = env.marked_state();
+    let journal = || std::fs::read(env.repo.join(".git/veyra/oplog.jsonl")).unwrap();
+    let entries = journal();
+    let refuses = |args: &[&str], magic: &str| {
+        let stderr = predicate::str::contains(format!("'{magic}'")).and(predicate::str::contains("isn't supported"));
+        env.veyra(args).assert().code(1).stdout("").stderr(stderr);
+        assert_eq!(env.marked_state(), before, "{args:?}");
+        assert!(journal() == entries, "{args:?} is in the journal");
+    };
+    let commands: &[&str] = &[
+        "restore",
+        "restore --staged",
+        "restore -S -W",
+        "restore --source=old",
+        "discard",
+        "unstage",
+        "checkout --",
+        "checkout old --",
+        "reset --",
+        "add",
+        "add -u",
+        "add -A",
+        "add -p",
+        "rm -r -f",
+        "rm --cached -r -f",
+        "rm -n -r",
+        "clean -f",
+        "clean -n",
+        "diff --",
+        "diff --staged --stat --",
+        "log --",
+        "grep mine --",
+        "archive HEAD",
+        "checkpoint diff ID --",
+        "checkpoint restore ID",
+        "submodule init",
+        "submodule update",
+        "ai resolve",
+        "intent suggest --dry-run",
+    ];
+    for command in commands {
+        let command: Vec<&str> = command.split(' ').map(|a| if a == "ID" { id.as_str() } else { a }).collect();
+        refuses(&[&command[..], &[".", ":!f"]].concat(), ":!f");
+        refuses(&[&command[..], &[":(exclude)f", "."]].concat(), ":(exclude)f");
+    }
+    for magic in
+        [":^f", ":/", ":/f", ":(top)f", ":(icase)F", ":(glob)**/a", ":(literal)f", ":(attr:x)f", ":", ":f", "::f"]
+    {
+        refuses(&["restore", "f", magic], magic);
+        refuses(&["clean", "-f", "n1", magic], magic);
+    }
+    // Without `--`, these are revisions if they are one, and nothing else.
+    for command in ["checkout", "reset", "diff", "log", "grep mine", "archive"] {
+        for magic in [":!f", ":^f", ":(exclude)f", ":/"] {
+            refuses(&command.split(' ').chain([magic]).collect::<Vec<_>>(), magic);
+        }
+    }
+    refuses(&["checkout", ".", ":!f"], ":!f");
+    refuses(&["rerere", "forget", ":!f"], ":!f");
+    // From a file, and in a directory.
+    std::fs::write(env.home.join("list"), ".\n:!f\n").unwrap();
+    let list = format!("--pathspec-from-file={}", env.home.join("list").display());
+    for command in [&["rm", "-r", "-f"][..], &["restore"], &["restore", "-S", "-W"]] {
+        refuses(&[command, &[&list]].concat(), ":!f");
+        let quoted = std::fs::File::open(env.home.join("list")).unwrap();
+        let out = env.veyra(&[command, &["--pathspec-from-file=-"]].concat()).stdin(quoted).output().unwrap();
+        assert!(!out.status.success());
+    }
+    refuses(&["-C", "d", "restore", ".", ":!a"], ":!a");
+    assert_eq!(env.marked_state(), before);
+}
+
+/// A file whose name starts with a colon is `./:name`, as in Git.
+#[test]
+fn a_file_name_that_starts_with_a_colon_can_be_named() {
+    require_git!();
+    let env = old_and_new_env().copy();
+    // Windows can't have such files, but the index can.
+    env.steps(&["config core.protectNTFS false"]);
+    let blob = env.git(&["rev-parse", "HEAD:f"]).trim().to_owned();
+    for name in [":!f", ":name"] {
+        env.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{name}")]);
+    }
+    let staged = || env.git(&["diff", "--staged", "--name-only"]);
+    assert_eq!(staged(), ":!f\n:name\n");
+    for (dir, path, found) in [(".", "./:!f", ":!f\n"), (".", "./:name", ":name\n"), ("d", "../:name", ":name\n")] {
+        assert_eq!(env.ok(&["-C", dir, "diff", "--staged", "--name-only", "--", path]), found);
+    }
+    if cfg!(unix) {
+        env.ok(&["unstage", "./:!f"]);
+        assert_eq!(staged(), ":name\n");
+        env.ok(&["-C", "d", "restore", "--staged", "../:name"]);
+        assert_eq!(staged(), "");
+        env.steps(&[":!f=one", ":name=one"]);
+        env.ok(&["add", "./:!f"]);
+        assert_eq!(staged(), ":!f\n");
+        env.steps(&[":!f=two"]);
+        env.ok(&["restore", "./:!f"]);
+        assert_eq!(env.read(":!f").as_deref(), Some("one\n"));
+        env.ok(&["clean", "-f", "./:name"]);
+        assert_eq!((env.read(":name"), env.read(":!f").as_deref()), (None, Some("one\n")));
+        env.ok(&["restore", "-S", "-W", "./:!f"]);
+        assert_eq!(env.read(":!f"), None);
+        assert_eq!(env.git(&["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn restore_reads_paths_from_a_file_like_git() {
+    require_git!();
+    let cases: &[(&str, &str)] = &[
+        ("f\nd/a\n", ""),
+        ("f\nd/a", "--staged"),
+        ("f\r\nd/a\r\n", "-S -W"),
+        ("\"f\"\n\"d/\\141\"\n", ""),
+        ("d/*\n", ""),
+        ("f\nnowhere\n", ""),
+        ("f\n\nd/a\n", ""),
+        ("", ""),
+        ("f\0d/a\0", "--pathspec-file-nul"),
+        ("\"f\"\0", "--pathspec-file-nul"),
+        ("f\n", "new"),
+        ("f\n", "-q --source=old"),
+    ];
+    let template = old_and_new_env();
+    assert_all(cases, |(list, more)| {
+        let results = [false, true].map(|veyra| {
+            let env = template.copy();
+            env.steps(&["f=staged", "d/a=staged", "add f d/a", "f=mine", "d/a=mine", "new=mine"]);
+            std::fs::write(env.repo.join("../list"), list).unwrap();
+            let mut args = vec!["restore", "--pathspec-from-file=../list"];
+            args.extend(more.split(' ').filter(|a| !a.is_empty()));
+            let out = tool(&env, veyra, &args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            ((out.status.success(), env.marked_state()), said)
+        });
+        let [git, veyra] = &results;
+        (git.0 != veyra.0).then(|| format!("{list:?} {more}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+
+    let env = template.copy();
+    env.steps(&["d/a=mine"]);
+    std::fs::write(env.repo.join("../list"), "a\n").unwrap();
+    let list = std::fs::File::open(env.repo.join("../list")).unwrap();
+    env.veyra(&["-C", "d", "restore", "--pathspec-from-file=-"]).stdin(list).assert().success();
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+    env.veyra(&["restore", "--pathspec-file-nul", "f"]).assert().failure();
+    env.veyra(&["restore"]).assert().code(2);
+}
+
+/// `-q` prints nothing but errors.
+#[test]
+fn restore_quietly() {
+    require_git!();
+    let env = old_and_new_env().copy();
+    env.steps(&["f=staged", "q=q", "add f q", "f=mine"]);
+    let quiet = |args: &[&str]| env.veyra(args).assert().success().stdout("").stderr("");
+    quiet(&["restore", "-q", "f"]);
+    assert_eq!(env.read("f").as_deref(), Some("staged\n"));
+    quiet(&["restore", "--quiet", "f"]); // Nothing to restore, and staged changes.
+    quiet(&["restore", "-q", "--staged", "f"]);
+    quiet(&["restore", "-qSW", "."]);
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+    env.veyra(&["restore", "-q", "nowhere"]).assert().code(1).stderr(predicate::str::contains("nowhere"));
 }

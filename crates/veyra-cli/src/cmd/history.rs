@@ -7,7 +7,7 @@ use serde_json::json;
 use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
-use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards};
+use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, is_certainly_magic};
 use veyra_core::{FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
@@ -58,8 +58,7 @@ fn log_arguments(ctx: &Ctx, repo: &Repo, args: &LogArgs) -> Result<(Option<Revis
         };
         let paths = &args.revisions[i..];
         let exists = |path: &str| {
-            let has_magic = [":(", ":!", ":^"].iter().any(|magic| path.starts_with(magic));
-            has_magic || has_wildcards(path) || ctx.cwd.join(path).symlink_metadata().is_ok()
+            is_certainly_magic(path) || has_wildcards(path) || ctx.cwd.join(path).symlink_metadata().is_ok()
         };
         return match paths.iter().find(|path| !exists(path)) {
             None => Ok((revisions, paths.to_vec())),
@@ -90,9 +89,6 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
             Some(h) => revisions.tips.push(h),
             None => bail!("your current branch '{}' does not have any commits yet", repo.head_label()?),
         }
-    }
-    if let Some(path) = paths.iter().find(|path| path.starts_with(':')) {
-        bail!("'{path}' uses Git's pathspec magic, which isn't supported\n  hint: a file of that name is `./{path}`");
     }
     let paths = if paths.is_empty() { None } else { Some(pathspec(ctx, &repo, &paths)?) };
     let trailer = args.trailer.as_deref().map(|t| match t.split_once('=') {

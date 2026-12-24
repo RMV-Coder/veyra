@@ -15,7 +15,7 @@ use gix::objs::tree::EntryKind;
 
 use crate::Repo;
 use crate::conflicts::{IndexConflicts, in_conflict};
-use crate::flat::{self, FlatEntry, FlatTree, ancestors};
+use crate::flat::{self, FlatEntry, FlatTree, PathChange, ancestors};
 use crate::marks::IndexMarks;
 use crate::worktree::{AttributeSource, Pathspec, Snapshot, SnapshotOptions, is_attributes_file};
 
@@ -222,7 +222,8 @@ impl Repo {
     }
 
     /// `git restore [--source=<tree>] <paths>` — make worktree files match the index (or a tree).
-    /// Returns the paths that were rewritten or deleted.
+    /// Returns the paths that were rewritten or deleted. Each argument must select something, or nothing is
+    /// changed.
     pub fn restore_worktree(&self, spec: &Pathspec, source_tree: Option<ObjectId>) -> Result<Vec<BString>> {
         let index_file = self.load_index()?;
         let index = flat::flat_from_index_state(&index_file);
@@ -230,32 +231,26 @@ impl Repo {
             Some(t) => self.flat_from_tree(t)?,
             None => index.clone(),
         };
+        let conflicts = IndexConflicts::of(&index_file);
+        let selected = select_to_restore(spec, &index_file, &index, &source, &conflicts, false)?;
         let snapshot = self.snapshot(&SnapshotOptions::default())?;
-        let tracked: BTreeSet<&BString> = index.keys().chain(source.keys()).collect();
-        // Like in Git, files that are marked as not being in the worktree are left alone.
-        let left_alone = |p: &BString| snapshot.marked.get(p).is_some_and(|m| m.marks.skip_worktree);
+        // Changes to a file that is marked as not being in the worktree are left alone.
+        let edited = |p: &BString| snapshot.marked.get(p).is_some_and(|m| m.marks.skip_worktree);
+        if let Some(arg) = spec.args.iter().filter(|arg| !arg.path.is_empty()).find(|arg| {
+            let mut paths = selected.iter().filter(|p| arg.matches(p.as_ref())).peekable();
+            paths.peek().is_some() && paths.all(edited)
+        }) {
+            return Err(kept_by_mark(&arg.text));
+        }
         let pick = |t: &FlatTree| -> FlatTree {
-            t.iter()
-                .filter(|(p, _)| tracked.contains(p) && spec.matches(p.as_ref()) && !left_alone(p))
-                .map(|(p, e)| (p.clone(), *e))
-                .collect()
+            let picked = selected.iter().filter(|p| !edited(p));
+            picked.filter_map(|p| Some((p.clone(), *t.get(p)?))).collect()
         };
         let current = pick(&snapshot.flat);
         let target = pick(&source);
-        if current.is_empty()
-            && target.is_empty()
-            && !spec.is_all()
-            && let Some(arg) = spec.args.first()
-        {
-            if snapshot.marked.keys().any(|p| spec.matches(p.as_ref())) {
-                return Err(kept_by_mark(&arg.text));
-            }
-            if let Some(path) = IndexConflicts::of(&index_file).paths().find(|p| spec.matches(p.as_ref())) {
-                return Err(in_conflict(path));
-            }
-            bail!("pathspec '{}' did not match any tracked file", arg.text);
-        }
-        let changed: Vec<BString> = flat::diff(&current, &target).into_iter().map(|c| c.path).collect();
+        let changes = flat::diff(&current, &target);
+        self.make_way_for_restored(&changes)?;
+        let changed: Vec<BString> = changes.into_iter().map(|c| c.path).collect();
         let on_disk = |p: &BString| snapshot.flat.contains_key(p) && !current.contains_key(p);
         let attributes = attributes_after_restore(&index, on_disk, &target);
         let stats = self.apply_worktree(&current, &target, &attributes)?;
@@ -264,6 +259,147 @@ impl Repo {
             self.put_index_entries(index_file, &target, &stats)?;
         }
         Ok(changed)
+    }
+
+    /// `git restore --staged --worktree [--source=<tree>] <paths>` — make the index and the worktree match HEAD
+    /// (or a tree). Files in the index that the source doesn't have are deleted; those that aren't in the index
+    /// stay, except where the source has a file. Returns the paths that were changed in either place.
+    ///
+    /// Each argument must select something, or nothing is changed. This also refuses if it would lose anything
+    /// that a snapshot with `options` doesn't have.
+    pub fn restore_index_and_worktree(
+        &self,
+        spec: &Pathspec,
+        source_tree: Option<ObjectId>,
+        options: &SnapshotOptions,
+    ) -> Result<Vec<BString>> {
+        let index_file = self.load_index()?;
+        let index = flat::flat_from_index_state(&index_file);
+        let source = match source_tree {
+            Some(t) => self.flat_from_tree(t)?,
+            None => self.flat_head()?,
+        };
+        let mut conflicts = IndexConflicts::of(&index_file);
+        let selected = select_to_restore(spec, &index_file, &index, &source, &conflicts, true)?;
+
+        // What excluded files contain is needed to tell if they were edited.
+        let everything = SnapshotOptions { exclude: Vec::new(), ..options.clone() };
+        let snapshot = self.snapshot(&everything)?;
+        let pick =
+            |t: &FlatTree| -> FlatTree { selected.iter().filter_map(|p| Some((p.clone(), *t.get(p)?))).collect() };
+        let current = pick(&snapshot.flat);
+        let target = pick(&source);
+        let changes = flat::diff(&current, &target);
+        self.refuse_unsaved(&selected, &changes, (&index, &source), &snapshot, options)?;
+        self.make_way_for_restored(&changes)?;
+
+        let mut new_index = index.clone();
+        for path in &selected {
+            match target.get(path) {
+                Some(entry) => new_index.insert(path.clone(), *entry),
+                None => new_index.remove(path),
+            };
+        }
+        let marks = self.marks_of(&index_file)?;
+        let mut changed: BTreeSet<BString> = flat::diff(&index, &new_index).into_iter().map(|c| c.path).collect();
+        changed.extend(
+            marks.intents().map(|(p, _)| p).chain(conflicts.paths()).filter(|p| selected.contains(*p)).cloned(),
+        );
+        changed.extend(changes.into_iter().map(|c| c.path));
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = marks.carried(&index, &new_index).without_intents(|p| selected.contains(p));
+        for path in &selected {
+            conflicts.remove(path);
+        }
+        let on_disk = |p: &BString| snapshot.flat.contains_key(p) && !current.contains_key(p);
+        let attributes = attributes_after_restore(&new_index, on_disk, &target);
+        let stats = self.apply_worktree(&current, &target, &attributes)?;
+        self.write_index_with_marks(&new_index, &stats, &marks, &conflicts)?;
+        Ok(changed.into_iter().collect())
+    }
+
+    /// Refuse if `changes`, which make what is `selected` like `source`, would overwrite or delete files in the
+    /// worktree that a snapshot with `options` doesn't have: ignored, excluded and very large ones. `snapshot` is
+    /// one that nothing is excluded from.
+    fn refuse_unsaved(
+        &self,
+        selected: &BTreeSet<BString>,
+        changes: &[PathChange],
+        (index, source): (&FlatTree, &FlatTree),
+        snapshot: &Snapshot,
+        options: &SnapshotOptions,
+    ) -> Result<()> {
+        let workdir = self.workdir()?;
+        let ignore_case = self.git.filesystem_options()?.ignore_case;
+        let mut lost: BTreeSet<&BString> = BTreeSet::new();
+        // (The snapshot has the staged version of a file that is too large, so that may not be in `changes`.)
+        for path in snapshot.skipped.iter().filter(|p| selected.contains(*p)) {
+            if !self.has_content(path, source.get(path))? {
+                lost.insert(path);
+            }
+        }
+        for path in changes.iter().map(|c| &c.path) {
+            let there = workdir.join(crate::repo::fs_path(path.as_ref())?);
+            if !there.symlink_metadata().is_ok_and(|md| !md.is_dir()) || self.is_through_link(path.as_ref())? {
+                continue;
+            }
+            // The file there may be one with another spelling.
+            let saved = snapshot
+                .flat
+                .get_key_value(path)
+                .or_else(|| snapshot.flat.iter().filter(|_| ignore_case).find(|(p, _)| p.eq_ignore_ascii_case(path)));
+            let is_saved = saved.is_some_and(|(p, e)| index.get(p) == Some(e) || !options.excludes(p.as_ref()));
+            if !is_saved && !self.has_content(path, source.get(path))? {
+                lost.insert(path);
+            }
+        }
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let lost: Vec<String> = lost.iter().map(|p| p.to_string()).collect();
+        bail!(
+            "these files would be overwritten or deleted, and `veyra undo` couldn't bring them back, because \
+             checkpoints don't have files that are ignored, excluded or very large:\n    {}\n  \
+             hint: move them away first",
+            lost.join("\n    ")
+        );
+    }
+
+    /// Does the file `path` have the content of `entry`? Not if there is no entry.
+    fn has_content(&self, path: &BString, entry: Option<&FlatEntry>) -> Result<bool> {
+        let Some(entry) = entry else { return Ok(false) };
+        let content = self.read_worktree_as_git(path.as_ref())?;
+        let id = content.map(|c| gix::objs::compute_hash(self.object_hash(), gix::objs::Kind::Blob, &c));
+        Ok(id.transpose()? == Some(entry.id))
+    }
+
+    /// Refuse if one of `changes` writes a file where there is a directory with files that `changes` doesn't
+    /// delete. Empty directories there are removed.
+    fn make_way_for_restored(&self, changes: &[PathChange]) -> Result<()> {
+        let workdir = self.workdir()?;
+        let ignore_case = self.git.filesystem_options()?.ignore_case;
+        let is_deleted = |file: &BString| {
+            let mut deleted = changes.iter().filter(|c| c.new.is_none()).map(|c| &c.path);
+            deleted.any(|p| p == file || (ignore_case && p.eq_ignore_ascii_case(file)))
+        };
+        let mut directories = Vec::new();
+        for change in changes.iter().filter(|c| c.new.is_some_and(|e| e.kind != EntryKind::Commit)) {
+            let path = &change.path;
+            let there = workdir.join(crate::repo::fs_path(path.as_ref())?);
+            if !there.symlink_metadata().is_ok_and(|md| md.is_dir()) || self.is_through_link(path.as_ref())? {
+                continue;
+            }
+            let mut files = Vec::new();
+            files_below(workdir, path, &mut files)?;
+            if let Some(file) = files.iter().find(|f| !is_deleted(f)) {
+                bail!("cannot replace the directory '{path}' by a file: '{file}' is in it\n  hint: move it away first");
+            }
+            directories.push(there);
+        }
+        directories.iter().for_each(|dir| remove_empty_directories(dir));
+        Ok(())
     }
 
     /// `git checkout <tree> -- <paths>` — put the tree's version of files into the index and the worktree.
@@ -388,12 +524,8 @@ impl Repo {
                     );
                 }
                 in_the_way.extend(files);
-            } else if !is_saved(path) {
-                let content = self.read_worktree_as_git(path.as_ref())?;
-                let id = content.map(|c| gix::objs::compute_hash(self.object_hash(), gix::objs::Kind::Blob, &c));
-                if id.transpose()? != entry.map(|e| e.id) {
-                    lost.insert(path.clone());
-                }
+            } else if !is_saved(path) && !self.has_content(path, entry.as_ref())? {
+                lost.insert(path.clone());
             }
         }
         if !force && !lost.is_empty() {
@@ -411,16 +543,28 @@ impl Repo {
     /// `git restore --staged [--source=<tree>] <paths>` — make index entries match HEAD (or a tree).
     /// With `reset`, it is `git reset [<tree>] -- <paths>`, which keeps skip-worktree marks and also forgets
     /// files in conflict that the tree doesn't have.
+    ///
+    /// Unlike `reset`, `restore` refuses if an argument selects nothing.
     pub fn restore_staged(&self, spec: &Pathspec, source_tree: Option<ObjectId>, reset: bool) -> Result<Vec<BString>> {
-        let index = self.flat_index()?;
+        let index_file = self.load_index()?;
+        let index = flat::flat_from_index_state(&index_file);
         let source = match source_tree {
             Some(t) => self.flat_from_tree(t)?,
             None => self.flat_head()?,
         };
+        let mut conflicts = IndexConflicts::of(&index_file);
+        let selected = match reset {
+            true => None,
+            false => Some(select_to_restore(spec, &index_file, &index, &source, &conflicts, true)?),
+        };
+        let is_selected = |p: &BString| match &selected {
+            Some(selected) => selected.contains(p),
+            None => spec.matches(p.as_ref()),
+        };
         let mut new_index = index.clone();
         let mut changed = Vec::new();
         for change in flat::diff(&index, &source) {
-            if !spec.matches(change.path.as_ref()) {
+            if !is_selected(&change.path) {
                 continue;
             }
             match change.new {
@@ -429,24 +573,19 @@ impl Repo {
             };
             changed.push(change.path);
         }
-        // A file in conflict gets the source's version. If the source doesn't have it, `reset` forgets the file,
-        // and `restore` refuses, as in Git.
-        let mut conflicts = self.index_conflicts()?;
-        let resolved: Vec<BString> = conflicts.paths().filter(|p| spec.matches(p.as_ref())).cloned().collect();
+        // A file in conflict gets the source's version. If the source doesn't have it, `reset` forgets the file.
+        // (`restore` refused.)
+        let resolved: Vec<BString> = conflicts.paths().filter(|p| is_selected(p)).cloned().collect();
         for path in resolved {
             conflicts.remove(&path);
             if !new_index.contains_key(&path) {
-                if !reset {
-                    return Err(in_conflict(&path));
-                }
                 changed.push(path);
             }
         }
-        let marks = self.index_marks()?;
+        let marks = self.marks_of(&index_file)?;
         let marks = if reset { marks.carried_in_move(&index, &new_index) } else { marks.carried(&index, &new_index) };
         // An intent to add is something staged that the source doesn't have.
-        let forgotten: BTreeSet<BString> =
-            marks.intents().map(|(p, _)| p.clone()).filter(|p| spec.matches(p.as_ref())).collect();
+        let forgotten: BTreeSet<BString> = marks.intents().map(|(p, _)| p.clone()).filter(|p| is_selected(p)).collect();
         changed.extend(forgotten.iter().filter(|p| !new_index.contains_key(*p)).cloned());
         if !changed.is_empty() {
             let marks = marks.without_intents(|p| forgotten.contains(p));
@@ -456,9 +595,57 @@ impl Repo {
     }
 }
 
+/// The paths that `restore` with these arguments is about: those in the index, its conflicts or `source` that `spec`
+/// selects. Fails if an argument selects none, naming all such arguments.
+///
+/// As in Git, a file that is marked as not being in the worktree is none of them while the index has the source's
+/// version of it already, or the source doesn't have it. With `staged`, the index is restored, so a file in conflict
+/// gets the source's version; if there is none, this fails.
+fn select_to_restore(
+    spec: &Pathspec,
+    index_file: &gix::index::State,
+    index: &FlatTree,
+    source: &FlatTree,
+    conflicts: &IndexConflicts,
+    staged: bool,
+) -> Result<BTreeSet<BString>> {
+    let marks = IndexMarks::of(index_file);
+    let left_alone = |p: &BString| marks.get(p).skip_worktree && source.get(p).is_none_or(|e| index.get(p) == Some(e));
+    // A file that is only going to be added is in the index without content. That isn't what its owner wants back.
+    let intents = marks.intents().map(|(p, _)| p).filter(|_| staged);
+    let tracked = index.keys().chain(source.keys()).chain(intents);
+    let mut found: BTreeSet<&BString> = tracked.filter(|p| spec.matches(p.as_ref())).collect();
+    let in_conflict_here = |p: &&BString| spec.matches(p.as_ref()) && (staged || !source.contains_key(*p));
+    let unmerged: BTreeSet<&BString> = conflicts.paths().filter(in_conflict_here).collect();
+    if staged {
+        if let Some(path) = unmerged.iter().find(|p| !source.contains_key(**p)) {
+            return Err(in_conflict(path));
+        }
+        found.extend(&unmerged);
+    }
+    let mut unmatched = Vec::new();
+    // (`.` in the top directory is everything, even if that is nothing.)
+    for arg in spec.args.iter().filter(|arg| !arg.path.is_empty()) {
+        let mut paths = found.iter().filter(|p| arg.matches(p.as_ref())).peekable();
+        if paths.peek().is_none() {
+            if let Some(path) = unmerged.iter().find(|p| arg.matches(p.as_ref())) {
+                return Err(in_conflict(path));
+            }
+            unmatched.push(format!("'{}'", arg.text));
+        } else if paths.all(|p| left_alone(p)) {
+            return Err(kept_by_mark(&arg.text));
+        }
+    }
+    if !unmatched.is_empty() {
+        let word = if unmatched.len() == 1 { "pathspec" } else { "pathspecs" };
+        bail!("{word} {} did not match any tracked file, so nothing was changed", unmatched.join(", "));
+    }
+    Ok(found.into_iter().filter(|p| !left_alone(p)).cloned().collect())
+}
+
 fn kept_by_mark(arg: &str) -> anyhow::Error {
     anyhow!(
-        "'{arg}' is marked skip-worktree, so your version of it is kept\n  \
+        "'{arg}' is marked skip-worktree (as files outside the sparse checkout are), so it is left alone\n  \
          hint: `git update-index --no-skip-worktree <file>` takes the mark off"
     )
 }

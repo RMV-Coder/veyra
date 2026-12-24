@@ -3,6 +3,27 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.33
+
+- **Fixed: paths to leave out were ignored, and those files overwritten or deleted.** Git's pathspec magic, such as `:!a`
+  for "all but `a`", isn't supported, but `restore . ':!a'`, `checkout -- . ':!a'` and `restore --staged . ':!a'` restored `a`
+  as well, and `clean -f . ':!a'` deleted it. `diff`, `grep` and others gave a wrong answer without a word. Now every command
+  that takes paths refuses an argument that starts with `:` before it does anything, and says that this isn't supported.
+  That includes `:(…)`, `:!`, `:^` and `:/`, and paths from `--pathspec-from-file`. A file whose name starts with a colon is
+  `./:name`, as in Git.
+- **Fixed: mistyped paths were ignored if another one matched.** `restore a nope`, also with `--staged`, `--worktree` and
+  `--source`, `checkout -- a nope`, `discard` and `unstage` restored `a` and exited with 0; `restore --staged nope` alone did as
+  well. Like Git, they now name all paths that match nothing, exit with 1 and change nothing. The same goes for files that
+  are in conflict or marked skip-worktree. `checkpoint restore` and `archive` ignored such paths too.
+- **Fixed: `restore --staged --worktree` left files behind that the source doesn't have.** They were only unstaged, and if
+  they were named, it then failed ("did not match any tracked file") after it had changed the index. Now they are deleted,
+  as in Git, with directories that are empty then. Files that were untracked before are never touched. It is one
+  operation, which checks everything first and lists each file once, and `undo` brings back the file and what was staged.
+  It refuses if a file that would go isn't in the checkpoint because it is ignored, excluded or very large.
+- **Fixed:** `restore` of a commit's file where a directory with untracked files is now failed only after it had deleted the
+  tracked files there. It now refuses before it changes anything.
+- `restore` takes Git's `-q`/`--quiet`, and `--pathspec-from-file=<file>` with `--pathspec-file-nul`.
+
 ## 1.3.32
 
 - **Fixed: `rm --cached` could throw away the only copy of what is staged.** If a file was staged and then edited again,

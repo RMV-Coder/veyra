@@ -350,10 +350,7 @@ pub fn checkout(
     if !paths.is_empty() {
         return match target {
             Some(commit) => super::repo::checkout_paths(ctx, &commit, &paths, force),
-            None => super::repo::restore(
-                ctx,
-                crate::cli::RestoreArgs { paths, staged: false, worktree: false, source: None },
-            ),
+            None => super::repo::restore(ctx, crate::cli::RestoreArgs { paths, ..Default::default() }),
         };
     }
     if let Some(new) = new_branch {
@@ -369,13 +366,11 @@ pub fn checkout(
         return switch(ctx, Some(target), None, true, force);
     }
     // Not a branch or commit: maybe a path, like `git checkout file.txt`.
+    veyra_core::worktree::refuse_magic(std::slice::from_ref(&target))?;
     if repo.flat_index()?.keys().any(|p| {
         veyra_core::flat::path_is_within(p.as_ref(), repo.to_repo_path(&ctx.cwd, &target).unwrap_or_default().as_ref())
     }) {
-        return super::repo::restore(
-            ctx,
-            crate::cli::RestoreArgs { paths: vec![target], staged: false, worktree: false, source: None },
-        );
+        return super::repo::restore(ctx, crate::cli::RestoreArgs { paths: vec![target], ..Default::default() });
     }
     resolve_switch_target(&repo, &target).map(|_| ()).and_then(|_| switch(ctx, Some(target), None, false, force))
 }

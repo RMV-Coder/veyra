@@ -17,8 +17,7 @@ and what is not supported yet.
   merge bases, unrelated histories, commits of the same second, in shallow and partial clones, and together with
   `-n`, `--stat`, `--graph`, `--all` and `--json`. Property tests in the core crate check the same against the
   definitions in Git's documentation, also with wrong clocks. Deliberate differences: a name that is both a
-  revision and a file is taken as the revision (Git refuses it without `--`); Git's pathspec magic (`:(…)`,
-  `:!`, `:/`) is refused; `--graph` draws a merge of more than two parents without Git's `*-.`. In a bare repository,
+  revision and a file is taken as the revision (Git refuses it without `--`); `--graph` draws a merge of more than two parents without Git's `*-.`. In a bare repository,
   `log` takes no paths.
 * **Diffstats.** The suite compares `veyra log --stat` (full and `--oneline`, with counts and
   revisions) with `git log --stat`: root, merge, empty and binary commits, scaled graphs and
@@ -63,6 +62,17 @@ and what is not supported yet.
   `add -u` and `commit -a` with such files changed. One deliberate difference: for an ignored
   file or directory with such a name, `veyra add` stops with the usual message, while Git skips
   it silently.
+* **Pathspec magic.** Git's `:(exclude)a`, `:!a`, `:^a`, `:/a` and the like aren't supported yet. Every command that
+  takes paths refuses an argument that starts with a colon and does nothing, and so do lists of paths from a file. Git gives
+  every leading colon a meaning (`:a` is `a`), so a file whose name starts with one is `./:name` for both.
+* **Restoring files.** The suite compares the index with its marks, `git status`, the files and the success of
+  `restore` with Git's, with `--staged`, `--worktree`, both, `--source` and lists of paths: files that are edited, staged,
+  staged and then edited, missing, only going to be added, in conflict, marked or outside the sparse checkout, tracked files
+  that the source doesn't have next to untracked ones, and paths that match nothing beside others that do; and again after
+  `undo` and `redo`. Deliberate differences: with `--staged --worktree`, Veyra doesn't delete or overwrite files that its
+  checkpoints don't have, and changes files outside the sparse checkout only in the index; it never deletes the
+  untracked files in a directory to put a file there; and it doesn't empty a file that is only going to be added
+  (`git add -N`), but says that there is nothing to restore it from.
 * **Paths in deleted directories.** The suite deletes a directory and gives Git and Veyra the same
   paths below it (plain, `./`, `..`, a wildcard, absolute, and from another directory) for `add`,
   `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
