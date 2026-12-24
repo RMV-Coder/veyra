@@ -198,9 +198,18 @@ pub(crate) fn journal<T>(
     let log = OpLog::open(repo)?;
     let tx = log.begin(kind, &ctx.argv, touches_worktree)?;
     let t1 = std::time::Instant::now();
-    let (value, summary) = f()?;
+    let (value, summary) = match f() {
+        Ok(done) => done,
+        Err(err) => {
+            // If files were changed already, `undo` has to know.
+            if tx.has_written_files() {
+                warn_lost(&tx.commit(&format!("{kind} (stopped by an error)"))?);
+            }
+            return Err(err);
+        }
+    };
     let t2 = std::time::Instant::now();
-    tx.commit(&summary)?;
+    warn_lost(&tx.commit(&summary)?);
     if profile {
         anstream::eprintln!(
             "[profile] journal begin {:?} · {kind} {:?} · journal commit {:?}",
@@ -210,6 +219,46 @@ pub(crate) fn journal<T>(
         );
     }
     Ok(value)
+}
+
+/// Did the command overwrite or delete files that `veyra undo` can't bring back?
+static LOST_FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Name the files that `op` overwrote or deleted without saving them.
+pub(crate) fn warn_lost(op: &veyra_ops::Operation) {
+    if op.before.lost.is_empty() {
+        return;
+    }
+    LOST_FILES.store(true, std::sync::atomic::Ordering::Relaxed);
+    ui::warn(&format!(
+        "`veyra undo` can't restore what was in these files, because {}:{}",
+        veyra_core::saving::WHY_NOT,
+        list(&op.before.lost)
+    ));
+}
+
+/// Name the files whose content from then couldn't be restored.
+pub(crate) fn warn_not_restored(paths: &[String]) {
+    if !paths.is_empty() {
+        ui::warn(&format!("what was in these files then wasn't saved, so it can't be restored:{}", list(paths)));
+    }
+}
+
+fn list(paths: &[String]) -> String {
+    veyra_core::saving::list(&paths.iter().map(|p| p.as_str().into()).collect::<Vec<_>>())
+}
+
+/// A hint that `veyra undo` brings everything back, if that is so.
+pub(crate) fn undo_hint(text: &str) {
+    if !LOST_FILES.load(std::sync::atomic::Ordering::Relaxed) {
+        ui::hint(text);
+    }
+}
+
+/// What to say about `veyra undo` next to the command that discards the changes of the files `paths`.
+pub(crate) fn recoverable<'p>(repo: &Repo, mut paths: impl Iterator<Item = &'p veyra_core::BString>) -> &'static str {
+    let options = veyra_ops::Settings::from_repo(repo).snapshot;
+    if paths.any(|p| options.excludes(p.as_ref())) { "" } else { " — recoverable with `veyra undo`" }
 }
 
 /// For read-only commands: take a checkpoint if `veyra.autoCheckpoint` is enabled.

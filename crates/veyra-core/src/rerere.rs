@@ -176,6 +176,7 @@ impl Repo {
                 }
             };
             let Some(resolved) = resolution else { continue };
+            self.before_writing_file(path)?;
             std::fs::write(&file, &resolved).with_context(|| format!("could not write {}", file.display()))?;
             if auto_update {
                 let blob = self.read_worktree_as_git(path.as_ref())?.unwrap_or(resolved);

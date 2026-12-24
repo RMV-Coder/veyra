@@ -33,7 +33,7 @@ const KB: &[Entry] = &[
         risk: Risk::Destructive,
         risk_note: "Uncommitted changes to tracked files are lost. Commits left behind are only reachable through the reflog.",
         recovery: "Committed states: `git reflog` then `git reset --hard <old-id>`. Uncommitted edits: not recoverable in Git.",
-        veyra: "`veyra reset --hard` checkpoints the working tree first; `veyra undo` restores files, index and branch.",
+        veyra: "`veyra reset --hard` checkpoints the working tree first; `veyra undo` restores files, index and branch. It names files that can't be restored (veyra.checkpointExclude).",
     },
     Entry {
         pattern: &[&["reset"], &["--soft"]],
@@ -99,7 +99,7 @@ const KB: &[Entry] = &[
         risk: Risk::Destructive,
         risk_note: "Discarded edits were never stored anywhere by Git.",
         recovery: "None in Git, unless an editor or IDE keeps local history.",
-        veyra: "`veyra discard <paths>` / `veyra restore` checkpoint first; `veyra undo` brings the edits back.",
+        veyra: "`veyra discard <paths>` / `veyra restore` checkpoint first; `veyra undo` brings the edits back, except in files that veyra.checkpointExclude leaves out, which are named.",
     },
     Entry {
         pattern: &[&["checkout"], &["--"]],
@@ -149,7 +149,7 @@ const KB: &[Entry] = &[
         risk: Risk::Destructive,
         risk_note: "Untracked files were never in Git; deleted files are gone.",
         recovery: "None. Always run `git clean -n` (dry run) first.",
-        veyra: "`veyra clean -f [-d]` checkpoints the files first, so `veyra undo` brings them back (ignored files are never touched).",
+        veyra: "`veyra clean -f [-d]` checkpoints the files first, so `veyra undo` brings them back, except those that veyra.checkpointExclude leaves out (ignored files are never touched).",
     },
     Entry {
         pattern: &[&["stash"], &["drop", "clear"]],

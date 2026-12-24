@@ -75,10 +75,17 @@ and what is not supported yet.
   `restore` with Git's, with `--staged`, `--worktree`, both, `--source` and lists of paths: files that are edited, staged,
   staged and then edited, missing, only going to be added, in conflict, marked or outside the sparse checkout, tracked files
   that the source doesn't have next to untracked ones, and paths that match nothing beside others that do; and again after
-  `undo` and `redo`. Deliberate differences: with `--staged --worktree`, Veyra doesn't delete or overwrite files that its
-  checkpoints don't have, and changes files outside the sparse checkout only in the index; it never deletes the
+  `undo` and `redo`. Deliberate differences: with `--staged --worktree`, Veyra doesn't delete or overwrite files that it
+  can't save (excluded from checkpoints, or over 512 MiB), and changes files outside the sparse checkout only in the index; it never deletes the
   untracked files in a directory to put a file there; and it doesn't empty a file that is only going to be added
   (`git add -N`), but says that there is nothing to restore it from.
+* **Files that checkpoints don't have.** Like Git, commands such as `switch`, `merge` and `restore --source=<commit>`
+  overwrite an ignored file if the commit has a file there. Veyra saves it first. The suite does that with every command that
+  changes files, for ignored and very large files, and compares everything after `undo` and `redo`. Deliberate
+  difference: if the file can't be saved, because it matches `veyra.checkpointExclude` or is over 512 MiB, the command
+  refuses, unless it is there to discard changes. Then it names the file.
+* **A staged file where a directory has to go.** Git's `switch` replaces such a file. Veyra's `switch`, `merge`,
+  `stash pop`, `restore --staged` and `apply --index` refuse, also with `--force`, and change nothing.
 * **Paths in deleted directories.** The suite deletes a directory and gives Git and Veyra the same
   paths below it (plain, `./`, `..`, a wildcard, absolute, and from another directory) for `add`,
   `restore` (with `--source` and `--staged` too), `checkout --`, `rm --cached`, `reset` and `diff`,
@@ -87,7 +94,7 @@ and what is not supported yet.
 * **Checking out paths from a commit.** The suite compares the index, `git status` and the files after
   `checkout <commit> -- <paths>` with Git's: files that are new, missing, staged, edited, in conflict, marked
   or outside the sparse checkout, directories, wildcards, links, the executable bit and line endings. One
-  deliberate difference: Veyra doesn't overwrite files that its checkpoints don't have (ignored or very
+  deliberate difference: Veyra doesn't overwrite files that its checkpoints don't have (ignored, excluded or very
   large ones) without `--force`, and doesn't delete a directory with such files, or with another
   repository in it, to put a file there.
 * **Removing files.** The suite compares the index with its marks, `git status`, the files, the output and the

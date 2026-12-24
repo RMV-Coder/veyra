@@ -6,6 +6,7 @@
 //! reachable through `refs/veyra/keep` so `git gc` never prunes them. See docs/DESIGN.md §4.
 
 mod apply;
+mod complete;
 mod log;
 mod view;
 

@@ -12,6 +12,8 @@ pub struct Repo {
     /// Conflicts resolved automatically (structurally or from recorded resolutions) since the
     /// last `take_auto_resolutions` call.
     pub(crate) auto_resolutions: std::sync::Mutex<Vec<crate::semantic::AutoResolution>>,
+    /// While a command runs: the checkpoint before it, and the files that were saved since.
+    pub(crate) saving: std::sync::Mutex<Option<crate::saving::Saving>>,
 }
 
 /// Where `HEAD` points.
@@ -48,14 +50,14 @@ impl Repo {
             anyhow!("not a git repository (or any of the parent directories): {}\n  cause: {err}", start.display())
         })?;
         check_supported(&git)?;
-        Ok(Repo { git, auto_resolutions: Default::default() })
+        Ok(Repo { git, auto_resolutions: Default::default(), saving: Default::default() })
     }
 
     /// Open the repository at exactly `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let git = gix::open(path).with_context(|| format!("could not open repository at {}", path.display()))?;
         check_supported(&git)?;
-        Ok(Repo { git, auto_resolutions: Default::default() })
+        Ok(Repo { git, auto_resolutions: Default::default(), saving: Default::default() })
     }
 
     /// Initialise a new repository with a worktree at `path`.
@@ -81,7 +83,7 @@ impl Repo {
             .map(|r| r.to_thread_local()),
         }
         .with_context(|| format!("could not initialise repository at {}", path.display()))?;
-        let repo = Repo { git, auto_resolutions: Default::default() };
+        let repo = Repo { git, auto_resolutions: Default::default(), saving: Default::default() };
         if let Some(branch) = initial_branch {
             let name = crate::refs::branch_full_name(branch)?;
             repo.set_head_symbolic(&name, "veyra init")?;
@@ -91,7 +93,7 @@ impl Repo {
 
     /// Wrap an already opened gitoxide repository.
     pub fn from_gix(git: gix::Repository) -> Self {
-        Repo { git, auto_resolutions: Default::default() }
+        Repo { git, auto_resolutions: Default::default(), saving: Default::default() }
     }
 
     /// Access the underlying gitoxide repository.

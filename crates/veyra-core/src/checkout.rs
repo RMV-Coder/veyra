@@ -2,8 +2,9 @@
 //!
 //! These all share one planner that carries over local changes on paths the move doesn't
 //! touch, and refuses (rather than silently overwriting) when a path it must touch has
-//! local changes. Higher layers snapshot the worktree before calling any of this, so even
-//! `--force` remains recoverable.
+//! local changes. Higher layers snapshot the worktree before calling any of this, and what the
+//! snapshot lacks is saved before it is overwritten (see [`crate::saving`]), so even `--force`
+//! remains recoverable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -15,9 +16,10 @@ use gix::objs::tree::EntryKind;
 
 use crate::Repo;
 use crate::conflicts::{IndexConflicts, in_conflict};
-use crate::flat::{self, FlatEntry, FlatTree, PathChange, ancestors};
+use crate::flat::{self, FlatEntry, FlatTree, ancestors};
 use crate::marks::IndexMarks;
-use crate::worktree::{AttributeSource, Pathspec, Snapshot, SnapshotOptions, is_attributes_file};
+use crate::saving::{Loss, Unsaved, WHY_NOT, list};
+use crate::worktree::{AttributeSource, Pathspec, WorktreeState, is_attributes_file};
 
 /// Why a path blocks a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,16 +30,27 @@ pub struct Blocker {
 
 /// Raised when a checkout would overwrite local work.
 #[derive(Debug)]
-pub struct WouldOverwrite(pub Vec<Blocker>);
+pub struct WouldOverwrite {
+    pub blockers: Vec<Blocker>,
+    /// Those that couldn't be saved.
+    pub lost: Vec<BString>,
+}
 
 impl std::fmt::Display for WouldOverwrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "your local changes would be overwritten:")?;
-        for b in self.0.iter().take(20) {
+        for b in self.blockers.iter().take(20) {
             writeln!(f, "    {}  ({})", b.path, b.reason)?;
         }
-        if self.0.len() > 20 {
-            writeln!(f, "    … and {} more", self.0.len() - 20)?;
+        if self.blockers.len() > 20 {
+            writeln!(f, "    … and {} more", self.blockers.len() - 20)?;
+        }
+        if !self.lost.is_empty() {
+            return write!(
+                f,
+                "  hint: commit them first. With --force, `veyra undo` couldn't restore these, because {WHY_NOT}:{}",
+                list(&self.lost)
+            );
         }
         write!(
             f,
@@ -135,7 +148,8 @@ impl Repo {
         }
         if !blockers.is_empty() {
             if !force {
-                return Err(WouldOverwrite(blockers).into());
+                let paths: Vec<BString> = blockers.iter().map(|b| b.path.clone()).collect();
+                return Err(WouldOverwrite { lost: self.would_lose(&paths)?, blockers }.into());
             }
             for b in &blockers {
                 let entry = target.get(&b.path).copied();
@@ -156,6 +170,9 @@ impl Repo {
             }
         }
         let count = writes.len();
+        let written = writes.iter().map(|(p, _)| p).filter(|p| new_index.contains_key(*p));
+        flat::refuse_file_and_directory(&new_index, written)?;
+        self.before_overwriting(&writes, sparse.as_ref(), if force { Loss::Allow } else { Loss::Refuse })?;
         let stats = self.write_worktree(&writes, AttributeSource::Target(&new_index))?;
         let marks = marks.carried_in_move(&index, &new_index);
         self.write_index_with_marks(&new_index, &stats, &marks, &IndexConflicts::default())?;
@@ -176,7 +193,7 @@ impl Repo {
             Some(c) => self.commit_tree_id(c)?,
             None => self.empty_tree_id(), // unborn branch
         };
-        self.checkout_tree(tree, force)?;
+        self.checkout_tree(tree, force).map_err(can_be_forced)?;
         if force {
             self.clear_stopped_state()?;
         }
@@ -201,12 +218,13 @@ impl Repo {
         };
         if mode == ResetMode::Hard {
             let index = self.flat_index()?;
-            let snapshot = self.snapshot(&SnapshotOptions::default())?;
+            let state = self.worktree_state()?;
             let conflicts = self.index_conflicts()?;
             let relevant: BTreeSet<&BString> = index.keys().chain(target.keys()).chain(conflicts.paths()).collect();
             let mut current: FlatTree =
-                snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
-            self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
+                state.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
+            self.keep_marked_changes(&state.marked, &index, &target, &mut current, true)?;
+            self.discard_changes(&current, &target)?;
             let stats = self.apply_worktree(&current, &target, &target)?;
             self.write_index_with_marks(&target, &stats, &marks_after(&index)?, &IndexConflicts::default())?;
         } else if mode == ResetMode::Mixed {
@@ -221,6 +239,12 @@ impl Repo {
         Ok(())
     }
 
+    /// Before the working tree is changed from `current` to `target`: changes of tracked files may be lost, others not.
+    pub(crate) fn discard_changes(&self, current: &FlatTree, target: &FlatTree) -> Result<()> {
+        let changes: Vec<_> = flat::diff(current, target).into_iter().map(|c| (c.path, c.new)).collect();
+        self.before_overwriting(&changes, self.sparse()?.as_ref(), Loss::Tracked)
+    }
+
     /// `git restore [--source=<tree>] <paths>` — make worktree files match the index (or a tree).
     /// Returns the paths that were rewritten or deleted. Each argument must select something, or nothing is
     /// changed.
@@ -233,7 +257,7 @@ impl Repo {
         };
         let conflicts = IndexConflicts::of(&index_file);
         let selected = select_to_restore(spec, &index_file, &index, &source, &conflicts, false)?;
-        let snapshot = self.snapshot(&SnapshotOptions::default())?;
+        let snapshot = self.worktree_state()?;
         // Changes to a file that is marked as not being in the worktree are left alone.
         let edited = |p: &BString| snapshot.marked.get(p).is_some_and(|m| m.marks.skip_worktree);
         if let Some(arg) = spec.args.iter().filter(|arg| !arg.path.is_empty()).find(|arg| {
@@ -250,7 +274,7 @@ impl Repo {
         let target = pick(&source);
         let changes = flat::diff(&current, &target);
         self.keep_left_out(spec, changes.iter().filter(|c| c.new.is_some()).map(|c| &c.path), &FlatTree::new())?;
-        self.make_way_for_restored(&changes)?;
+        self.discard_changes(&current, &target)?;
         let changed: Vec<BString> = changes.into_iter().map(|c| c.path).collect();
         let on_disk = |p: &BString| snapshot.flat.contains_key(p) && !current.contains_key(p);
         let attributes = attributes_after_restore(&index, on_disk, &target);
@@ -267,13 +291,8 @@ impl Repo {
     /// stay, except where the source has a file. Returns the paths that were changed in either place.
     ///
     /// Each argument must select something, or nothing is changed. This also refuses if it would lose anything
-    /// that a snapshot with `options` doesn't have.
-    pub fn restore_index_and_worktree(
-        &self,
-        spec: &Pathspec,
-        source_tree: Option<ObjectId>,
-        options: &SnapshotOptions,
-    ) -> Result<Vec<BString>> {
+    /// that can't be saved.
+    pub fn restore_index_and_worktree(&self, spec: &Pathspec, source_tree: Option<ObjectId>) -> Result<Vec<BString>> {
         let index_file = self.load_index()?;
         let index = flat::flat_from_index_state(&index_file);
         let source = match source_tree {
@@ -283,18 +302,14 @@ impl Repo {
         let mut conflicts = IndexConflicts::of(&index_file);
         let selected = select_to_restore(spec, &index_file, &index, &source, &conflicts, true)?;
 
-        // What excluded files contain is needed to tell if they were edited.
-        let everything = SnapshotOptions { exclude: Vec::new(), ..options.clone() };
-        let snapshot = self.snapshot(&everything)?;
+        let snapshot = self.worktree_state()?;
         let pick =
             |t: &FlatTree| -> FlatTree { selected.iter().filter_map(|p| Some((p.clone(), *t.get(p)?))).collect() };
         let current = pick(&snapshot.flat);
         let target = pick(&source);
         let changes = flat::diff(&current, &target);
-        self.refuse_unsaved(&selected, &changes, (&index, &source), &snapshot, options)?;
         self.keep_left_out(spec, target.keys(), &index)?;
-        self.make_way_for_restored(&changes)?;
-
+        let writes: Vec<_> = changes.iter().map(|c| (c.path.clone(), c.new)).collect();
         let mut new_index = index.clone();
         for path in &selected {
             match target.get(path) {
@@ -302,6 +317,9 @@ impl Repo {
                 None => new_index.remove(path),
             };
         }
+        flat::refuse_file_and_directory(&new_index, target.keys())?;
+        self.before_overwriting(&writes, self.sparse()?.as_ref(), Loss::Refuse)?;
+
         let marks = self.marks_of(&index_file)?;
         let mut changed: BTreeSet<BString> = flat::diff(&index, &new_index).into_iter().map(|c| c.path).collect();
         changed.extend(
@@ -320,61 +338,6 @@ impl Repo {
         let stats = self.apply_worktree(&current, &target, &attributes)?;
         self.write_index_with_marks(&new_index, &stats, &marks, &conflicts)?;
         Ok(changed.into_iter().collect())
-    }
-
-    /// Refuse if `changes`, which make what is `selected` like `source`, would overwrite or delete files in the
-    /// worktree that a snapshot with `options` doesn't have: ignored, excluded and very large ones. `snapshot` is
-    /// one that nothing is excluded from.
-    fn refuse_unsaved(
-        &self,
-        selected: &BTreeSet<BString>,
-        changes: &[PathChange],
-        (index, source): (&FlatTree, &FlatTree),
-        snapshot: &Snapshot,
-        options: &SnapshotOptions,
-    ) -> Result<()> {
-        let workdir = self.workdir()?;
-        let ignore_case = self.git.filesystem_options()?.ignore_case;
-        let mut lost: BTreeSet<&BString> = BTreeSet::new();
-        // (The snapshot has the staged version of a file that is too large, so that may not be in `changes`.)
-        for path in snapshot.skipped.iter().filter(|p| selected.contains(*p)) {
-            if !self.has_content(path, source.get(path))? {
-                lost.insert(path);
-            }
-        }
-        for path in changes.iter().map(|c| &c.path) {
-            let there = workdir.join(crate::repo::fs_path(path.as_ref())?);
-            if !there.symlink_metadata().is_ok_and(|md| !md.is_dir()) || self.is_through_link(path.as_ref())? {
-                continue;
-            }
-            // The file there may be one with another spelling.
-            let saved = snapshot
-                .flat
-                .get_key_value(path)
-                .or_else(|| snapshot.flat.iter().filter(|_| ignore_case).find(|(p, _)| p.eq_ignore_ascii_case(path)));
-            let is_saved = saved.is_some_and(|(p, e)| index.get(p) == Some(e) || !options.excludes(p.as_ref()));
-            if !is_saved && !self.has_content(path, source.get(path))? {
-                lost.insert(path);
-            }
-        }
-        if lost.is_empty() {
-            return Ok(());
-        }
-        let lost: Vec<String> = lost.iter().map(|p| p.to_string()).collect();
-        bail!(
-            "these files would be overwritten or deleted, and `veyra undo` couldn't bring them back, because \
-             checkpoints don't have files that are ignored, excluded or very large:\n    {}\n  \
-             hint: move them away first",
-            lost.join("\n    ")
-        );
-    }
-
-    /// Does the file `path` have the content of `entry`? Not if there is no entry.
-    fn has_content(&self, path: &BString, entry: Option<&FlatEntry>) -> Result<bool> {
-        let Some(entry) = entry else { return Ok(false) };
-        let content = self.read_worktree_as_git(path.as_ref())?;
-        let id = content.map(|c| gix::objs::compute_hash(self.object_hash(), gix::objs::Kind::Blob, &c));
-        Ok(id.transpose()? == Some(entry.id))
     }
 
     /// Refuse if writing the files `written` into the worktree, and into `index`, would need the place of a file
@@ -408,46 +371,13 @@ impl Repo {
         crate::index::refuse_to_replace_left_out(spec, written, &there)
     }
 
-    /// Refuse if one of `changes` writes a file where there is a directory with files that `changes` doesn't
-    /// delete. Empty directories there are removed.
-    fn make_way_for_restored(&self, changes: &[PathChange]) -> Result<()> {
-        let workdir = self.workdir()?;
-        let ignore_case = self.git.filesystem_options()?.ignore_case;
-        let is_deleted = |file: &BString| {
-            let mut deleted = changes.iter().filter(|c| c.new.is_none()).map(|c| &c.path);
-            deleted.any(|p| p == file || (ignore_case && p.eq_ignore_ascii_case(file)))
-        };
-        let mut directories = Vec::new();
-        for change in changes.iter().filter(|c| c.new.is_some_and(|e| e.kind != EntryKind::Commit)) {
-            let path = &change.path;
-            let there = workdir.join(crate::repo::fs_path(path.as_ref())?);
-            if !there.symlink_metadata().is_ok_and(|md| md.is_dir()) || self.is_through_link(path.as_ref())? {
-                continue;
-            }
-            let mut files = Vec::new();
-            files_below(workdir, path, &mut files)?;
-            if let Some(file) = files.iter().find(|f| !is_deleted(f)) {
-                bail!("cannot replace the directory '{path}' by a file: '{file}' is in it\n  hint: move it away first");
-            }
-            directories.push(there);
-        }
-        directories.iter().for_each(|dir| remove_empty_directories(dir));
-        Ok(())
-    }
-
     /// `git checkout <tree> -- <paths>` — put the tree's version of files into the index and the worktree.
     /// Files that the tree doesn't have are left alone, unless they are in the way. Each argument must
     /// select something in the tree, or nothing is changed. Returns the paths that were changed.
     ///
-    /// Without `force`, this refuses to overwrite files that a snapshot with `options` doesn't have:
-    /// ignored ones and very large ones. A directory with such files is never deleted for a file.
-    pub fn checkout_paths(
-        &self,
-        spec: &Pathspec,
-        source_tree: ObjectId,
-        options: &SnapshotOptions,
-        force: bool,
-    ) -> Result<Vec<BString>> {
+    /// Without `force`, this refuses to overwrite files that the checkpoint doesn't have: ignored,
+    /// excluded and very large ones. A directory with such files is never deleted for a file.
+    pub fn checkout_paths(&self, spec: &Pathspec, source_tree: ObjectId, force: bool) -> Result<Vec<BString>> {
         let index_file = self.load_index()?;
         let index = flat::flat_from_index_state(&index_file);
         let marks = IndexMarks::of(&index_file);
@@ -475,13 +405,10 @@ impl Repo {
             }
         }
 
-        let options = SnapshotOptions { max_file_size: options.max_file_size, ..Default::default() };
-        let snapshot = self.snapshot(&options)?;
+        let snapshot = self.worktree_state()?;
         let writes: Vec<(BString, Option<FlatEntry>)> = target
             .iter()
-            .filter(|(p, e)| {
-                index.get(*p) != Some(*e) || snapshot.flat.get(*p) != Some(*e) || snapshot.skipped.contains(p)
-            })
+            .filter(|(p, e)| index.get(*p) != Some(*e) || snapshot.flat.get(*p) != Some(*e))
             .map(|(p, e)| (p.clone(), Some(*e)))
             .collect();
         if writes.is_empty() {
@@ -502,76 +429,59 @@ impl Repo {
     }
 
     /// The files to delete because they are in a directory where `writes` has a file. Fails if writing
-    /// would lose anything that `snapshot` doesn't have.
+    /// would lose anything that the checkpoint doesn't have.
     fn make_way_for(
         &self,
         writes: &[(BString, Option<FlatEntry>)],
-        snapshot: &Snapshot,
+        snapshot: &WorktreeState,
         force: bool,
     ) -> Result<Vec<BString>> {
         let workdir = self.workdir()?;
         let ignore_case = self.git.filesystem_options()?.ignore_case;
-        let is_saved = |path: &BString| {
-            let same = |p: &BString| p == path || (ignore_case && p.eq_ignore_ascii_case(path));
-            !snapshot.skipped.iter().any(same)
-                && (snapshot.flat.contains_key(path) || (ignore_case && snapshot.flat.keys().any(same)))
-        };
         let metadata = |path: &BString| -> Result<Option<std::fs::Metadata>> {
             Ok(workdir.join(crate::repo::fs_path(path.as_ref())?).symlink_metadata().ok())
         };
         let mut in_the_way = Vec::new();
-        let mut lost = BTreeSet::new();
         for (path, entry) in writes {
-            let mut parents: Vec<BString> = ancestors(path).collect();
-            parents.reverse();
-            let mut blocked = false;
-            for parent in parents {
-                match metadata(&parent)? {
-                    Some(md) if md.is_dir() => continue,
-                    Some(md) => {
-                        let full = workdir.join(crate::repo::fs_path(parent.as_ref())?);
-                        if md.is_symlink() && !crate::repo::is_certainly_symlink(&full) {
-                            bail!("cannot write below {}: a link or junction is in the way", full.display());
-                        }
-                        if !is_saved(&parent) {
-                            lost.insert(parent);
-                        }
-                    }
-                    None => {}
-                }
-                blocked = true; // There is nothing below.
-                break;
-            }
-            if blocked {
+            let is_dir = metadata(path)?.is_some_and(|md| md.is_dir()) && !self.is_through_link(path.as_ref())?;
+            if !is_dir || entry.is_some_and(|e| e.kind == EntryKind::Commit) {
                 continue;
             }
-            let Some(md) = metadata(path)? else { continue };
-            if md.is_dir() {
-                if entry.is_some_and(|e| e.kind == EntryKind::Commit) {
-                    continue;
-                }
-                let mut files = Vec::new();
-                files_below(workdir, path, &mut files)?;
-                if let Some(file) = files.iter().find(|f| !is_saved(f)) {
-                    bail!(
-                        "cannot replace the directory '{path}' by a file: '{file}' in it is ignored, too large for a \
-                         checkpoint, or in another repository\n  hint: move it away first"
-                    );
-                }
-                in_the_way.extend(files);
-            } else if !is_saved(path) && !self.has_content(path, entry.as_ref())? {
-                lost.insert(path.clone());
+            let mut files = Vec::new();
+            files_below(workdir, path, &mut files)?;
+            let deletions: Vec<_> = files.iter().map(|f| (f.clone(), None)).collect();
+            let known = |f: &BString| {
+                snapshot.flat.contains_key(f)
+                    || (ignore_case && snapshot.flat.keys().any(|p| p.eq_ignore_ascii_case(f)))
+            };
+            let unsaved = self.not_in_checkpoint(&deletions)?;
+            if let Some(file) = files.iter().find(|f| !known(f) || unsaved.contains(f)) {
+                bail!(
+                    "cannot replace the directory '{path}' by a file: '{file}' in it is ignored, excluded from \
+                     checkpoints, too large for one, or in another repository\n  hint: move it away first"
+                );
+            }
+            in_the_way.extend(files);
+        }
+        let changes: Vec<_> = in_the_way.iter().map(|p| (p.clone(), None)).chain(writes.iter().cloned()).collect();
+        if !force {
+            let unsaved = self.not_in_checkpoint(&changes)?;
+            if !unsaved.is_empty() {
+                let lost = self.would_lose(&unsaved)?;
+                bail!(
+                    "these files would be overwritten, and the checkpoint before this command doesn't have them, because \
+                     they are ignored, excluded or very large:{}\n  hint: move them away, or pass --force to \
+                     overwrite them{}",
+                    list(&unsaved),
+                    if lost.is_empty() {
+                        ", which saves them first".to_owned()
+                    } else {
+                        format!(". `veyra undo` couldn't restore these, because {WHY_NOT}:{}", list(&lost))
+                    }
+                );
             }
         }
-        if !force && !lost.is_empty() {
-            let lost: Vec<String> = lost.iter().map(|p| p.to_string()).collect();
-            bail!(
-                "these files would be overwritten, and `veyra undo` couldn't bring them back, because checkpoints \
-                 don't have files that are ignored or very large:\n    {}\n  \
-                 hint: move them away, or pass --force to overwrite them",
-                lost.join("\n    ")
-            );
-        }
+        self.before_overwriting(&changes, None, Loss::Allow)?;
         Ok(in_the_way)
     }
 
@@ -627,6 +537,7 @@ impl Repo {
         let forgotten: BTreeSet<BString> = marks.intents().map(|(p, _)| p.clone()).filter(|p| is_selected(p)).collect();
         changed.extend(forgotten.iter().filter(|p| !new_index.contains_key(*p)).cloned());
         if !changed.is_empty() {
+            flat::refuse_file_and_directory(&new_index, changed.iter().filter(|p| new_index.contains_key(*p)))?;
             let marks = marks.without_intents(|p| forgotten.contains(p));
             self.write_index_with_marks(&new_index, &BTreeMap::new(), &marks, &conflicts)?;
         }
@@ -687,6 +598,14 @@ fn select_to_restore(
     Ok(found.into_iter().filter(|p| !left_alone(p)).cloned().collect())
 }
 
+/// The command that failed with `err` has a `--force` for losing files.
+fn can_be_forced(mut err: anyhow::Error) -> anyhow::Error {
+    if let Some(unsaved) = err.downcast_mut::<Unsaved>() {
+        unsaved.can_force = true;
+    }
+    err
+}
+
 fn kept_by_mark(arg: &str) -> anyhow::Error {
     anyhow!(
         "'{arg}' is marked skip-worktree (as files outside the sparse checkout are), so it is left alone\n  \
@@ -703,7 +622,7 @@ fn attributes_after_restore(index: &FlatTree, on_disk: impl Fn(&BString) -> bool
 }
 
 /// Add the files and links below the directory `dir` in `workdir` to `out`. Links are not followed.
-fn files_below(workdir: &Path, dir: &BString, out: &mut Vec<BString>) -> Result<()> {
+pub(crate) fn files_below(workdir: &Path, dir: &BString, out: &mut Vec<BString>) -> Result<()> {
     let full = workdir.join(crate::repo::fs_path(dir.as_ref())?);
     for entry in std::fs::read_dir(&full).with_context(|| format!("could not read {}", full.display()))? {
         let entry = entry?;
@@ -717,7 +636,7 @@ fn files_below(workdir: &Path, dir: &BString, out: &mut Vec<BString>) -> Result<
 }
 
 /// Delete `dir` if it is a directory (not a link to one) without files, also in its subdirectories.
-fn remove_empty_directories(dir: &Path) {
+pub(crate) fn remove_empty_directories(dir: &Path) {
     if dir.symlink_metadata().is_ok_and(|md| md.is_dir())
         && let Ok(entries) = std::fs::read_dir(dir)
     {

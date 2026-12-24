@@ -7,7 +7,7 @@ use veyra_core::flat;
 use veyra_core::worktree::{PathReading, Pathspec};
 use veyra_ops::{ApplyReport, OpLog, Operation, targets};
 
-use super::plural;
+use super::{plural, warn_lost, warn_not_restored};
 use crate::cli::{CheckpointArgs, CheckpointCommand, OpCommand};
 use crate::{Ctx, ui};
 
@@ -68,7 +68,9 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
             "undone": target.id, "kind": target.kind, "summary": target.summary,
             "dry_run": dry_run, "operation": op.as_ref().map(|o| o.id.clone()),
             "refs": report.refs_changed, "files": report.worktree_paths, "index_paths": report.index_paths,
+            "not_restored": report.not_restored,
         }));
+        op.iter().for_each(warn_lost);
         return Ok(());
     }
     let verb = if dry_run { "Would undo" } else { "Undid" };
@@ -79,6 +81,8 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
     if report.is_empty() {
         anstream::println!("  (nothing needed to change)");
     }
+    warn_not_restored(&report.not_restored);
+    op.iter().for_each(warn_lost);
     if !dry_run {
         if matches!(target.kind.as_str(), "commit" | "amend") && !repo.staged_changes()?.is_empty() {
             ui::hint(
@@ -94,7 +98,7 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
 pub fn redo(ctx: &Ctx, force: bool) -> Result<()> {
     let repo = ctx.repo()?;
     let log = OpLog::open(&repo)?;
-    let (target, _, report) = log.redo(force, &ctx.argv)?;
+    let (target, op, report) = log.redo(force, &ctx.argv)?;
     anstream::println!("Redid {} {}", target.kind, describe(&target));
     for line in report_lines(&report) {
         anstream::println!("  {line}");
@@ -102,6 +106,8 @@ pub fn redo(ctx: &Ctx, force: bool) -> Result<()> {
     if report.is_empty() {
         anstream::println!("  (nothing needed to change)");
     }
+    warn_not_restored(&report.not_restored);
+    warn_lost(&op);
     Ok(())
 }
 
@@ -203,6 +209,12 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
             if !o.before.skipped.is_empty() {
                 anstream::println!("Skipped (too large to snapshot): {}", o.before.skipped.join(", "));
             }
+            if !o.before.excluded.is_empty() {
+                anstream::println!("Skipped (veyra.checkpointExclude): {}", o.before.excluded.join(", "));
+            }
+            if !o.before.lost.is_empty() {
+                anstream::println!("Lost (overwritten without a copy): {}", o.before.lost.join(", "));
+            }
         }
         OpCommand::Restore { id, before } => {
             ctx.confirm_destructive("op restore")?;
@@ -215,6 +227,7 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
             for line in report_lines(&report) {
                 anstream::println!("  {line}");
             }
+            warn_not_restored(&report.not_restored);
             ui::hint("`veyra undo` reverts this restore");
         }
         OpCommand::Prune { older_than } => prune(&log, &older_than)?,
@@ -324,8 +337,10 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
             ctx.confirm_destructive("checkpoint restore")?;
             let op = log.find(&id)?;
             let use_before = before || op.kind != "checkpoint";
-            let (target, _, changed) = log.restore_checkpoint(&id, &spec, use_before, &ctx.argv)?;
-            if changed.is_empty() {
+            let (target, _, changed, not_saved) = log.restore_checkpoint(&id, &spec, use_before, &ctx.argv)?;
+            if changed.is_empty() && !not_saved.is_empty() {
+                anstream::println!("Nothing to restore from checkpoint {}.", target.short_id());
+            } else if changed.is_empty() {
                 anstream::println!("Nothing to restore: those files already match checkpoint {}.", target.short_id());
             } else {
                 anstream::println!(
@@ -338,6 +353,7 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
                 }
                 ui::hint("the files you had before were checkpointed too; `veyra undo` swaps back");
             }
+            warn_not_restored(&not_saved);
         }
         CheckpointCommand::Enable => {
             let path = repo.config_path(veyra_core::config::Scope::Local)?;

@@ -9,7 +9,7 @@ use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::magic::is_certainly_magic;
 use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards};
-use veyra_core::{FlatTree, ObjectId, PathChange, Repo, flat};
+use veyra_core::{BString, FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
 use crate::cli::{DiffArgs, LogArgs};
@@ -239,8 +239,15 @@ fn print_diffs(repo: &Repo, diffs: &[FileDiff], stat: bool, name_only: bool, nam
 
 /// Diffstat entries for `diffs`; binary files carry their blob sizes.
 fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
-    let size = |e: Option<veyra_core::FlatEntry>| -> u64 {
-        e.and_then(|e| repo.read_blob(e.id).ok()).map_or(0, |b| b.len() as u64)
+    let size = |e: Option<veyra_core::FlatEntry>, path: &BString| -> u64 {
+        match e {
+            Some(e) if repo.git().has_object(e.id) || repo.is_partial() => {
+                repo.read_blob(e.id).map_or(0, |b| b.len() as u64)
+            }
+            // A very large file, see `worktree_flat`.
+            Some(_) => repo.read_worktree_as_git(path.as_ref()).ok().flatten().map_or(0, |b| b.len() as u64),
+            None => 0,
+        }
     };
     diffs
         .iter()
@@ -248,7 +255,7 @@ fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
             path: d.path.to_string(),
             added: d.added,
             removed: d.removed,
-            binary: d.binary.then(|| (size(d.old), size(d.new))),
+            binary: d.binary.then(|| (size(d.old, &d.path), size(d.new, &d.path))),
             unmerged: d.unmerged,
         })
         .collect()
@@ -285,11 +292,15 @@ fn commit_stat(repo: &Repo, c: &CommitInfo, paths: Option<&Pathspec>) -> Result<
     Ok(Some(stat_files(repo, &diffs)))
 }
 
-/// Worktree state restricted to paths tracked in `tracked_in` (git diff ignores untracked files).
-fn worktree_flat(repo: &Repo, tracked_in: &[&FlatTree]) -> Result<FlatTree> {
+/// Worktree state restricted to paths tracked in `tracked_in` (git diff ignores untracked files). The contents of very
+/// large files aren't saved for this: those are added to `on_disk`.
+fn worktree_flat(repo: &Repo, tracked_in: &[&FlatTree], on_disk: &mut BTreeSet<BString>) -> Result<FlatTree> {
     let snap = repo.snapshot(&SnapshotOptions { marked_files: false, ..Default::default() })?;
     let tracked: BTreeSet<_> = tracked_in.iter().flat_map(|t| t.keys()).collect();
-    Ok(snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect())
+    let mut flat: FlatTree = snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect();
+    on_disk.extend(snap.skipped.into_iter().filter(|p| tracked.contains(p)));
+    flat.extend(repo.entries_on_disk(on_disk.iter(), false)?);
+    Ok(flat)
 }
 
 pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
@@ -302,6 +313,7 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
     }
     maybe_auto_checkpoint(ctx, &repo);
     let spec = pathspec(ctx, &repo, &args.paths)?;
+    let mut on_disk = BTreeSet::new();
     let (old, new) = match (args.staged, args.revisions.as_slice()) {
         (true, []) => {
             let head = repo.flat_head()?;
@@ -315,7 +327,7 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
         }
         (false, []) => {
             let index = repo.flat_index()?;
-            let wt = worktree_flat(&repo, &[&index])?;
+            let wt = worktree_flat(&repo, &[&index], &mut on_disk)?;
             (index, wt)
         }
         (false, [rev]) => {
@@ -327,7 +339,7 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
             } else {
                 let base = repo.flat_from_tree(repo.rev_parse_tree(rev)?)?;
                 let index = repo.flat_index()?;
-                let wt = worktree_flat(&repo, &[&base, &index])?;
+                let wt = worktree_flat(&repo, &[&base, &index], &mut on_disk)?;
                 (base, wt)
             }
         }
@@ -338,10 +350,15 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
     };
     let changes: Vec<PathChange> =
         flat::diff(&old, &new).into_iter().filter(|c| spec.matches(c.path.as_ref())).collect();
+    let (large, changes): (Vec<_>, Vec<_>) = changes.into_iter().partition(|c| on_disk.contains(&c.path));
     if args.semantic {
         return print_semantic(ctx, &repo.semantic_diff_changes(&changes)?);
     }
     let mut diffs = repo.diff_changes(&changes, NewSide::Objects, args.context)?;
+    if !large.is_empty() {
+        diffs.extend(repo.diff_changes(&large, NewSide::Worktree, args.context)?);
+        diffs.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     if args.staged {
         // Files in conflict are named, like in Git, whatever the index is compared with.
         let conflicts = repo.index_conflicts()?;

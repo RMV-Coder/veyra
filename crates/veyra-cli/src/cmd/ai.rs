@@ -622,6 +622,7 @@ pub(crate) fn resolve(ctx: &Ctx, only: &[String], dry_run: bool) -> Result<()> {
         if accepted {
             // Journaled (with a snapshot of the conflicted file), so `veyra undo` brings it back.
             super::journal(ctx, &repo, "resolve", true, || {
+                repo.before_writing_file(&path.as_str().into())?;
                 std::fs::write(&file, &r.resolved)?;
                 repo.add(&veyra_core::worktree::Pathspec::literal([&path.as_str().into()]), false)?;
                 Ok(((), format!("resolve {path} (AI-assisted, {} confidence)", r.confidence)))

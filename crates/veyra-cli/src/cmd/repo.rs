@@ -212,7 +212,8 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
         .collect();
     if !unstaged.is_empty() {
         anstream::println!(
-            "\nChanges not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard — recoverable with `veyra undo`)"
+            "\nChanges not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard{})",
+            super::recoverable(&repo, unstaged.iter().map(|(_, p)| *p))
         );
         let mut sorted = unstaged;
         sorted.sort_by(|a, b| a.1.cmp(b.1));
@@ -334,10 +335,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     let what = if touches_worktree { "restore" } else { "unstage" };
     let changed = journal(ctx, &repo, what, touches_worktree, || {
         let changed = match (args.staged, touches_worktree) {
-            (true, true) => {
-                let options = veyra_ops::Settings::from_repo(&repo).snapshot;
-                repo.restore_index_and_worktree(&spec, source_tree, &options)?
-            }
+            (true, true) => repo.restore_index_and_worktree(&spec, source_tree)?,
             (true, false) => repo.restore_staged(&spec, source_tree, false)?,
             (false, _) => repo.restore_worktree(&spec, source_tree)?,
         };
@@ -366,7 +364,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
             anstream::println!("{} {p}", if touches_worktree { "restored" } else { "unstaged" });
         }
         if touches_worktree {
-            ui::hint("the previous contents were checkpointed; `veyra undo` brings them back");
+            super::undo_hint("the previous contents were checkpointed; `veyra undo` brings them back");
         }
     }
     Ok(())
@@ -384,10 +382,9 @@ pub fn checkout_paths(ctx: &Ctx, commit: &str, paths: &[String], force: bool) ->
     let repo = ctx.repo()?;
     let spec = pathspec(ctx, &repo, paths)?;
     let tree = repo.rev_parse_tree(commit)?;
-    let options = veyra_ops::Settings::from_repo(&repo).snapshot;
     ctx.confirm_destructive("checkout")?;
     let changed = journal(ctx, &repo, "restore", true, || {
-        let changed = repo.checkout_paths(&spec, tree, &options, force)?;
+        let changed = repo.checkout_paths(&spec, tree, force)?;
         let summary = format!("restore {} from {commit}", plural(changed.len(), "path"));
         Ok((changed, summary))
     })?;
@@ -398,7 +395,7 @@ pub fn checkout_paths(ctx: &Ctx, commit: &str, paths: &[String], force: bool) ->
     for p in &changed {
         anstream::println!("restored {p}");
     }
-    ui::hint("the previous contents were checkpointed; `veyra undo` brings them back");
+    super::undo_hint("the previous contents were checkpointed; `veyra undo` brings them back");
     Ok(())
 }
 
@@ -535,7 +532,8 @@ fn commit_dry_run(ctx: &Ctx, args: &CommitArgs) -> Result<()> {
     }
     if !unstaged.is_empty() {
         anstream::println!(
-            "Changes not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard — recoverable with `veyra undo`)"
+            "Changes not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard{})",
+            super::recoverable(&repo, unstaged.iter().map(|(_, p)| *p))
         );
         for (what, p) in &unstaged {
             anstream::println!("\t{}", ui::red(&format!("{what:<12}{p}")));
@@ -733,7 +731,8 @@ pub fn clean(ctx: &Ctx, force: bool, dry_run: bool, dirs: bool, paths: Vec<Strin
     let repo = ctx.repo()?;
     if !force && !dry_run && repo.config_bool("clean.requireForce").unwrap_or(true) {
         bail!(
-            "refusing to clean without -f or -n (clean.requireForce)\n  hint: `veyra clean -n` shows what would go; removed files are checkpointed, so `veyra undo` restores them"
+            "refusing to clean without -f or -n (clean.requireForce)\n  hint: `veyra clean -n` shows what would go; removed files are checkpointed, so `veyra undo` restores them \
+             (except those that veyra.checkpointExclude leaves out)"
         );
     }
     let spec = pathspec_from_here(ctx, &repo, &paths)?;
@@ -751,7 +750,7 @@ pub fn clean(ctx: &Ctx, force: bool, dry_run: bool, dirs: bool, paths: Vec<Strin
         anstream::println!("{} {p}", if dry_run { "Would remove" } else { "Removing" });
     }
     if !dry_run && !removed.is_empty() {
-        ui::hint("the files were checkpointed first; `veyra undo` brings them back");
+        super::undo_hint("the files were checkpointed first; `veyra undo` brings them back");
     }
     Ok(())
 }

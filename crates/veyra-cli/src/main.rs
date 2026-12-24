@@ -32,7 +32,8 @@ impl Ctx {
     pub fn confirm_destructive(&self, what: &str) -> Result<()> {
         if self.agent && !self.yes {
             bail!(
-                "agent mode (VEYRA_AGENT=1): `{what}` can discard work; re-run with --yes to confirm\n  (it would be checkpointed first, so `veyra undo` could still recover it)"
+                "agent mode (VEYRA_AGENT=1): `{what}` can discard work; re-run with --yes to confirm\n  (it would be checkpointed first, so `veyra undo` could still recover it, except in files that \
+                 veyra.checkpointExclude leaves out)"
             );
         }
         Ok(())

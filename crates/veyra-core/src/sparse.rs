@@ -15,6 +15,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use serde::Deserialize;
 
 use crate::Repo;
+use crate::flat::FlatEntry;
 use crate::worktree::AttributeSource;
 
 /// The selected cone directories (slash-separated, no leading or trailing slash), or — in
@@ -311,6 +312,7 @@ impl Repo {
                 dirty.iter().take(5).map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
             );
         }
+        self.refuse_to_lose(self.sparse_changes(Some(&sparse))?.iter().map(|(p, _)| p))?;
         let file = self.sparse_file();
         std::fs::create_dir_all(file.parent().expect("has parent"))?;
         std::fs::write(&file, sparse.to_patterns())?;
@@ -326,28 +328,35 @@ impl Repo {
 
     /// Turn sparse checkout off and materialize every file. Returns files written.
     pub fn sparse_disable(&self) -> Result<usize> {
+        self.refuse_to_lose(self.sparse_changes(None)?.iter().map(|(p, _)| p))?;
         let config = self.config_path(crate::config::Scope::Local)?;
         crate::config::set_in_file(&config, "core.sparseCheckout", "false")?;
         Ok(self.reapply_sparse(None)?.0)
     }
 
-    /// Make the index flags and the worktree agree with `sparse`.
-    fn reapply_sparse(&self, sparse: Option<&Sparse>) -> Result<(usize, usize)> {
+    /// The files to write and to delete so that the worktree agrees with `sparse`.
+    fn sparse_changes(&self, sparse: Option<&Sparse>) -> Result<Vec<(BString, Option<FlatEntry>)>> {
         let index = self.flat_index()?;
         let workdir = self.workdir()?.to_owned();
         let mut writes = Vec::new();
-        let mut removed = 0;
         for (path, entry) in &index {
             let on_disk = workdir.join(crate::repo::fs_path(path.as_ref())?).symlink_metadata().is_ok();
             let wanted = sparse.is_none_or(|s| s.includes(path.as_ref()));
             if wanted && !on_disk {
                 writes.push((path.clone(), Some(*entry)));
             } else if !wanted && on_disk {
-                removed += 1;
                 writes.push((path.clone(), None));
             }
         }
+        Ok(writes)
+    }
+
+    /// Make the index flags and the worktree agree with `sparse`.
+    fn reapply_sparse(&self, sparse: Option<&Sparse>) -> Result<(usize, usize)> {
+        let index = self.flat_index()?;
+        let writes = self.sparse_changes(sparse)?;
         let written = writes.iter().filter(|(_, e)| e.is_some()).count();
+        let removed = writes.len() - written;
         // Deletions of excluded paths must happen even though write_worktree skips excluded writes.
         let stats = self.write_worktree_with(&writes, AttributeSource::Target(&index), None)?;
         // Only the sparse checkout decides now which files aren't in the worktree, as in Git.

@@ -11,6 +11,7 @@ use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{ObjectId, Repo};
 
+use crate::complete::complete;
 use crate::view::{self, Captured, View, parse_id};
 
 /// The ref that keeps the main worktree's journal objects alive through `git gc`
@@ -200,8 +201,12 @@ impl<'r> OpLog<'r> {
         let lock = self.lock()?;
         let before = view::capture(self.repo, Some(&self.settings.snapshot))?;
         self.record_external_changes(&before)?;
+        if let Some(files) = &before.worktree_flat {
+            self.repo.start_saving(files.clone(), before.unsaved.clone(), self.settings.snapshot.clone());
+        }
         Ok(Transaction {
             log: self,
+            _saving: Saving(self.repo),
             _lock: lock,
             kind: kind.to_owned(),
             command: command.to_owned(),
@@ -222,12 +227,8 @@ impl<'r> OpLog<'r> {
         }
         // Worktree effects of external commands can't be told apart from the user's own
         // edits, so the external op carries no worktree snapshots (see apply.rs).
-        let mut before = last.after.clone();
-        before.worktree = None;
-        before.skipped.clear();
-        let mut after = current.view.clone();
-        after.worktree = None;
-        after.skipped.clear();
+        let before = last.after.clone().without_worktree();
+        let after = current.view.clone().without_worktree();
         let summary = describe_external(&before, &after);
         let op = Operation {
             id: new_op_id(),
@@ -514,9 +515,19 @@ pub fn new_op_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Until this is dropped, the repository saves files that get overwritten and that the checkpoint lacks.
+struct Saving<'r>(&'r Repo);
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        self.0.finish_saving();
+    }
+}
+
 /// An operation in progress. Dropping it without [`Transaction::commit`] records nothing.
 pub struct Transaction<'l, 'r> {
     log: &'l OpLog<'r>,
+    _saving: Saving<'r>,
     _lock: Lock,
     kind: String,
     command: String,
@@ -529,6 +540,15 @@ impl Transaction<'_, '_> {
     /// Mark this transaction as undoing/redoing `op_id`.
     pub fn set_target(&mut self, op_id: &str) {
         self.target = Some(op_id.to_owned());
+    }
+
+    pub(crate) fn repo(&self) -> &Repo {
+        self.log.repo
+    }
+
+    /// Did the command write to the worktree so far?
+    pub fn has_written_files(&self) -> bool {
+        self.log.repo.has_written_files()
     }
 
     /// Declare that the command changed worktree files after all.
@@ -544,14 +564,19 @@ impl Transaction<'_, '_> {
         self.record(summary, after)
     }
 
-    pub fn commit(self, summary: &str) -> Result<Operation> {
+    pub fn commit(mut self, summary: &str) -> Result<Operation> {
         let repo = self.log.repo;
-        let after = if self.touches_worktree {
-            view::capture(repo, Some(&self.log.settings.snapshot))?.view
+        let overwritten = repo.finish_saving();
+        let after = if self.touches_worktree || !overwritten.paths.is_empty() {
+            let options = &self.log.settings.snapshot;
+            let mut after = view::capture(repo, Some(options))?;
+            complete(repo, options, &overwritten, &mut self.before, &mut after)?;
+            after.view
         } else {
             let mut v = view::capture(repo, None)?.view;
             v.worktree = self.before.view.worktree.clone();
             v.skipped = self.before.view.skipped.clone();
+            v.excluded = self.before.view.excluded.clone();
             v
         };
         self.record(summary, after)

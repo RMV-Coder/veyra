@@ -145,8 +145,32 @@ pub fn path_is_within(path: &BStr, prefix: &BStr) -> bool {
     path == prefix || (path.starts_with(prefix.as_bytes()) && path.get(prefix.len()) == Some(&b'/'))
 }
 
+/// Fail if one of the files `written` has the name of a directory in `index`, or the other way round. An index like that
+/// can't be made into a tree.
+pub(crate) fn refuse_file_and_directory<'a>(
+    index: &FlatTree,
+    written: impl Iterator<Item = &'a BString>,
+) -> Result<()> {
+    for path in written {
+        let mut prefix = path.clone();
+        prefix.push(b'/');
+        let below = index.range(prefix.clone()..).next().map(|(p, _)| p).filter(|p| p.starts_with(&prefix));
+        let pair = match below {
+            Some(below) => Some((path.clone(), below)),
+            None => ancestors(path).find(|a| index.contains_key(a)).map(|above| (above, path)),
+        };
+        if let Some((file, below)) = pair {
+            anyhow::bail!(
+                "'{file}' is a file in the index, and '{below}' needs a directory there, so nothing was changed\n  \
+                 hint: commit or unstage your change first"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// All proper ancestors of a slash-separated path, nearest first: `a/b/c` → `a/b`, `a`.
-pub(crate) fn ancestors(path: &BString) -> impl Iterator<Item = BString> + '_ {
+pub fn ancestors(path: &BString) -> impl Iterator<Item = BString> + '_ {
     let bytes = path.as_bytes();
     bytes.iter().enumerate().rev().filter(|(_, b)| **b == b'/').map(move |(i, _)| BString::from(&bytes[..i]))
 }

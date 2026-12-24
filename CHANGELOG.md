@@ -3,6 +3,34 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.35
+
+- **Fixed: ignored, excluded and very large files could be lost for good.** The checkpoint before a command doesn't have
+  ignored files, those that match `veyra.checkpointExclude` and those over `veyra.checkpointMaxFileSize`. Commands
+  overwrote and deleted them all the same and said that `veyra undo` brings them back. Then `undo` said that there is
+  nothing to undo, or, for example after `switch` or `restore --source=<commit>` had overwritten an ignored file, deleted
+  the file, so that neither version was left.
+- An ignored or very large file that a command is about to overwrite or delete is now saved first, and `undo` and `redo`
+  restore it. This goes for every command that changes files: `restore`, `discard`, `checkout`, `switch`, `reset --hard`,
+  `merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `stash`, `clean`, `rm`, `mv`, `apply`, `am`,
+  `checkpoint restore`, `op restore`, `undo` and `redo`. Only that file is saved, so commands don't read other ignored
+  files. The copy is only in the local repository, where checkpoints are, and no Veyra command sends it. See
+  [COMMANDS.md](docs/COMMANDS.md#what-undo-can-restore) for how to get rid of it.
+- Files that match `veyra.checkpointExclude` still are never saved, and neither are those over 512 MiB. A command that is
+  there to discard changes (`restore`, `discard`, `checkout -- <paths>`, `reset --hard`, `merge --abort`, `clean -f`, or
+  with `--force`) goes ahead, names the files that `undo` can't restore, and doesn't promise more. Any other command
+  refuses before it changes anything. `undo` and `redo` leave such files alone or refuse, and name them.
+- **Fixed: changes of tracked files over `veyra.checkpointMaxFileSize` (20 MiB) were ignored.** `restore` said that there
+  is nothing to restore, `stash` that there is nothing to save, and `reset --hard`, `checkout -- <paths>` and
+  `switch --force` reported success and left the changes in the file. `diff` didn't show such a change.
+- **Fixed:** `undo` deleted a file, or refused, because a command had made it visible to checkpoints or hid it from them,
+  for example by changing `.gitignore`.
+- **Fixed:** a command that stopped with an error after it had changed files left no trace in the journal, so `undo`
+  couldn't undo that. Commands also check whether they can write all files before they write the first: `switch` stopped
+  halfway if a directory with ignored files was where a file had to go, and `switch`, `merge`, `restore --staged` and
+  `apply --index` left an index that no command could read if a file was staged where a directory had to go. `mv --force`
+  no longer replaces a file by a directory, as in Git.
+
 ## 1.3.34
 
 - **Paths can be left out, and Git's other pathspec magic works.** `veyra add . ':!secret.txt'` adds everything but that

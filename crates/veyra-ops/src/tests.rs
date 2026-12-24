@@ -210,9 +210,52 @@ fn checkpoints_recover_deleted_untracked_files() {
     );
 
     std::fs::remove_file(fx.root().join("notes/draft.md")).unwrap();
-    let (_, _, changed) = log.restore_checkpoint(&cp.id, &Pathspec::all(), false, "veyra checkpoint restore").unwrap();
+    let (_, _, changed, _) =
+        log.restore_checkpoint(&cp.id, &Pathspec::all(), false, "veyra checkpoint restore").unwrap();
     assert_eq!(changed, vec!["notes/draft.md".to_owned()]);
     assert_eq!(fx.read("notes/draft.md").as_deref(), Some("four hours of work\n"));
+}
+
+#[test]
+fn a_file_that_snapshots_lack_is_added_when_it_is_overwritten() {
+    let fx = Fixture::new();
+    fx.write(".gitignore", "ignored\nother\n");
+    fx.commit_all("one");
+    fx.write("ignored", "mine");
+    fx.write("other", "mine, too");
+    let log = fx.log();
+    let tx = log.begin("test", "test", true).unwrap();
+    assert!(!tx.has_written_files());
+    fx.repo.before_writing_file(&"ignored".into()).unwrap();
+    fx.write("ignored", "theirs");
+    let op = tx.commit("test").unwrap();
+    let files = |view: &crate::View| -> Vec<String> {
+        let tree = fx.repo.flat_from_tree(view.worktree_id().unwrap()).unwrap();
+        tree.keys().map(|p| p.to_string()).collect()
+    };
+    // Only that file, not every ignored one.
+    assert_eq!(files(&op.before), [".gitignore", "ignored"]);
+    assert_eq!(files(&op.after), [".gitignore", "ignored"]);
+    assert_ne!(op.before.worktree, op.after.worktree);
+    log.undo(None, false, false, "undo").unwrap();
+    assert_eq!(fx.read("ignored").as_deref(), Some("mine"));
+    log.redo(false, "redo").unwrap();
+    assert_eq!(fx.read("ignored").as_deref(), Some("theirs"));
+
+    // The user made another version since.
+    fx.write("ignored", "mine again");
+    let err = log.undo(None, false, false, "undo").unwrap_err();
+    assert!(err.downcast_ref::<ApplyConflict>().is_some_and(|c| c.lost.is_empty()), "{err}");
+    assert_eq!(fx.read("ignored").as_deref(), Some("mine again"));
+}
+
+#[test]
+fn views_of_older_versions_can_be_read() {
+    let old = r#"{"head":{"symbolic":"refs/heads/main"},"refs":{},"index_tree":""}"#;
+    let view: crate::View = serde_json::from_str(old).unwrap();
+    assert!(view.excluded.is_empty() && view.lost.is_empty());
+    let new = serde_json::to_string(&view).unwrap();
+    assert!(!new.contains("excluded") && !new.contains("lost"), "{new}");
 }
 
 #[test]

@@ -6677,14 +6677,14 @@ impl Env {
         env
     }
 
-    /// [`Self::steps`], of which the last may fail, like a merge with conflicts.
+    /// [`Self::steps`], in which `merge clash`, and a merge in the last step, stop with conflicts.
     fn try_steps(&self, steps: &[&str]) {
-        let Some((last, steps)) = steps.split_last() else { return };
-        self.steps(steps);
-        if last.starts_with("merge ") {
-            assert!(!git_cmd(self, &last.split(' ').collect::<Vec<_>>()).output().unwrap().status.success());
-        } else {
-            self.steps(&[last]);
+        for (i, step) in steps.iter().enumerate() {
+            if *step == "merge clash" || (i + 1 == steps.len() && step.starts_with("merge ")) {
+                assert!(!git_cmd(self, &step.split(' ').collect::<Vec<_>>()).output().unwrap().status.success());
+            } else {
+                self.steps(&[step]);
+            }
         }
     }
 }
@@ -8450,9 +8450,18 @@ fn restore_of_index_and_files_loses_nothing() {
         let file = if before.contains(&"add q") { "q" } else { "same" };
         env.write(file, &large);
         let state = env.marked_state();
+        let command: Vec<&str> = command.split(' ').collect();
+        if !config.contains("Exclude") {
+            // It is saved.
+            env.ok(&command);
+            assert_ne!(env.read(file).as_deref(), Some(large.as_str()));
+            env.ok(&["undo"]);
+            assert_eq!(env.marked_state(), state, "{config}, {command:?}");
+            continue;
+        }
         let stderr = predicate::str::contains("veyra undo").and(predicate::str::contains(format!("    {file}\n")));
-        env.veyra(&command.split(' ').collect::<Vec<_>>()).assert().code(1).stderr(stderr);
-        assert_eq!(env.marked_state(), state, "{config}, {command}");
+        env.veyra(&command).assert().code(1).stderr(stderr);
+        assert_eq!(env.marked_state(), state, "{config}, {command:?}");
         // Other files can be restored.
         env.ok(&["restore", "-S", "-W", "f"]);
         assert_eq!(env.read("f").as_deref(), Some("two\n"));
@@ -9029,4 +9038,606 @@ fn restore_quietly() {
     quiet(&["restore", "-qSW", "."]);
     assert_eq!(env.git(&["status", "--porcelain"]), "");
     env.veyra(&["restore", "-q", "nowhere"]).assert().code(1).stderr(predicate::str::contains("nowhere"));
+}
+
+/// The repository in which files are overwritten that the checkpoint at the start of a command doesn't have. `main` is
+/// at `new`, where `d/old` is gone that `old` (branch `o`) has, and `a`, `b` and `d/x` differ. `brings` adds `d/old`
+/// to `new`, `clash` does and also changes `b`, and `later` is `new` with another commit.
+fn overwriting_env() -> Env {
+    let env = Env::new();
+    // The repository gets copied (see `with_branches`).
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.git(&["config", "gc.auto", "0"]);
+    env.steps(&["a=old", "b=old", "d/x=old", "d/old=old", "add .", "commit -qm old", "tag old", "branch o"]);
+    env.steps(&["a=new", "b=new", "d/x=new", "rm -q d/old", "d/y=new", "add .", "commit -qm new", "tag new"]);
+    env.steps(&["switch -qc brings", "d/old=theirs", "add d/old", "commit -qm brings"]);
+    env.steps(&["switch -qc clash main", "d/old=theirs", "b=clash", "add .", "commit -qm clash"]);
+    env.steps(&["switch -qc later main", "b=later", "commit -qam later", "switch -q main"]);
+    env.git(&["remote", "add", "here", "."]);
+    env.write(".git/adds.patch", "--- /dev/null\n+++ b/d/old/in\n@@ -0,0 +1 @@\n+patched\n");
+    env.write(".git/edits.patch", "--- a/d/old\n+++ b/d/old\n@@ -1 +1,2 @@\n mine\n+patched\n");
+    env
+}
+
+impl Env {
+    /// Where HEAD is and what [`Self::marked_state`] says.
+    fn whole_state(&self) -> String {
+        let refs = self.git(&["for-each-ref", "--exclude=refs/veyra", "--exclude=refs/remotes"]);
+        let stopped = ["MERGE_HEAD", "CHERRY_PICK_HEAD"].map(|f| self.repo.join(".git").join(f).exists());
+        let head = std::fs::read_to_string(self.repo.join(".git/HEAD")).unwrap();
+        format!("{head}{refs}{stopped:?}\n{}", self.marked_state())
+    }
+
+    /// The last operation is taken back and done again, and both times everything is as it was. `None` if so.
+    fn undo_and_redo_fail(&self, before: &str, case: &str) -> Option<String> {
+        let after = self.whole_state();
+        for (command, expected) in [("undo", before), ("redo", &after), ("undo", before)] {
+            let out = self.veyra(&[command]).output().unwrap();
+            let state = self.whole_state();
+            if !out.status.success() || state != expected {
+                let said = String::from_utf8_lossy(&out.stderr);
+                return Some(format!("{case}: after {command}:\n{state}\nexpected:\n{expected}\n{said}"));
+            }
+        }
+        None
+    }
+}
+
+/// What happens to a file that a command overwrites or deletes and that the usual checkpoint lacks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// It is saved: `undo` and `redo` work.
+    Saved,
+    /// The command says that it can't be brought back. (`undo` never leaves nothing at all.)
+    Named,
+    /// Nothing is changed, and the file is named.
+    Refused,
+}
+
+impl Env {
+    /// Is `then` not what happens to the file `path`? The answer says what does.
+    fn overwriting_differs(&self, before: &[&str], command: &str, path: &str, then: Then) -> Option<String> {
+        let env = self.copy();
+        env.write(".git/info/exclude", if path.starts_with("d/") { "/d/old\n" } else { "" });
+        env.try_steps(before);
+        let start = env.whole_state();
+        let mine = env.read(path);
+        let out = env.veyra(&command.split(' ').collect::<Vec<_>>()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let case = format!("{before:?}, {command}: {then:?} ({said})");
+        let promises = said.contains("brings them back") || said.contains("brings it back");
+        // In the list of files that it is about, so not just anywhere.
+        let named = said.lines().any(|line| line.trim() == path);
+        if then == Then::Refused {
+            let state = env.whole_state();
+            if out.status.success() || state != start || !named || promises {
+                return Some(format!("{case}\n{state}\nbefore:\n{start}"));
+            }
+            return None;
+        }
+        let stopped_with_conflicts = !env.git(&["ls-files", "-u"]).is_empty();
+        if !out.status.success() && !stopped_with_conflicts {
+            return Some(format!("{case}: {:?}", out.status));
+        }
+        let now = env.read(path);
+        if now == mine {
+            return Some(format!("{case}: {path} is still there"));
+        }
+        if then == Then::Saved {
+            return if named { Some(case) } else { env.undo_and_redo_fail(&start, &case) };
+        }
+        if !named || promises {
+            return Some(case);
+        }
+        // If the command did nothing but that, there is nothing to undo.
+        let undone = env.veyra(&["undo"]).output().unwrap();
+        let said = String::from_utf8_lossy(&undone.stderr);
+        let nothing = said.contains("nothing to undo");
+        if !undone.status.success() && !nothing {
+            return Some(format!("{case}: undo: {said}"));
+        }
+        if now.is_some() && env.read(path).is_none() {
+            return Some(format!("{case}: undo deleted {path}"));
+        }
+        (!nothing && !said.contains(path)).then(|| format!("{case}: undo doesn't name {path}: {said}"))
+    }
+}
+
+/// If the index would have a file and a directory of the same name, commands refuse before they change anything.
+#[test]
+fn a_staged_file_in_the_place_of_a_directory_stops_commands_first() {
+    require_git!();
+    let template = overwriting_env();
+    template.steps(&["rm -q -r d", "commit -qm none", "d=mine", "add d"]);
+    template.write(".git/new.patch", "--- /dev/null\n+++ b/d/new\n@@ -0,0 +1 @@\n+new\n");
+    for command in [
+        "switch o",
+        "switch --force o",
+        "checkout --force o",
+        "merge brings",
+        "restore --source=old -S -W d/x",
+        "restore --source=old -S d/x",
+        "apply --index .git/new.patch",
+        "apply --cached .git/new.patch",
+    ] {
+        let env = template.copy();
+        let before = env.whole_state();
+        env.veyra(&command.split(' ').collect::<Vec<_>>())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("needs a directory there").or(predicate::str::contains("    d")));
+        assert_eq!(env.whole_state(), before, "{command}");
+        env.ok(&["status"]);
+    }
+}
+
+/// A moved file isn't lost, so `undo` moves it back with the changes that are in it, or doesn't.
+#[test]
+fn undo_of_a_move_keeps_changes_of_excluded_files() {
+    require_git!();
+    let template = overwriting_env();
+    for command in ["mv a z", "mv d e", "mv --force a b"] {
+        let env = template.copy();
+        env.steps(&["config --add veyra.checkpointExclude a", "config --add veyra.checkpointExclude d/x"]);
+        env.steps(&["a=mine", "d/x=mine, too"]);
+        let before = env.whole_state();
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        assert_eq!(env.undo_and_redo_fail(&before, command), None);
+    }
+    // A file isn't replaced by a directory.
+    for config in ["user.x y", "veyra.checkpointExclude u"] {
+        let env = template.copy();
+        env.steps(&[&format!("config {config}"), "u=mine"]);
+        let before = env.whole_state();
+        env.veyra(&["mv", "--force", "d", "u"]).assert().code(1).stderr(predicate::str::contains("'u'"));
+        assert_eq!(env.whole_state(), before);
+        assert!(!git_cmd(&env, &["mv", "-f", "d", "u"]).output().unwrap().status.success());
+    }
+    // Nothing has what is in the file but the file itself.
+    let env = template.copy();
+    env.steps(&["config veyra.checkpointExclude [az]", "a=mine"]);
+    env.ok(&["mv", "a", "z"]);
+    let moved = env.whole_state();
+    let named = predicate::str::contains("changed again").and(predicate::str::contains("    z\n"));
+    env.veyra(&["undo"]).assert().code(1).stderr(named);
+    assert_eq!(env.whole_state(), moved);
+}
+
+/// `undo` and `redo` don't replace a file that the user made since by a directory.
+#[test]
+fn undo_and_redo_keep_files_where_a_directory_has_to_be() {
+    require_git!();
+    let template = overwriting_env();
+    for config in ["user.x y", "veyra.checkpointMaxFileSize 2", "veyra.checkpointExclude d"] {
+        let env = template.copy();
+        env.steps(&[&format!("config {config}")]);
+        env.ok(&["rm", "-r", "d"]);
+        env.steps(&["d=mine"]);
+        let before = env.whole_state();
+        env.veyra(&["undo"]).assert().code(1).stderr(predicate::str::contains("file d\n"));
+        assert_eq!(env.whole_state(), before, "{config}");
+        env.ok(&["undo", "--force"]);
+        assert_eq!(env.read("d/x").as_deref(), Some("new\n"));
+    }
+}
+
+/// A command that puts a file in the place of an ignored one overwrites it, as Git does. It is saved first, so that
+/// `undo` brings back exactly what was there. (That used to delete the file, so neither version was left.)
+#[test]
+fn ignored_files_that_are_overwritten_come_back() {
+    require_git!();
+    const MINE: &[&str] = &["d/old=mine"];
+    const LATER: &[&str] = &["switch -q later", "d/old=mine"];
+    let cases: &[(&[&str], &str)] = &[
+        (MINE, "restore --source=old d/old"),
+        (MINE, "restore --source=old d"),
+        (MINE, "restore --source=old ."),
+        (MINE, "restore --source=old --staged --worktree d/old"),
+        (MINE, "restore --source=old --staged --worktree ."),
+        (MINE, "checkout --force old -- d/old"),
+        (MINE, "switch o"),
+        (MINE, "switch --force o"),
+        (MINE, "switch --detach old"),
+        (MINE, "switch -c fresh old"),
+        (MINE, "checkout o"),
+        (MINE, "reset --hard old"),
+        (MINE, "reset --hard brings"),
+        (MINE, "merge brings"),
+        (MINE, "merge --no-ff brings"),
+        (LATER, "merge brings"),
+        (LATER, "merge clash"),
+        (LATER, "merge o brings"),
+        (MINE, "pull here brings"),
+        (LATER, "pull here brings"),
+        (LATER, "pull here clash"),
+        (MINE, "cherry-pick brings"),
+        (LATER, "cherry-pick clash"),
+        (MINE, "cherry-pick --no-commit brings"),
+        (MINE, "revert new"),
+        (LATER, "rebase brings"),
+        (LATER, "rebase clash"),
+        (
+            &[
+                "switch -q clash",
+                "switch -qc topic",
+                "reset -q --hard new",
+                "cherry-pick clash",
+                "d/x=1",
+                "commit -qam 1",
+                "switch -q later",
+                "d/old=mine",
+            ],
+            "rebase --onto topic new",
+        ),
+        (&["d/old=stashed", "add -f d/old", "stash -q", "d/old=mine"], "stash pop"),
+        (&["d/old=stashed", "add -f d/old", "stash -q", "d/old=mine"], "stash apply"),
+        (&["d/old=stashed", "add -f d/old", "b=x", "stash -q", "b=mine", "commit -qam b", "d/old=mine"], "stash apply"),
+        (MINE, "mv --force b d/old"),
+        (MINE, "apply .git/edits.patch"),
+        // In the place of a directory.
+        (MINE, "apply .git/adds.patch"),
+        // A file of the same content is still the user's.
+        (&["d/old=theirs"], "mv --force b d/old"),
+        (&["d/old=mine", "config veyra.checkpointMaxFileSize 2"], "switch o"),
+        (&["d/old=mine", "config veyra.checkpointMaxFileSize 2"], "reset --hard old"),
+    ];
+    let template = overwriting_env();
+    assert_all(cases, |(before, command)| template.overwriting_differs(before, command, "d/old", Then::Saved));
+
+    // The same content is nothing that needs to be saved, but `undo` must not delete it.
+    for command in
+        ["switch o", "merge o", "reset --hard old", "checkout old -- d/old", "restore --source=old -SW d/old"]
+    {
+        let env = template.copy();
+        env.write(".git/info/exclude", "/d/old\n");
+        env.steps(&["config veyra.checkpointExclude d/old", "d/old=old"]);
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        env.veyra(&["undo"]).output().unwrap();
+        assert_eq!(env.read("d/old").as_deref(), Some("old\n"), "{command}");
+    }
+}
+
+/// Files over `veyra.checkpointMaxFileSize` aren't in every checkpoint, but one that is about to be lost is saved.
+#[test]
+fn large_files_that_are_overwritten_come_back() {
+    require_git!();
+    const LIMIT: &str = "config veyra.checkpointMaxFileSize 10";
+    const EDITED: &[&str] = &[LIMIT, "a=mine, which is large"];
+    const STAGED: &[&str] = &[LIMIT, "a=staged, and this is large", "add a", "a=mine, which is large"];
+    const CONFLICT: &[&str] = &["config veyra.checkpointMaxFileSize 10", "switch -q later", "merge clash"];
+    let cases: &[(&[&str], &str, &str)] = &[
+        (EDITED, "restore a", "a"),
+        (EDITED, "restore .", "a"),
+        (EDITED, "discard a", "a"),
+        (EDITED, "checkout -- a", "a"),
+        (EDITED, "restore --source=old a", "a"),
+        (EDITED, "restore --staged --worktree a", "a"),
+        (EDITED, "restore --source=old --staged --worktree a", "a"),
+        (STAGED, "restore a", "a"),
+        (STAGED, "restore --staged --worktree a", "a"),
+        (EDITED, "checkout --force old -- a", "a"),
+        (EDITED, "switch --force o", "a"),
+        (EDITED, "switch --force later", "b"),
+        (EDITED, "reset --hard", "a"),
+        (EDITED, "reset --hard old", "a"),
+        (STAGED, "reset --hard", "a"),
+        (EDITED, "rm --force a", "a"),
+        (STAGED, "rm --force a", "a"),
+        (EDITED, "mv a z", "a"),
+        (EDITED, "mv --force b a", "a"),
+        (EDITED, "stash", "a"),
+        (STAGED, "stash", "a"),
+        (STAGED, "stash --keep-index", "a"),
+        (&[LIMIT, "u=mine, which is large"], "clean -f", "u"),
+        (&[LIMIT, "u=mine, which is large"], "stash -u", "u"),
+        (CONFLICT, "reset --hard", "b"),
+        (CONFLICT, "restore --source=old b", "b"),
+    ];
+    let template = overwriting_env();
+    assert_all(cases, |(before, command, path)| {
+        if *command == "switch --force later" {
+            // (`a` is the same there, so it is left alone, and `b` isn't large.)
+            return None;
+        }
+        template.overwriting_differs(before, command, path, Then::Saved)
+    });
+
+    // Git has nothing against overwriting them, and `status` shows what is left.
+    for command in ["restore a", "checkout -- a", "reset -q --hard", "stash -q", "switch -q --force o", "rm -qf a"] {
+        let after = [false, true].map(|veyra| {
+            let env = template.copy();
+            env.steps(STAGED);
+            let args: Vec<&str> = command.split(' ').filter(|arg| !veyra || !arg.starts_with("-q")).collect();
+            let args = if veyra && command.starts_with("rm") { vec!["rm", "-f", "a"] } else { args };
+            assert!(tool(&env, veyra, &args).output().unwrap().status.success(), "{command}");
+            (env.git(&["status", "--porcelain"]), exact_files(&env.repo))
+        });
+        assert_eq!(after[0], after[1], "{command}");
+    }
+}
+
+/// The default limit: a changed file over 20 MiB used to be taken for unchanged.
+#[test]
+fn changes_of_very_large_files_are_no_exception() {
+    require_git!();
+    let env = Env::new();
+    let content = |byte: u8| vec![byte; 21 * 1024 * 1024];
+    let file = env.repo.join("big");
+    let is = |byte: u8| std::fs::read(&file).unwrap() == content(byte);
+    std::fs::write(&file, content(b'1')).unwrap();
+    env.steps(&["f=f", "add .", "commit -qm 1"]);
+    std::fs::write(&file, content(b'2')).unwrap();
+    assert_eq!(env.ok(&["diff", "--name-only"]), "big\n");
+    for command in ["restore big", "reset --hard", "stash", "restore -SW big"] {
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        assert!(is(b'1'), "{command}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "{command}");
+        env.ok(&["undo"]);
+        assert!(is(b'2'), "{command}");
+    }
+    env.ok(&["stash"]);
+    env.ok(&["stash", "pop"]);
+    assert!(is(b'2'));
+    env.ok(&["commit", "-am", "2"]);
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+    env.ok(&["undo"]);
+    assert!(is(b'2'));
+}
+
+/// What matches `veyra.checkpointExclude` is never saved. A command that is there to discard changes does so, but names
+/// the files. Any other refuses before it changes anything.
+#[test]
+fn excluded_files_are_never_promised_to_come_back() {
+    require_git!();
+    use Then::*;
+    const EDITED: &[&str] = &["config veyra.checkpointExclude a", "a=mine"];
+    const BOTH: &[&str] = &["config veyra.checkpointExclude a", "a=mine", "b=other"];
+    const IGNORED: &[&str] = &["config veyra.checkpointExclude d/old", "d/old=mine"];
+    const LATER: &[&str] = &["config veyra.checkpointExclude d/*", "switch -q later", "d/old=mine"];
+    const STASHED: &[&str] =
+        &["d/old=stashed", "add -f d/old", "stash -q", "config veyra.checkpointExclude d/old", "d/old=mine"];
+    const CONFLICT: &[&str] = &["config veyra.checkpointExclude b", "switch -q later", "merge clash", "b=mine"];
+    let cases: &[(&[&str], &str, &str, Then)] = &[
+        (EDITED, "restore a", "a", Named),
+        (BOTH, "restore .", "a", Named),
+        (EDITED, "discard a", "a", Named),
+        (EDITED, "checkout -- a", "a", Named),
+        (EDITED, "restore --source=old a", "a", Named),
+        (EDITED, "restore -q a", "a", Named),
+        (EDITED, "restore --staged --worktree a", "a", Refused),
+        (EDITED, "restore --source=old --staged --worktree .", "a", Refused),
+        (EDITED, "checkout old -- a", "a", Refused),
+        (EDITED, "checkout --force old -- a", "a", Named),
+        (EDITED, "switch --force o", "a", Named),
+        (BOTH, "checkout --force o", "a", Named),
+        (EDITED, "reset --hard", "a", Named),
+        (BOTH, "reset --hard old", "a", Named),
+        (EDITED, "rm --force a", "a", Named),
+        (EDITED, "mv --force b a", "a", Named),
+        (&["config veyra.checkpointExclude u*", "u=mine", "v=other"], "clean -f", "u", Named),
+        (CONFLICT, "merge --abort", "b", Named),
+        (CONFLICT, "reset --hard", "b", Named),
+        // Stashed is not lost.
+        (EDITED, "stash", "a", Saved),
+        (&["config veyra.checkpointExclude u", "u=mine"], "stash -u", "u", Saved),
+        // Files that are ignored as well.
+        (IGNORED, "restore --source=old d/old", "d/old", Refused),
+        (IGNORED, "restore --source=old .", "d/old", Refused),
+        (IGNORED, "restore --source=old --staged --worktree d/old", "d/old", Refused),
+        (IGNORED, "checkout old -- d/old", "d/old", Refused),
+        (IGNORED, "checkout --force old -- d/old", "d/old", Named),
+        (IGNORED, "switch o", "d/old", Refused),
+        (IGNORED, "switch -c fresh old", "d/old", Refused),
+        (IGNORED, "switch --force o", "d/old", Named),
+        (IGNORED, "checkout o", "d/old", Refused),
+        (IGNORED, "checkout --force o", "d/old", Named),
+        (IGNORED, "reset --hard old", "d/old", Refused),
+        (IGNORED, "merge brings", "d/old", Refused),
+        (LATER, "merge brings", "d/old", Refused),
+        (LATER, "merge clash", "d/old", Refused),
+        (LATER, "merge o brings", "d/old", Refused),
+        (LATER, "cherry-pick clash", "d/old", Refused),
+        (IGNORED, "cherry-pick brings", "d/old", Refused),
+        (IGNORED, "revert new", "d/old", Refused),
+        (LATER, "rebase brings", "d/old", Refused),
+        (STASHED, "stash pop", "d/old", Refused),
+        (IGNORED, "mv --force b d/old", "d/old", Named),
+        (IGNORED, "apply .git/adds.patch", "d/old", Refused),
+        (IGNORED, "apply .git/edits.patch", "d/old", Named),
+    ];
+    let template = overwriting_env();
+    assert_all(cases, |(before, command, path, then)| template.overwriting_differs(before, command, path, *then));
+
+    // It isn't onto which the branch is rebased that has the file, but a commit that is replayed later.
+    let env = template.copy();
+    env.write(".git/info/exclude", "/d/old\n");
+    env.steps(&["switch -q brings", "d/x=1", "commit -qam 1", "rm -q d/old", "commit -qm 2", "d/old=mine"]);
+    env.steps(&["config veyra.checkpointExclude d/old"]);
+    let start = env.whole_state();
+    env.veyra(&["rebase", "later"]).assert().code(1).stderr(predicate::str::contains("    d/old\n"));
+    assert_eq!(env.whole_state(), start);
+    env.steps(&["config --unset veyra.checkpointExclude"]);
+    env.ok(&["rebase", "later"]);
+    assert!(!env.repo.join("d/old").exists());
+    env.ok(&["undo"]);
+    assert_eq!(env.whole_state(), start);
+}
+
+/// `undo` and `redo` also overwrite files.
+#[test]
+fn undo_and_redo_keep_files_that_checkpoints_lack() {
+    require_git!();
+    let template = overwriting_env();
+    let refused = |path: &str| predicate::str::contains("changed again").and(predicate::str::contains(path.to_owned()));
+
+    // An ignored file that was made after the undo.
+    let env = template.copy();
+    env.write(".git/info/exclude", "/d/old\n");
+    env.ok(&["switch", "o"]);
+    env.ok(&["undo"]);
+    assert!(!env.repo.join("d/old").exists());
+    env.steps(&["d/old=mine"]);
+    let start = env.whole_state();
+    env.veyra(&["redo"]).assert().code(1).stderr(refused("d/old"));
+    assert_eq!(env.whole_state(), start);
+    env.ok(&["redo", "--force"]);
+    assert_eq!(env.read("d/old").as_deref(), Some("old\n"));
+    let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    env.ok(&["checkpoint", "restore", log[0]["id"].as_str().unwrap(), "d/old"]);
+    assert_eq!(env.read("d/old").as_deref(), Some("mine\n"));
+    env.ok(&["undo"]);
+    assert_eq!(env.read("d/old").as_deref(), Some("old\n"));
+
+    // Edits of large and excluded files.
+    for (config, promised) in [("veyra.checkpointMaxFileSize 10", true), ("veyra.checkpointExclude a", false)] {
+        let env = template.copy();
+        env.steps(&[&format!("config {config}")]);
+        env.ok(&["switch", "o"]);
+        env.steps(&["a=mine, which is large"]);
+        let start = env.whole_state();
+        let out = env.veyra(&["undo"]).assert().code(1).stderr(refused("a\n")).get_output().stderr.clone();
+        assert_eq!(String::from_utf8(out).unwrap().contains("can't be brought back"), !promised);
+        assert_eq!(env.whole_state(), start, "{config}");
+        let forced = env.veyra(&["undo", "--force"]).assert().success().get_output().stderr.clone();
+        assert_eq!(String::from_utf8(forced).unwrap().lines().any(|l| l.trim() == "a"), !promised);
+        assert_eq!(env.read("a").as_deref(), Some("new\n"));
+        if promised {
+            let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+            env.ok(&["checkpoint", "restore", log[0]["id"].as_str().unwrap(), "a"]);
+            assert_eq!(env.read("a").as_deref(), Some("mine, which is large\n"));
+        }
+    }
+
+    // What a checkpoint doesn't have isn't restored from it, and other restoring doesn't touch it.
+    for config in ["veyra.checkpointMaxFileSize 10", "veyra.checkpointExclude a"] {
+        let env = template.copy();
+        env.steps(&[&format!("config {config}"), "a=mine, which is large", "b=mine"]);
+        env.ok(&["checkpoint", "-m", "x"]);
+        let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+        let id = log[0]["id"].as_str().unwrap();
+        env.steps(&["a=mine, and changed again", "b=changed"]);
+        let restored = env.veyra(&["checkpoint", "restore", id]).assert().success().get_output().stderr.clone();
+        assert!(String::from_utf8(restored).unwrap().lines().any(|l| l.trim() == "a"), "{config}");
+        assert_eq!(env.read("a").as_deref(), Some("mine, and changed again\n"), "{config}");
+        assert_eq!(env.read("b").as_deref(), Some("mine\n"));
+        env.steps(&["b=changed"]);
+        env.ok(&["op", "restore", id]);
+        assert_eq!(env.read("a").as_deref(), Some("mine, and changed again\n"), "{config}");
+        assert_eq!(env.read("b").as_deref(), Some("mine\n"));
+    }
+}
+
+/// A file that only counts as ignored, or no longer does, because the command changed `.gitignore` wasn't changed by it.
+#[test]
+fn undo_leaves_files_alone_that_became_visible() {
+    require_git!();
+    let template = overwriting_env();
+    template.steps(&["switch -qc ignoring", ".gitignore=/build", "add .gitignore", "commit -qm ignoring"]);
+    let env = template.copy();
+    env.steps(&["build/out=1", ".env=secret"]);
+    env.ok(&["switch", "main"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.read("build/out").as_deref(), Some("1\n"), "undo must not delete it");
+    env.ok(&["redo"]);
+    assert_eq!(env.read("build/out").as_deref(), Some("1\n"));
+    env.ok(&["switch", "ignoring"]);
+    env.steps(&["build/out=2"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.read("build/out").as_deref(), Some("2\n"), "undo must not overwrite it");
+    env.ok(&["redo"]);
+    assert_eq!(env.read("build/out").as_deref(), Some("2\n"));
+}
+
+/// A directory with ignored files in the place of a file: that fails, but before anything is changed.
+#[test]
+fn directories_with_ignored_files_are_not_half_replaced() {
+    require_git!();
+    let template = overwriting_env();
+    template.write(".git/info/exclude", "mine\n");
+    for command in
+        ["switch o", "switch --force o", "reset --hard old", "merge brings", "cherry-pick brings", "revert new"]
+    {
+        let env = template.copy();
+        env.steps(&["d/old/mine=mine"]);
+        std::fs::create_dir_all(env.repo.join("d/old/empty/too")).unwrap();
+        let start = env.whole_state();
+        env.veyra(&command.split(' ').collect::<Vec<_>>())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("d/old/mine"));
+        assert_eq!(env.whole_state(), start, "{command}");
+        // Empty directories are no obstacle.
+        env.steps(&["!d/old/mine"]);
+        let start = env.whole_state();
+        env.ok(&command.split(' ').collect::<Vec<_>>());
+        assert!(env.repo.join("d/old").is_file(), "{command}");
+        env.ok(&["undo"]);
+        assert_eq!(env.whole_state(), start, "{command}");
+    }
+}
+
+/// There are no checkpoints in submodules, so nothing is overwritten there that Git ignores.
+#[test]
+fn submodule_update_keeps_ignored_files() {
+    require_git!();
+    let template = overwriting_env();
+    let env = template.copy();
+    let url = env.repo.join("../sub");
+    copy_dir(&env.repo, &url);
+    env.git(&["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", url.to_str().unwrap(), "sub"]);
+    env.git(&["-C", "sub", "checkout", "-q", "old"]);
+    env.steps(&["add sub", "commit -qm sub"]);
+    env.git(&["-C", "sub", "checkout", "-q", "new"]);
+    let git_dir = env.git(&["-C", "sub", "rev-parse", "--absolute-git-dir"]);
+    std::fs::create_dir_all(std::path::Path::new(git_dir.trim()).join("info")).unwrap();
+    std::fs::write(std::path::Path::new(git_dir.trim()).join("info/exclude"), "/d/old\n").unwrap();
+    env.steps(&["sub/d/old=mine"]);
+    env.veyra(&["submodule", "update"]).assert().code(1).stderr(predicate::str::contains("d/old"));
+    assert_eq!(env.read("sub/d/old").as_deref(), Some("mine\n"));
+    assert_eq!(env.read("sub/a").as_deref(), Some("new\n"));
+    env.steps(&["!sub/d/old"]);
+    env.ok(&["submodule", "update"]);
+    assert_eq!(env.read("sub/a").as_deref(), Some("old\n"));
+}
+
+/// Ignored files often hold secrets. One that was saved stays in this repository.
+#[test]
+fn saved_ignored_files_are_never_sent() {
+    require_git!();
+    let template = overwriting_env();
+    let env = template.copy();
+    env.write(".git/info/exclude", "/d/old\n");
+    env.steps(&["d/old=API_KEY is hunter2"]);
+    let secret = env.git(&["hash-object", "d/old"]);
+    let secret = secret.trim();
+    env.ok(&["switch", "o"]);
+    env.git(&["cat-file", "-e", secret]);
+    // Only Veyra's own ref leads to it.
+    let reaches = |env: &Env, refs: &[&str]| env.git(&[&["rev-list", "--objects"], refs].concat()).contains(secret);
+    assert!(reaches(&env, &["refs/veyra/keep"]));
+    assert!(!reaches(&env, &["--exclude=refs/veyra/*", "--all", "--reflog"]));
+
+    env.git(&["init", "-q", "--bare", "../remote"]);
+    env.git(&["remote", "add", "origin", "../remote"]);
+    env.git(&["switch", "-q", "main"]);
+    env.ok(&["push", "-u", "origin", "main"]);
+    env.ok(&["push", "--tags", "origin", "o", "brings"]);
+    env.git(&["push", "-q", "--all", "origin"]);
+    env.ok(&["bundle", "create", "../all.bundle", "main", "o", "brings", "clash", "later"]);
+    env.git(&["clone", "-q", "--bare", "../all.bundle", "../unbundled"]);
+    env.ok(&["clone", env.repo.to_str().unwrap(), "../cloned"]);
+    for copy in ["../remote", "../unbundled", "../cloned"] {
+        assert_eq!(env.git(&["-C", copy, "for-each-ref", "refs/veyra"]), "", "{copy}");
+        env.git(&["-C", copy, "cat-file", "-e", "main"]);
+        let there = git_cmd(&env, &["-C", copy, "cat-file", "-e", secret]).output().unwrap().status.success();
+        assert!(!there, "{copy}");
+    }
+
+    // How to forget it, as documented.
+    std::fs::remove_file(env.repo.join(".git/veyra/oplog.jsonl")).unwrap();
+    env.git(&["update-ref", "-d", "refs/veyra/keep"]);
+    env.git(&["gc", "-q", "--prune=now"]);
+    assert!(!git_cmd(&env, &["cat-file", "-e", secret]).output().unwrap().status.success());
+    env.ok(&["switch", "o"]);
+    env.ok(&["undo"]);
 }

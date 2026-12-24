@@ -335,7 +335,7 @@ impl Repo {
                 continue;
             }
             let previous = index.entry_by_path(path.as_ref()).and_then(|e| FlatEntry::kind_from_index_mode(e.mode));
-            match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
+            match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, Some(&mut batch))? {
                 Some((entry, stat)) => upserts.push((path.clone(), entry, stat, is_new)),
                 None => removals.push(path.clone()),
             }
@@ -356,7 +356,7 @@ impl Repo {
                     continue;
                 }
                 if force {
-                    match self.hash_worktree_file(&mut pipeline, &index, rela.as_ref(), None, &mut batch)? {
+                    match self.hash_worktree_file(&mut pipeline, &index, rela.as_ref(), None, Some(&mut batch))? {
                         Some((entry, stat)) => upserts.push((rela.clone(), entry, stat, true)),
                         None => bail!("cannot add '{text}'"),
                     }
@@ -463,6 +463,10 @@ impl Repo {
         }
         let marks =
             self.marks_of(&index)?.carried(&staged, &flat).without_intents(|p| targets.binary_search(p).is_ok());
+        if !options.cached {
+            let deletions: Vec<_> = targets.iter().map(|p| (p.clone(), None)).collect();
+            self.before_overwriting(&deletions, None, crate::saving::Loss::Allow)?;
+        }
         self.write_index_with_marks(&flat, &BTreeMap::new(), &marks, &conflicts)?;
         if !options.cached {
             self.delete_from_worktree(targets)?;
@@ -614,6 +618,12 @@ impl Repo {
         if (dst.exists() || dst.is_symlink()) && !force {
             bail!("destination '{}' exists\n  hint: use --force to overwrite it", to_rel);
         }
+        if src.is_dir() && !src.is_symlink() && (dst.is_file() || dst.is_symlink()) {
+            // As in Git, also with `force`.
+            bail!("cannot replace the file '{to_rel}' by the directory '{from}'\n  hint: move the file away first");
+        }
+        self.before_moving(&from.to_owned(), &to_rel)?;
+        self.note_writing();
         // Moving something onto a link replaces the link, except on Windows if it leads to a directory.
         if cfg!(windows) && dst.is_symlink() && src != dst {
             crate::worktree::remove_file_force(&dst).with_context(|| format!("could not replace {to_rel}"))?;

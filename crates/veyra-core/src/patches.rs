@@ -15,6 +15,7 @@ use crate::Repo;
 use crate::commit::CommitRequest;
 use crate::diff::NewSide;
 use crate::flat::{self, FlatEntry, FlatTree};
+use crate::saving::Loss;
 use crate::worktree::AttributeSource;
 
 /// One hunk: lines tagged ' ' (context), '-' (removed) or '+' (added), with their line endings.
@@ -467,7 +468,18 @@ impl Repo {
                 worktree_writes.push((BString::from(path.as_str()), Some(entry)));
             }
         }
+        if to != ApplyTo::Worktree {
+            let written = worktree_writes.iter().filter(|(_, e)| e.is_some()).map(|(p, _)| p);
+            flat::refuse_file_and_directory(&new_index, written)?;
+        }
         if to != ApplyTo::Index {
+            // What a patch is made for is to change files that are there.
+            let edited = results.iter().filter_map(|(p, _)| p.old_path.as_deref());
+            let edited: std::collections::BTreeSet<BString> = edited.map(BString::from).collect();
+            let edits: Vec<_> = worktree_writes.iter().filter(|(p, _)| edited.contains(p)).cloned().collect();
+            let sparse = self.sparse()?;
+            self.before_overwriting(&edits, sparse.as_ref(), Loss::Allow)?;
+            self.before_overwriting(&worktree_writes, sparse.as_ref(), Loss::Refuse)?;
             // Git applies a patch with the attributes from before it, even when it changes them.
             self.write_worktree(&worktree_writes, AttributeSource::Worktree)?;
         }

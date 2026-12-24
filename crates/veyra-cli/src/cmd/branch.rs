@@ -254,7 +254,12 @@ pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach:
                     &format!("branch: Created from {}", branch.as_deref().unwrap_or("HEAD")),
                 )?;
             }
-            repo.switch(SwitchTarget::Branch(full.clone()), force)?;
+            if let Err(err) = repo.switch(SwitchTarget::Branch(full.clone()), force) {
+                if start.is_some() && !repo.has_written_files() {
+                    repo.delete_ref(&full, start)?; // Nothing is changed by a command that refuses.
+                }
+                return Err(err);
+            }
             Ok(((), format!("create and switch to {new}")))
         })?;
         anstream::println!("Switched to a new branch '{}'", ui::green(&new));
@@ -433,7 +438,7 @@ pub fn merge(
     let repo = ctx.repo()?;
     if abort {
         let log = veyra_ops::OpLog::open(&repo)?;
-        log.abort_merge(&ctx.argv)?;
+        super::warn_lost(&log.abort_merge(&ctx.argv)?);
         anstream::println!("Merge aborted; the repository is back to its state before the merge.");
         return Ok(());
     }
@@ -562,7 +567,7 @@ pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: V
     let summary = repo.commit_info(commit)?.summary().to_owned();
     anstream::println!("HEAD is now at {} {summary}", veyra_core::short(&commit));
     if mode == ResetMode::Hard {
-        ui::hint("local changes were checkpointed first; `veyra undo` brings them back");
+        super::undo_hint("local changes were checkpointed first; `veyra undo` brings them back");
     }
     Ok(())
 }

@@ -43,6 +43,7 @@ pub mod release;
 pub mod remote;
 pub mod repo;
 pub mod rerere;
+pub mod saving;
 pub mod semantic;
 pub mod sign;
 pub mod sparse;

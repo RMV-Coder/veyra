@@ -156,7 +156,10 @@ A **view** is a full description of repository state at one moment:
   "merge_head": "<oid>",            // merge in progress (absent → none)
   "pick_head": "cherry-pick <oid>", // cherry-pick or revert in progress ("" → none)
   "merge_message": "Merge …",       // MERGE_MSG, if there is one
-  "worktree": "<tree oid>"          // snapshot of tracked + untracked, non-ignored files
+  "worktree": "<tree oid>",         // snapshot of tracked + untracked, non-ignored files
+  "skipped": ["big.bin"],           // changed files that it lacks because they are too large (none → absent)
+  "excluded": ["a.key"],            // and because of veyra.checkpointExclude (none → absent)
+  "lost": ["b.key"]                 // files the operation overwrote or deleted without saving them (none → absent)
 }
 ```
 
@@ -187,12 +190,13 @@ Every mutating command runs inside a transaction:
    after plain `git` commands. What Git only remembers for speed doesn't count as a difference: `git status`,
    which many editors run in the background, writes the time and size of files to the index. So index files
    saved in `index_blob` are compared by the files in conflict and their versions, not by their bytes.
-4. Run the command.
-5. Capture the `after` view, append the record, update `refs/veyra/keep`, and release the lock.
+4. Run the command. Files that it is about to overwrite or delete and that the snapshot lacks are saved first
+   (see 4.3).
+5. Capture the `after` view, add what was saved to both snapshots, append the record, update `refs/veyra/keep`, and release the lock.
    Commands that can't change files (`commit`, `add`, `branch`, `tag`, …) reuse the `before`
    snapshot instead of scanning the worktree again.
 
-If the command fails, nothing is appended. The `before` snapshot objects are already in the object
+If the command fails, nothing is appended, unless it had changed files already: then `undo` has to know. The `before` snapshot objects are already in the object
 database, so they become ordinary garbage and are removed by GC.
 
 **External operations carry no worktree snapshots.** Veyra can't tell what a `git` command did to
@@ -211,9 +215,28 @@ A snapshot is the tree that `git add -A` *would* produce, written without touchi
   filter**, so CRLF handling matches Git exactly.
 * Files marked assume-unchanged or skip-worktree are captured as they are, although the status
   doesn't show their changes (the skip-worktree ones if they exist).
-* Ignored files are excluded, and so are paths matching `veyra.checkpointExclude`.
-* Files larger than `veyra.checkpointMaxFileSize` (default 20 MiB) are skipped with a warning.
+* Ignored files are left out, and so are paths matching `veyra.checkpointExclude`.
+* Files larger than `veyra.checkpointMaxFileSize` (default 20 MiB) are skipped with a warning. The view lists these and
+  the excluded ones if they were changed. The snapshot has what was staged, if anything.
 * When nothing has changed, the snapshot *is* the index tree and costs only a status scan.
+
+**What a snapshot lacks is saved when it matters.** There can be very many ignored files, and very large ones, so a
+snapshot doesn't read them. But a command may overwrite one, for example when it switches to a commit that has a file of
+that name. Everything that writes to the worktree says which paths it is about to write or delete, before the first
+write (`saving.rs` in `veyra-core`). Those that are on disk and not in the snapshot as they are get stored as blobs.
+Files that match `veyra.checkpointExclude` never are, and neither are files over 512 MiB, which would have to fit into
+memory. If one of those would be lost:
+
+* the command refuses, before it changes anything, if losing the file would be a side effect;
+* it goes ahead if it is there to discard changes and the file is tracked, or with `--force`. The file is then listed as
+  `lost`, the command names it and doesn't promise that `undo` restores it.
+
+Afterwards the two snapshots are completed. For paths that were written, `before` gets what was saved and `after` what
+is on disk. For all others that only one of the snapshots has, because `.gitignore` or the settings changed or a file grew,
+both get the same. So the snapshots differ exactly where the command changed something.
+
+The saved blobs are only reachable from `refs/veyra/keep`, like all snapshots. Veyra's `push` and `bundle` don't send
+refs below `refs/veyra/`. (Git's `push --mirror` and `bundle create --all` send all refs.)
 
 Restoring a snapshot writes files **through the smudge filter**, which is the same path Git's own
 checkout uses.
@@ -229,6 +252,11 @@ for each key k where X.before[k] ≠ X.after[k]:
     elif current[k] == X.before[k]: nothing to do
     else: CONFLICT(k)             # changed again since X: refuse unless --force
 ```
+
+For worktree paths that change between `X.before` and `X.after`, `current` is what is really there, also if a snapshot
+lacks the file because it is ignored, excluded or very large. So a file that the user made since is a conflict, and
+`undo` doesn't overwrite it. With `--force`, it is saved first, like for any other command. Files in `X.before.lost`
+are left as they are, and named.
 
 The marks in `index_flags` go the same way, except that one the user changed since is left as it is
 instead of being a conflict. A change of only the marks by plain `git` isn't recorded as an
@@ -247,7 +275,8 @@ undoable, so it is passed over and doesn't clear the stack. Repeated `veyra undo
 walks back through history instead of toggling.
 
 `veyra op restore <id>` is the blunt instrument: it makes the whole repository (refs, HEAD, index
-and worktree) match that operation's `after` view. Current state is snapshotted first.
+and worktree) match that operation's `after` view. Current state is snapshotted first. Files that the view lists as
+`skipped`, `excluded` or `lost` are left alone and named.
 
 ### 4.5 Retention and garbage collection
 

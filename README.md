@@ -30,8 +30,9 @@ Undid reset 131f50e9 reset --hard to 3c15442
   reverses exactly what that operation changed, and refuses to overwrite anything you changed
   afterwards.
 - **Automatic checkpoints.** Before any command touches your files, Veyra snapshots the working
-  tree, including untracked files. `veyra checkpoint list` / `restore` brings back work that was
-  never committed. Checkpoints are stored as Git objects, never pushed, and survive `git gc`.
+  tree, including untracked files, and saves ignored files that the command would overwrite.
+  `veyra checkpoint list` / `restore` brings back work that was never committed. Checkpoints are
+  stored as Git objects, never pushed, and survive `git gc`.
 - **Secret scanning on commit.** Staged additions are checked for API keys, tokens and private
   keys before they enter history. Findings are redacted, and false positives are allowlisted by
   fingerprint.

@@ -21,7 +21,7 @@ use gix::bstr::{BString, ByteSlice};
 
 use crate::Repo;
 use crate::flat::{self, FlatTree};
-use crate::worktree::{AttributeSource, SnapshotOptions};
+use crate::worktree::AttributeSource;
 
 pub const STASH_REF: &str = "refs/stash";
 
@@ -150,7 +150,7 @@ impl Repo {
         }
         let head_flat = self.flat_from_commit(head)?;
         let index = flat::flat_from_index_state(&index_file);
-        let mut snapshot = self.snapshot(&SnapshotOptions::default())?;
+        let mut snapshot = self.snapshot_to_stash(include_untracked)?;
         // Changes that the status doesn't show stay where they are.
         let target_index = if keep_index { index.clone() } else { head_flat.clone() };
         self.keep_marked_changes(&snapshot.marked, &index, &target_index, &mut snapshot.flat, false)?;
@@ -238,6 +238,8 @@ impl Repo {
                 );
             }
         }
+
+        self.refuse_to_lose(untracked.keys())?;
 
         let base_tree = self.commit_tree_id(base)?;
         let ours = self.commit_tree_id(head)?;

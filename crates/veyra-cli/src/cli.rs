@@ -364,7 +364,8 @@ pub enum Command {
         #[arg(short, long)]
         force: bool,
     },
-    /// Remove untracked files (checkpointed first, so `veyra undo` brings them back).
+    /// Remove untracked files (checkpointed first, so `veyra undo` brings them back, except those that
+    /// veyra.checkpointExclude leaves out).
     Clean {
         /// Required unless --dry-run (like git's clean.requireForce).
         #[arg(short, long)]

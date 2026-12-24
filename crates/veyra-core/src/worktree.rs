@@ -72,10 +72,20 @@ pub struct Snapshot {
     /// The snapshot tree id (as `git add -A && git write-tree` would produce, without touching the index).
     pub tree: ObjectId,
     pub flat: FlatTree,
-    /// Untracked or modified files that were too large to snapshot.
+    /// Untracked or modified files that were too large to snapshot. (`flat` has the index's version of the latter.)
     pub skipped: Vec<BString>,
+    /// Those that were left out because they match [`SnapshotOptions::exclude`].
+    pub excluded: Vec<BString>,
     /// Number of paths that differ from the index, not counting `marked`.
     pub changed_vs_index: usize,
+    /// The files that differ from the index without the status showing it.
+    pub marked: MarkedChanges,
+}
+
+/// The working tree as it is, for comparing.
+pub(crate) struct WorktreeState {
+    /// The id is null for a file that is larger than [`crate::saving::MAX_SAVED_FILE`], and for a large untracked one.
+    pub flat: FlatTree,
     /// The files that differ from the index without the status showing it.
     pub marked: MarkedChanges,
 }
@@ -984,7 +994,7 @@ impl Repo {
         Ok(Status { staged: self.staged_changes()?, worktree: self.worktree_changes()? })
     }
 
-    /// Hash a worktree file through the clean filter and write it to the object database.
+    /// Hash a worktree file through the clean filter and write it to the object database, if there is a `batch`.
     /// Returns `None` if the file doesn't exist or can't be tracked.
     pub(crate) fn hash_worktree_file(
         &self,
@@ -992,7 +1002,7 @@ impl Repo {
         index: &gix::index::State,
         path: &BStr,
         previous_kind: Option<EntryKind>,
-        batch: &mut crate::objects::BlobBatch<'_>,
+        batch: Option<&mut crate::objects::BlobBatch<'_>>,
     ) -> Result<Option<(FlatEntry, gix::index::entry::Stat)>> {
         use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
         let rela = crate::repo::fs_path(path)?;
@@ -1034,7 +1044,10 @@ impl Repo {
             // Directories (nested repositories) and special files are not snapshotted or added implicitly.
             return Ok(None);
         };
-        let id = batch.add(data)?;
+        let id = match batch {
+            Some(batch) => batch.add(data)?,
+            None => gix::objs::compute_hash(self.object_hash(), gix::objs::Kind::Blob, &data)?,
+        };
         let caps = self.git.filesystem_options()?;
         let kind = adjust_kind(previous_kind, kind, &caps);
         Ok(Some((FlatEntry { kind, id }, stat)))
@@ -1042,6 +1055,35 @@ impl Repo {
 
     /// Capture the working tree as a tree object without touching the index or HEAD.
     pub fn snapshot(&self, options: &SnapshotOptions) -> Result<Snapshot> {
+        let mut snapshot = self.look_at_worktree(options, options.max_file_size, true)?;
+        snapshot.tree = self.write_flat(&snapshot.flat)?;
+        Ok(snapshot)
+    }
+
+    /// [`Self::snapshot`] with all tracked files, however large, and with all untracked ones or, as far as possible,
+    /// none.
+    pub(crate) fn snapshot_to_stash(&self, untracked: bool) -> Result<Snapshot> {
+        let options = SnapshotOptions { max_file_size: u64::MAX, ..Default::default() };
+        self.look_at_worktree(&options, if untracked { u64::MAX } else { 0 }, true)
+    }
+
+    /// What is in the working tree now, however large and whether or not checkpoints exclude it. Unlike
+    /// [`Self::snapshot`], this saves nothing: it is for finding out what to change.
+    pub(crate) fn worktree_state(&self) -> Result<WorktreeState> {
+        let options = SnapshotOptions { max_file_size: crate::saving::MAX_SAVED_FILE, ..Default::default() };
+        // Untracked files hardly ever matter, so large ones aren't read.
+        let max_untracked = SnapshotOptions::default().max_file_size;
+        let mut state = self.look_at_worktree(&options, max_untracked, false)?;
+        for path in state.skipped {
+            let kind = state.flat.get(&path).map_or(EntryKind::Blob, |e| e.kind);
+            state.flat.insert(path, FlatEntry::new(kind, ObjectId::null(self.object_hash())));
+        }
+        Ok(WorktreeState { flat: state.flat, marked: state.marked })
+    }
+
+    /// [`Self::snapshot`] without the tree. Only with `store`, the contents of the files are saved. Untracked files
+    /// are skipped if they are larger than `max_untracked`.
+    fn look_at_worktree(&self, options: &SnapshotOptions, max_untracked: u64, store: bool) -> Result<Snapshot> {
         let changes = self.worktree_changes()?;
         let index = self.load_index()?;
         let mut flat = flat::flat_from_index_state(&index);
@@ -1050,6 +1092,7 @@ impl Repo {
             if options.marked_files { self.changed_marked_files(&index, |_| true)? } else { Default::default() };
 
         let mut skipped = Vec::new();
+        let mut excluded = Vec::new();
         let mut changed = 0usize;
         if !(changes.modified.is_empty()
             && changes.deleted.is_empty()
@@ -1065,20 +1108,23 @@ impl Repo {
                     changed += 1;
                 }
             }
-            let visible = changes.modified.iter().chain(&changes.conflicted).chain(&changes.untracked);
-            for path in visible.chain(marked.keys()) {
+            let tracked = changes.modified.iter().chain(&changes.conflicted).chain(marked.keys());
+            let tracked = tracked.map(|p| (p, options.max_file_size));
+            for (path, max_size) in tracked.chain(changes.untracked.iter().map(|p| (p, max_untracked))) {
                 if options.excludes(path.as_ref()) {
+                    excluded.push(path.clone());
                     continue;
                 }
                 let fs_path = workdir.join(crate::repo::fs_path(path.as_bstr())?);
                 if let Ok(md) = std::fs::symlink_metadata(&fs_path)
-                    && md.len() > options.max_file_size
+                    && md.len() > max_size
                 {
                     skipped.push(path.clone());
                     continue;
                 }
                 let previous = flat.get(path).map(|e| e.kind);
-                match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
+                let batch = if store { Some(&mut batch) } else { None };
+                match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, batch)? {
                     Some((entry, _)) => {
                         if flat.insert(path.clone(), entry) != Some(entry) && !marked.contains_key(path) {
                             changed += 1;
@@ -1093,8 +1139,8 @@ impl Repo {
             }
             batch.finish()?;
         }
-        let tree = self.write_flat(&flat)?;
-        Ok(Snapshot { tree, flat, skipped, changed_vs_index: changed, marked })
+        let tree = ObjectId::null(self.object_hash());
+        Ok(Snapshot { tree, flat, skipped, excluded, changed_vs_index: changed, marked })
     }
 
     /// What `commit -a` would record, without touching the index: the index's entries with every
@@ -1114,7 +1160,7 @@ impl Repo {
         let mut batch = crate::objects::BlobBatch::new(self);
         for path in changes.modified.iter().chain(&changes.conflicted) {
             let previous = flat.get(path).map(|e| e.kind);
-            match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
+            match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, Some(&mut batch))? {
                 Some((entry, _)) => {
                     flat.insert(path.clone(), entry);
                 }
@@ -1307,6 +1353,9 @@ impl Repo {
 
     /// Like [`Repo::write_worktree`], with an explicit sparse cone: paths outside it are never
     /// written (but may be deleted).
+    ///
+    /// What the checkpoint before the command doesn't have is saved first. If that can't be done, this fails without
+    /// changing anything, unless the command asked [`Self::before_overwriting`] for something else.
     pub fn write_worktree_with(
         &self,
         changes: &[(BString, Option<FlatEntry>)],
@@ -1319,9 +1368,7 @@ impl Repo {
         if changes.is_empty() {
             return Ok(stats);
         }
-        for (path, _) in changes {
-            validate_worktree_path(path.as_ref())?;
-        }
+        self.before_overwriting(changes, sparse, crate::saving::Loss::Refuse)?;
         // Partial clones: fetch the blobs about to be written in one round trip.
         if self.is_partial() {
             self.ensure_objects(changes.iter().filter_map(|(p, e)| {
@@ -1329,6 +1376,7 @@ impl Repo {
             }))?;
         }
 
+        self.note_writing();
         // 1) Deletions, deepest first.
         let mut deletions: Vec<&BString> = changes.iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p).collect();
         deletions.sort_by(|a, b| b.cmp(a));
@@ -1375,8 +1423,10 @@ impl Repo {
                 if entry.kind == EntryKind::Commit {
                     continue;
                 }
-                std::fs::remove_dir(&fs_path)
-                    .map_err(|_| anyhow!("cannot write {}: a non-empty directory is in the way", fs_path.display()))?;
+                crate::checkout::remove_empty_directories(&fs_path);
+                if fs_path.is_dir() {
+                    bail!("cannot write {}: a non-empty directory is in the way", fs_path.display());
+                }
             }
             match entry.kind {
                 EntryKind::Commit => {
@@ -1549,7 +1599,7 @@ pub(crate) fn remove_file_force(path: &Path) -> std::io::Result<()> {
 }
 
 /// Is a directory between `workdir` and `path` (which is in it) a link?
-fn has_link_above(workdir: &Path, path: &Path) -> bool {
+pub(crate) fn has_link_above(workdir: &Path, path: &Path) -> bool {
     path.ancestors()
         .skip(1)
         .take_while(|dir| *dir != workdir)

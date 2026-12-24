@@ -1,6 +1,7 @@
 //! Views: complete descriptions of repository state at one moment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -52,9 +53,17 @@ pub struct View {
     /// Snapshot of tracked + untracked, non-ignored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
-    /// Files that were too large to snapshot.
+    /// Files that were too large to snapshot. (For these and for the excluded ones, the snapshot has what was staged,
+    /// if anything.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+    /// Changed files that the snapshot lacks because of `veyra.checkpointExclude`. Absent from records made before
+    /// Veyra 1.3.35, like the next one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<String>,
+    /// Files that the operation overwrote or deleted without saving them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<String>,
 }
 
 impl View {
@@ -138,6 +147,20 @@ impl View {
         }
     }
 
+    /// The files whose content at that time isn't in the snapshot.
+    pub(crate) fn not_in_snapshot(&self) -> BTreeSet<BString> {
+        self.skipped.iter().chain(&self.excluded).chain(&self.lost).map(|p| p.as_str().into()).collect()
+    }
+
+    /// Forget the snapshot of the worktree.
+    pub(crate) fn without_worktree(mut self) -> View {
+        self.worktree = None;
+        self.skipped.clear();
+        self.excluded.clear();
+        self.lost.clear();
+        self
+    }
+
     pub fn worktree_id(&self) -> Option<ObjectId> {
         self.worktree.as_deref().and_then(|h| parse_id(h).ok())
     }
@@ -163,7 +186,9 @@ pub fn parse_id(hex: &str) -> Result<ObjectId> {
 pub struct Captured {
     pub view: View,
     /// The worktree as a flat tree, when a snapshot was taken.
-    pub worktree_flat: Option<FlatTree>,
+    pub worktree_flat: Option<Arc<FlatTree>>,
+    /// The files that differ from what it says: those that are too large or excluded.
+    pub unsaved: BTreeSet<BString>,
     /// The files in it whose changes the status doesn't show.
     pub marked: MarkedChanges,
     /// Paths that differ between the index and the worktree.
@@ -189,18 +214,20 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
         repo.pick_in_progress().ok().map(|p| p.map(|(kind, id)| format!("{} {id}", kind.name())).unwrap_or_default());
     let merge_message = repo.merge_message();
 
-    let (worktree, worktree_flat, skipped, changes, marked) = match snapshot {
+    let names = |paths: &[BString]| paths.iter().map(|p| p.to_str_lossy().into_owned()).collect();
+    let (worktree, worktree_flat, skipped, excluded, changes, marked) = match snapshot {
         Some(opts) if repo.git().workdir().is_some() => {
             let snap = repo.snapshot(opts)?;
             (
                 Some(snap.tree.to_string()),
-                Some(snap.flat),
-                snap.skipped.iter().map(|p| p.to_str_lossy().into_owned()).collect(),
+                Some(Arc::new(snap.flat)),
+                snap.skipped,
+                snap.excluded,
                 snap.changed_vs_index,
                 snap.marked,
             )
         }
-        _ => (None, None, Vec::new(), 0, MarkedChanges::new()),
+        _ => (None, None, Vec::new(), Vec::new(), 0, MarkedChanges::new()),
     };
     Ok(Captured {
         view: View {
@@ -213,9 +240,12 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
             pick_head,
             merge_message,
             worktree,
-            skipped,
+            skipped: names(&skipped),
+            excluded: names(&excluded),
+            lost: Vec::new(),
         },
         worktree_flat,
+        unsaved: skipped.into_iter().chain(excluded).collect(),
         marked,
         worktree_changes: changes,
     })

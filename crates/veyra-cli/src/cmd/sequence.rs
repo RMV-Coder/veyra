@@ -71,6 +71,9 @@ fn run_sequence(
     options: &PickOptions,
     start: veyra_core::ObjectId,
 ) -> Result<()> {
+    if items.len() > 1 {
+        repo.refuse_to_lose_replaying(items.iter().map(|(_, commit, _)| *commit))?;
+    }
     for (i, (kind, commit, spec)) in items.iter().enumerate() {
         let name = kind.name();
         let outcome = journal(ctx, repo, name, true, || {

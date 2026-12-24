@@ -64,8 +64,8 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
 | `git rm [--cached] [-r] [-f] [-n] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=<file> [--pathspec-file-nul]]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`; files that are already gone are just taken out of the index. `--cached` keeps the file, and refuses if what is staged is in neither the file nor HEAD. Files outside the sparse checkout, or marked skip-worktree, stay without `--sparse`. Removing a file in conflict resolves it. `-n` only shows what would be removed |
 | `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict |
-| `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them. If one of the paths matches nothing, it is named and nothing is changed, as in Git. `-q` and `--pathspec-from-file=<file>` (with `--pathspec-file-nul`) as in Git. Not yet: `--overlay`, `--ours` / `--theirs`, `--merge`, `-p` |
-| `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. With `--worktree`, tracked files that HEAD (or the source) doesn't have are deleted, as in Git; untracked files stay. That is one operation for `veyra undo`, which also brings back what was staged, and it refuses if a file that would go isn't in the checkpoint (ignored, excluded or very large). Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |
+| `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them (see [What undo can restore](#what-undo-can-restore)). If one of the paths matches nothing, it is named and nothing is changed, as in Git. `-q` and `--pathspec-from-file=<file>` (with `--pathspec-file-nul`) as in Git. Not yet: `--overlay`, `--ours` / `--theirs`, `--merge`, `-p` |
+| `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. With `--worktree`, tracked files that HEAD (or the source) doesn't have are deleted, as in Git; untracked files stay. That is one operation for `veyra undo`, which also brings back what was staged, and it refuses if a file that would go can't be saved (see [What undo can restore](#what-undo-can-restore)). Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |
 | `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`; its comment lines start with `core.commentChar` / `core.commentString`, `auto` included, and are dropped). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
 | `git commit --dry-run [-a] [--amend]` | `veyra commit --dry-run …` | ✅ | Commits nothing and changes nothing (not the index, even with `-a`; no hooks, no editor, no journal entry). Lists what would be committed in `git status` layout, compared with HEAD (with `--amend`, with HEAD's parent), and exits 0 if there is something to commit, 1 if not, as in Git. Renames show as a deletion plus an addition, and untracked directories are listed file by file. |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
@@ -113,8 +113,8 @@ error before anything happens. `archive` takes magic in the top directory of the
 | — | `veyra branch compare <branch> [base]` | ✅ | Ahead/behind, merge base, changed files and a suggestion. `--json`. |
 | — | `veyra branch graph` | ✅ | The branch tree by commit ancestry (not names), with ahead/behind counts |
 | — | `veyra branch explain [name]` | ✅ | Base, ahead/behind, areas touched, predicted conflicts (in-memory merge, writes nothing), suggested action |
-| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes, and to leave the commit while files are in conflict. `--force` checkpoints first, and ends a merge that stopped. Creates tracking branches from `origin/<b>`. |
-| `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored or very large files, which checkpoints don't have, are overwritten only with `--force` |
+| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes, and to leave the commit while files are in conflict. `--force` checkpoints first, and ends a merge that stopped. As in Git, an ignored file is overwritten if the other commit has a file there. **Difference:** it is saved first. Creates tracking branches from `origin/<b>`. |
+| `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored, excluded and very large files, which checkpoints don't have, are overwritten only with `--force` |
 
 ## Merging and rewriting
 
@@ -123,7 +123,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
 | `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log |
-| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first |
+| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
 | `git reset <paths>` | `veyra reset <paths>` / `unstage` | ✅ | |
 | `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
 | `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |
@@ -150,7 +150,46 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
 | `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. |
-| `veyra clean -f [-d] [-n] [paths]` | ✅ | Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back. Ignored files are never removed (no `-x` yet). |
+| `veyra clean -f [-d] [-n] [paths]` | ✅ | Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
+
+### What undo can restore
+
+Before a command changes files, Veyra takes a checkpoint of the tracked and untracked files. Some files aren't in it:
+
+| File | When a command is about to overwrite or delete it |
+|---|---|
+| Ignored | It is saved first, and `undo` restores it. `checkout <commit> -- <paths>` still needs `--force` |
+| Over `veyra.checkpointMaxFileSize` (20 MiB) | The same |
+| Matches `veyra.checkpointExclude`, or is over 512 MiB | It is never saved. If the command is there to discard changes (`restore`, `discard`, `checkout -- <paths>`, `reset --hard`, `merge --abort`, `clean -f`, `rm -f`, `apply` of a change to the file, or anything with `--force`), it goes ahead and names the files that `undo` can't restore. Otherwise (`switch`, `merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `stash pop`, `apply` of a new file, `restore --source` over an ignored file, `restore --staged --worktree`, …) it refuses before it changes anything |
+
+`undo` and `redo` check files that aren't in checkpoints, too, and refuse if you changed them since; `--force` saves them
+first if possible. What `undo` can't restore, it leaves as it is and names.
+
+Contents are saved the way Git stores files, and written the way Git checks them out. So with `core.autocrlf=true`, an
+untracked or ignored file that had LF line endings comes back with CRLF, as with `git stash -u`.
+
+`mv` of a directory also moves the ignored files in it, and doesn't save them. `undo` moves the tracked files back and leaves
+the ignored ones where they are.
+
+An overwritten ignored file can hold secrets, such as a `.env`. The copy is a Git object that only `refs/veyra/keep` and
+the journal in `.git/veyra` refer to. No Veyra command sends either, and neither do Git's `push`, `push --all` and `push --tags`.
+But Git's `push --mirror`, `clone --mirror` and `bundle create --all` send all refs, with checkpoints and these copies, and
+whoever can read `.git` can read them. To keep a file from ever being saved, add it to `veyra.checkpointExclude`:
+
+```sh
+git config --add veyra.checkpointExclude .env
+```
+
+To delete the copies that there are, forget the whole journal with its checkpoints (nothing can be undone afterwards), and
+let Git delete what it no longer needs:
+
+```sh
+rm .git/veyra/oplog.jsonl
+git update-ref -d refs/veyra/keep
+git gc --prune=now
+```
+
+`veyra op prune --older-than 14d` followed by `git gc` does that for older operations only.
 
 ## Worktrees and submodules
 
@@ -237,8 +276,8 @@ automated tests, supports it.
 | Key | Default | Meaning |
 |---|---|---|
 | `veyra.autoCheckpoint` | `false` | Also checkpoint on read-only commands (`status`, `diff`, `log`) |
-| `veyra.checkpointMaxFileSize` | `20m` | Larger files are skipped by snapshots (and reported) |
-| `veyra.checkpointExclude` | — | Multi-valued globs never snapshotted (beyond `.gitignore`) |
+| `veyra.checkpointMaxFileSize` | `20m` | Larger files are skipped by snapshots (and reported), and saved only when a command is about to overwrite or delete them |
+| `veyra.checkpointExclude` | — | Multi-valued globs never snapshotted (beyond `.gitignore`), nor saved in any other way. `undo` can't restore what is in such files |
 | `veyra.secretsPolicy` | `block` | `block` · `warn` · `off` for high-confidence findings on commit |
 | `veyra.intentPolicy` | `warn` | `warn` · `block` · `off` for guard violations on commit |
 | `veyra.ai.provider` | `off` | `anthropic` · `command` · `off` |

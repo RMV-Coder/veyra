@@ -782,6 +782,9 @@ impl Repo {
             HeadState::Branch { name, .. } => Some(name.to_str_lossy().into_owned()),
             HeadState::Detached(_) => None,
         };
+        let moved = crate::flat::diff(&self.flat_head()?, &self.flat_from_commit(onto)?);
+        self.refuse_to_lose(moved.iter().map(|c| &c.path))?;
+        self.refuse_to_lose_replaying(todo.iter().map(|step| step.commit))?;
         std::fs::write(self.git_dir().join("ORIG_HEAD"), format!("{head}\n"))?;
         // Detach at `onto` and replay.
         self.checkout_tree(self.commit_tree_id(onto)?, false)?;
@@ -798,6 +801,18 @@ impl Repo {
         };
         self.save_rebase_state(&state)?;
         self.run_rebase(state, 0, 0, editor)
+    }
+
+    /// Fail if one of `commits`, which are to be picked or reverted one after the other, changes a file that would be
+    /// lost (see [`Repo::refuse_to_lose`]). It would be too late once some of them are.
+    pub fn refuse_to_lose_replaying(&self, commits: impl Iterator<Item = ObjectId>) -> Result<()> {
+        let mut paths = std::collections::BTreeSet::new();
+        for commit in commits.filter(|id| !id.is_null()) {
+            let info = self.commit_info(commit)?;
+            let parent = info.parents.first().map(|p| self.commit_tree_id(*p)).transpose()?;
+            paths.extend(self.changed_paths(parent, Some(info.tree))?);
+        }
+        self.refuse_to_lose(paths.iter())
     }
 
     fn run_rebase(
@@ -1048,7 +1063,7 @@ impl Repo {
     /// Make index and worktree match `commit` exactly for tracked paths (untracked files stay).
     fn checkout_tree_forced_to(&self, commit: ObjectId) -> Result<()> {
         let target = self.flat_from_commit(commit)?;
-        let snapshot = self.snapshot(&crate::worktree::SnapshotOptions::default())?;
+        let snapshot = self.worktree_state()?;
         let index = self.load_index()?;
         let mut relevant: std::collections::BTreeSet<BString> =
             index.entries().iter().map(|e| e.path(&index).to_owned()).collect();
@@ -1056,6 +1071,7 @@ impl Repo {
         let mut current: crate::FlatTree = snapshot.flat.into_iter().filter(|(p, _)| relevant.contains(p)).collect();
         let index = crate::flat::flat_from_index_state(&index);
         self.keep_marked_changes(&snapshot.marked, &index, &target, &mut current, true)?;
+        self.discard_changes(&current, &target)?;
         let stats = self.apply_worktree(&current, &target, &target)?;
         let marks = self.index_marks()?.carried_in_move(&index, &target);
         self.write_index_with_marks(&target, &stats, &marks, &Default::default())
@@ -1071,6 +1087,7 @@ impl Repo {
             // A rebase stopped by Veyra < 1.3 marked conflicts with CHERRY_PICK_HEAD.
             self.pick_in_progress().ok().flatten().map(|(_, c)| RebaseStep::new(RebaseAction::Pick, c))
         });
+        self.refuse_to_lose_replaying(state.todo.iter().map(|step| step.commit))?;
         if let Some(step) = stopped {
             if skip {
                 let head = self.head_commit_id()?.context("rebase lost HEAD")?;

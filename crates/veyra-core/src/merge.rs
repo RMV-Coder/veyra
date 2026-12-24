@@ -403,6 +403,12 @@ impl Repo {
         resolved: &[(BString, FlatEntry)],
     ) -> Result<Vec<BString>> {
         let how = gix::merge::tree::TreatAsUnresolved::git();
+        // This writes in two steps, and the second must not fail.
+        let mut writes = crate::flat::diff(&self.flat_index()?, &self.flat_from_tree(merged_tree)?);
+        writes.retain(|c| !resolved.iter().any(|(p, _)| *p == c.path));
+        let writes = writes.into_iter().map(|c| (c.path, c.new));
+        let writes: Vec<_> = writes.chain(resolved.iter().map(|(p, e)| (p.clone(), Some(*e)))).collect();
+        self.before_overwriting(&writes, self.sparse()?.as_ref(), crate::saving::Loss::Refuse)?;
         self.checkout_tree(merged_tree, false)?;
         let mut index = self.load_index()?;
         let mut base_checksum = index.checksum();
