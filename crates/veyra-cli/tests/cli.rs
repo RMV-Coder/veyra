@@ -778,10 +778,8 @@ fn log_takes_paths_without_dashes() {
         let stderr = predicate::str::contains(message).and(predicate::str::contains("`--`"));
         env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(stderr);
     }
-    // Git leaves files out with this. As a plain path it would select nothing, without a word.
-    let stderr = predicate::str::contains("':!a.txt' uses Git's pathspec magic, which isn't supported");
-    for args in [&["--", ".", ":!a.txt"][..], &[".", ":!a.txt"], &[":!a.txt"]] {
-        env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(stderr.clone());
+    for args in [&["--", ".", ":!a.txt"][..], &[".", ":!a.txt"], &[":!a.txt"], &["main~1", ":(exclude,glob)*"]] {
+        assert_logs_like_git_in(&env, "", args);
     }
     // What is before `--` is never a path.
     let stderr = predicate::str::contains("unknown revision 'a.txt'");
@@ -6675,7 +6673,7 @@ impl Env {
         let tmp = tempfile::tempdir().unwrap();
         let env = Env { repo: tmp.path().join("repo"), home: self.home.clone(), _tmp: tmp };
         copy_dir(&self.repo, &env.repo);
-        env.git(&["update-index", "--refresh"]);
+        env.git(&["update-index", "-q", "--refresh"]);
         env
     }
 
@@ -8482,10 +8480,374 @@ fn restore_of_index_and_files_loses_nothing() {
     }
 }
 
-/// Git's pathspec magic isn't supported. Taken as a name, `:!a` selects nothing, and then `restore . ':!a'` restores
-/// `a` too. So every command that takes paths says so and does nothing.
+/// The repository that pathspec magic is tested in. The tag `old` and `main` differ in every file. All have staged
+/// changes and others in the worktree, and there are untracked files, some in directories of their own.
+fn magic_env() -> Env {
+    const FILES: [&str; 10] = ["f", "g", "G.rs", "a.rs", "d/f", "d/g", "d/s/f", "d/[id]/p", "d/i/p", "(g)/p"];
+    let env = Env::new();
+    env.git(&["config", "maintenance.auto", "false"]);
+    env.git(&["config", "gc.auto", "0"]);
+    let write_all = |content: &str| FILES.iter().for_each(|file| env.write(file, &format!("{content}\n")));
+    write_all("old");
+    env.steps(&["gone=old", "d/gone=old", "add .", "commit -qm old", "tag old", "rm -q gone d/gone"]);
+    write_all("new");
+    env.steps(&["add .", "commit -qm new", "f=f", "commit -qam f", "d/f=df", "commit -qam d/f"]);
+    write_all("staged");
+    env.steps(&["add ."]);
+    write_all("mine");
+    env.steps(&["u=u", "d/u=u", "n/keep=u", "n/x=u", "n/s/keep=u", "n/s/y=u", "d/n/x=u"]);
+    env
+}
+
+/// Exclusions and the other pathspec magic select what they select in Git, also in a directory, in every command
+/// that changes something.
 #[test]
-fn pathspec_magic_is_refused_by_every_command() {
+fn pathspec_magic_selects_what_it_does_in_git() {
+    require_git!();
+    let template = magic_env();
+    let both = [
+        // Whatever the order, exclusions are taken from what the others select.
+        ("", ". :!f"),
+        ("", ":^f ."),
+        ("", ". :!d :(exclude)g"),
+        ("d", ".. :!f"),
+        ("d", ".. :!../f"),
+        ("d", ":/ :/!d/f"),
+        // What doesn't exist, and names that are also patterns.
+        ("", ". :!nope"),
+        ("", ". :!d/[id]/p"),
+        ("", ". :!(g)"),
+        ("", ". :!*.rs"),
+        ("", ". :(exclude,glob)*"),
+        ("", ". :!*/s"),
+        // Only exclusions.
+        ("", ":!f"),
+        ("d", ":!f"),
+        ("d", ":(top,exclude)f :!s"),
+        ("", ":!"),
+        // What selects only files that are left out is no mistake, but a name that doesn't exist is.
+        ("", "f :!f"),
+        ("", "d/f f :!d"),
+        ("", "f nope :!f"),
+        ("", "nope :!nope"),
+        ("", "f :(glob)nope*"),
+        // The others.
+        ("d", ":/f"),
+        ("d", ":f"),
+        ("d", ":"),
+        ("d", ":/"),
+        ("", ":(icase)F :(icase)g.RS"),
+        ("d", ":(top,icase)D/F"),
+        ("", ":(glob)*"),
+        ("", ":(glob)d/*"),
+        ("", ":(glob)**/f"),
+        ("d", ":(literal)[id]/p"),
+        ("", ":(literal)*.rs"),
+        ("", ":(top)d/s"),
+    ];
+    let commands = ["restore", "restore --staged", "restore --source=old -S -W", "checkout old --", "add", "rm -rfq"];
+    let more: [(&str, &str); 22] = [
+        ("", "restore --source=old . :!f :!d"),
+        ("", "restore --source=old d :!d/gone"),
+        ("", "discard . :!f"),
+        ("", "unstage . :!f"),
+        ("d", "reset -- :!f"),
+        ("", "reset -- f :!f"),
+        ("", "checkout :!f"),
+        ("", "checkout . :!f"),
+        ("", "checkout old :!f"),
+        ("", "checkout :/d :!d/f"), // `:/d` is also a commit.
+        ("", "checkout -- f g :!f"),
+        ("", "reset :!f"),
+        ("", "reset :/f"),
+        ("", "rm -rfq --cached . :!f"),
+        ("", "rm -fq f g :!f"),
+        ("", "rm -fq d :!d"), // Refused without -r, as always.
+        ("", "rm -fq :!f"),
+        ("", "rm -fq :(top,icase)D"),
+        ("", "clean -fdq . :!n :!u"),
+        ("d", "clean -fdq :!u"),
+        ("", "clean -fdq :(glob)**/x"),
+        ("", "add -A . :!n/keep"),
+    ];
+    let mut cases: Vec<(&str, String)> = Vec::new();
+    for command in commands {
+        cases.extend(both.iter().map(|(dir, paths)| (*dir, format!("{command} {paths}"))));
+    }
+    cases.extend(more.iter().map(|(dir, command)| (*dir, command.to_string())));
+    assert_all(&cases, |(dir, command)| magic_differs_from_git(&template, dir, command, false));
+    let undone = [
+        ("d", "restore .. :!f"),
+        ("d", "restore -S -W .. :!f"),
+        ("d", "checkout old -- .. :!f"),
+        ("", "rm -rfq . :!d/s"),
+        ("", "add . :!n/s"),
+        ("d", "reset -- :!f"),
+    ];
+    assert_all(&undone, |(dir, command)| magic_differs_from_git(&template, dir, command, true));
+}
+
+/// Run `command` in the directory `dir`, and compare what is in the index and the files with what Git does.
+fn magic_differs_from_git(template: &Env, dir: &str, command: &str, undo: bool) -> Option<String> {
+    let run = |veyra: bool| {
+        let env = template.copy();
+        let before = env.marked_state();
+        let mut args: Vec<&str> = command.split(' ').collect();
+        match args[0] {
+            // Git calls them differently, and `veyra` has no `-q` here.
+            "discard" if !veyra => args[0] = "restore",
+            "unstage" if !veyra => args.splice(..1, ["restore", "--staged"]).for_each(drop),
+            "clean" if veyra => args[1] = "-fd",
+            _ => {}
+        }
+        let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let state = (out.status.success(), env.marked_state());
+        (env, before, state, said)
+    };
+    let (_, _, git, git_said) = run(false);
+    let (env, before, veyra, said) = run(true);
+    if git != veyra {
+        return Some(format!(
+            "{command} in {dir:?}:\nveyra {}\n{}{said}\ngit   {}\n{}{git_said}",
+            veyra.0, veyra.1, git.0, git.1
+        ));
+    }
+    if undo {
+        env.ok(&["undo"]);
+        assert_eq!(env.marked_state(), before, "undo {command}");
+        env.ok(&["redo"]);
+        assert_eq!(env.marked_state(), veyra.1, "redo {command}");
+    }
+    None
+}
+
+/// The commands that only look.
+#[test]
+fn pathspec_magic_selects_what_it_does_in_git_to_look_at() {
+    require_git!();
+    let env = magic_env();
+    let paths = [
+        (".", ". :!f"),
+        ("d", ":!f"),
+        ("d", ":/ :/!d/s"),
+        (".", "d :!d/s/f :!d/i"),
+        (".", "f :!f"),
+        (".", ":(glob)*"),
+        (".", ":(glob)**/f"),
+        (".", ". :(exclude,glob)**/f :!d/g"),
+        (".", ". :(exclude,icase)F"),
+        (".", ":(icase)D/F"),
+        (".", ". :!d/[id]"),
+        (".", ". :!*"),
+    ];
+    let commands = [
+        "diff --name-only --",
+        "diff --staged --name-only --",
+        "diff --name-only HEAD --",
+        "diff --name-only old..new --",
+        "grep -l mine --",
+        "grep -l --cached staged --",
+        "grep -l old old --",
+    ];
+    env.steps(&["tag new HEAD"]);
+    let mut cases = vec![
+        (".", "diff --name-only :!f".to_owned()),
+        ("d", "diff --name-only HEAD :!f :!g".to_owned()),
+        ("d", "grep -l mine :!f".to_owned()),
+    ];
+    for command in commands {
+        cases.extend(paths.iter().map(|(dir, paths)| (*dir, format!("{command} {paths}"))));
+    }
+    assert_all(&cases, |(dir, command)| {
+        let run = |veyra: bool| {
+            let mut args: Vec<&str> = command.split(' ').collect();
+            if !veyra && args[0] == "grep" {
+                args.insert(1, "--full-name");
+            }
+            let out = tool(&env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap(), said)
+        };
+        let (git, veyra) = (run(false), run(true));
+        ((&git.0, &git.1) != (&veyra.0, &veyra.1))
+            .then(|| format!("{command} in {dir}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+    for (dir, paths) in paths {
+        assert_logs_like_git_in(&env, dir, &[&["--"], &paths.split(' ').collect::<Vec<_>>()[..]].concat());
+    }
+    for (dir, args) in [(".", ":!f"), (".", "HEAD . :!f"), ("d", ":!f"), (".", ":/")] {
+        assert_logs_like_git_in(&env, dir, &args.split(' ').collect::<Vec<_>>());
+    }
+}
+
+/// A file that is left out stays, even if everything else in its directory goes, or something is written where it is.
+#[test]
+fn what_is_left_out_does_not_go_with_its_directory() {
+    require_git!();
+    let template = magic_env();
+    let untracked = |env: &Env| env.git(&["ls-files", "--others"]).lines().map(str::to_owned).collect::<Vec<_>>();
+    // Git deletes a whole untracked directory, with the file that is to be left out.
+    for (dir, paths, left) in [
+        (".", &[".", ":!n/keep"][..], &["n/keep"][..]),
+        (".", &[":!n/s/keep"], &["n/s/keep"]),
+        (".", &["n", ":!n/s"], &["d/n/x", "d/u", "n/s/keep", "n/s/y", "u"]),
+        (".", &[".", ":(exclude,glob)**/keep"], &["n/keep", "n/s/keep"]),
+        (".", &[".", ":!*keep", ":!d"], &["d/n/x", "d/u", "n/keep", "n/s/keep"]),
+        ("d", &[":/", ":!n", ":/!n/s/y"], &["d/n/x", "n/s/y"]),
+        ("d", &[":!n"], &["d/n/x", "n/keep", "n/s/keep", "n/s/y", "n/x", "u"]),
+    ] {
+        let env = template.copy();
+        let before = env.marked_state();
+        let said = env.ok(&[&["-C", dir, "clean", "-n", "-d"], paths].concat());
+        assert!(!left.iter().any(|file| said.contains(&format!("remove {file}\n"))), "{paths:?}: {said}");
+        assert_eq!(env.marked_state(), before);
+        env.ok(&[&["-C", dir, "clean", "-f", "-d"], paths].concat());
+        assert_eq!(untracked(&env), left, "clean {paths:?} in {dir}");
+        env.ok(&["undo"]);
+        assert_eq!(env.marked_state(), before);
+    }
+
+    let env = template.copy();
+    env.ok(&["rm", "-r", "-f", ".", ":!d/s/f", ":!(g)"]);
+    assert_eq!(env.git(&["ls-files"]), "(g)/p\nd/s/f\n");
+    assert_eq!((env.read("d/s/f").as_deref(), env.read("d/f")), (Some("mine\n"), None));
+
+    let env = template.copy();
+    env.ok(&["add", ".", ":!n/s/keep", ":!d/n"]);
+    assert_eq!(untracked(&env), ["d/n/x", "n/s/keep"]);
+    // Naming a file and leaving it out is leaving it out, also for ignored files.
+    env.write(".git/info/exclude", "ignored\n");
+    env.steps(&["ignored=i"]);
+    env.veyra(&["add", "ignored", ":!ignored"]).assert().code(1).stderr(predicate::str::contains("ignored"));
+    env.ok(&["add", "--force", "ignored", "d/n", ":!ignored", ":!d/n/x"]);
+    assert_eq!(untracked(&env), ["d/n/x", "ignored", "n/s/keep"]);
+
+    // A file and a directory in the same place: `swap` in the commit `old`, and `swap/in` in `new`. (Git deletes or
+    // replaces what is left out.)
+    let template = old_and_new_env();
+    let refuses = |env: &Env, args: &[&str], in_the_way: &str| {
+        let before = env.marked_state();
+        let entries = env.operations();
+        let stderr = predicate::str::contains(format!("'{in_the_way}'")).and(predicate::str::contains("left out"));
+        env.veyra(args).assert().code(1).stderr(stderr);
+        assert_eq!(env.marked_state(), before, "{args:?}");
+        assert_eq!(env.operations(), entries, "{args:?}");
+    };
+    for command in ["restore --source=X", "restore --source=X -S -W", "restore --source=X --staged", "checkout X --"] {
+        for (at, other, left_out, in_the_way) in
+            [("new", "old", ":!swap/in", "swap/in"), ("old", "new", ":(exclude,glob)swa?", "swap")]
+        {
+            let env = template.copy();
+            env.git(&["switch", "-q", "--detach", at]);
+            let command = command.replace('X', other);
+            refuses(&env, &[&command.split(' ').collect::<Vec<_>>()[..], &[".", left_out]].concat(), in_the_way);
+            // Without the other one there is no problem.
+            env.ok(&[&command.split(' ').collect::<Vec<_>>()[..], &[".", ":!swap"]].concat());
+            assert_eq!(env.git(&["status", "--porcelain", "swap"]), "");
+        }
+    }
+    let env = template.copy();
+    std::fs::remove_dir_all(env.repo.join("swap")).unwrap();
+    env.steps(&["swap=x"]);
+    refuses(&env, &["add", ".", ":!swap/in"], "swap/in");
+    let env = template.copy();
+    env.steps(&["switch -q --detach old", "!swap", "swap/in=x"]);
+    refuses(&env, &["add", ".", ":!swa?"], "swap");
+    env.ok(&["checkpoint", "-m", "x"]);
+    let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    std::fs::remove_dir_all(env.repo.join("swap")).unwrap();
+    env.steps(&["swap=mine"]);
+    refuses(&env, &["checkpoint", "restore", log[0]["id"].as_str().unwrap(), ".", ":!swa?"], "swap");
+}
+
+/// `--pathspec-from-file` takes magic like the command line.
+#[test]
+fn pathspec_magic_from_a_file() {
+    require_git!();
+    let template = magic_env();
+    let cases = [
+        (".\n:!f\n", "restore"),
+        (":!f\r\n\":(exclude,glob)d/*\"\r\n", "restore -S -W"),
+        (":!f\0.\0", "rm -rf --pathspec-file-nul"),
+        (":(icase)F\n", "restore --staged"),
+        (":(bogus)f\nf\n", "restore"),
+    ];
+    assert_all(&cases, |(list, command)| {
+        std::fs::write(template.home.join(command.replace(' ', "_")), list).unwrap();
+        let option = format!("--pathspec-from-file={}", template.home.join(command.replace(' ', "_")).display());
+        let [git, veyra] = [false, true].map(|veyra| {
+            let env = template.copy();
+            let mut args: Vec<&str> = command.split(' ').collect();
+            args.push(&option);
+            let out = tool(&env, veyra, &args).output().unwrap();
+            (out.status.success(), env.marked_state(), String::from_utf8_lossy(&out.stderr).into_owned())
+        });
+        ((&git.0, &git.1) != (&veyra.0, &veyra.1))
+            .then(|| format!("{list:?} {command}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+}
+
+/// The commands that Git doesn't have, and `archive`.
+#[test]
+fn pathspec_magic_in_checkpoints_and_archives() {
+    require_git!();
+    let env = magic_env();
+    env.ok(&["checkpoint", "-m", "x"]);
+    let id: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let id = id[0]["id"].as_str().unwrap();
+    env.steps(&["f=later", "g=later", "d/f=later", "d/[id]/p=later", "d/i/p=later", "a.rs=later"]);
+    let files = || ["f", "g", "d/f", "d/[id]/p", "d/i/p", "a.rs"].map(|f| env.read(f).unwrap().trim_end() == "mine");
+    let before = env.marked_state();
+    let diff = env.ok(&["-C", "d", "checkpoint", "diff", id, "--", ":/", ":!f", ":!../*.rs"]);
+    let shown: Vec<&str> = diff.lines().filter_map(|l| l.strip_prefix("+++ b/")).collect();
+    assert_eq!(shown, ["d/[id]/p", "d/i/p", "f", "g"], "{diff}");
+    for (dir, paths, restored) in [
+        (".", &[".", ":!f"][..], [false, true, true, true, true, true]),
+        ("d", &[":!f", ":!*.rs"], [true, true, false, true, true, true]),
+        ("d", &[":/", ":!f", ":!../*.rs"], [true, true, false, true, true, false]),
+        (".", &[":(glob)*"], [true, true, false, false, false, true]),
+        // Without magic it takes names only.
+        (".", &["d/[id]", ":!nope"], [false, false, false, true, false, false]),
+    ] {
+        env.ok(&[&["-C", dir, "checkpoint", "restore", id], paths].concat());
+        assert_eq!(files(), restored, "{paths:?} in {dir}");
+        env.ok(&["undo"]);
+        assert_eq!(env.marked_state(), before);
+    }
+    env.veyra(&["checkpoint", "restore", id, "nope", ":!f"]).assert().code(1);
+    assert_eq!(env.marked_state(), before);
+
+    let list = |veyra: bool, args: &[&str]| {
+        let file = env.home.join("archive.tar");
+        let args = [&["archive", "-o", file.to_str().unwrap(), "HEAD"], args].concat();
+        assert!(tool(&env, veyra, &args).output().unwrap().status.success(), "{args:?}");
+        let tar = std::fs::read(&file).unwrap();
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at + 512 <= tar.len() && tar[at] != 0 {
+            let text = |range: std::ops::Range<usize>| {
+                String::from_utf8_lossy(&tar[at + range.start..at + range.end]).trim_end_matches(['\0', ' ']).to_owned()
+            };
+            // (Git also has the directories.)
+            if text(156..157) == "0" {
+                names.push(text(0..100));
+            }
+            at += 512 + usize::from_str_radix(&text(124..136), 8).unwrap().div_ceil(512) * 512;
+        }
+        names
+    };
+    for args in [&[".", ":!d"][..], &[":!d/f", ":!*.rs"], &[":(glob)*"], &["d", ":(exclude)d/[id]"]] {
+        assert_eq!(list(true, args), list(false, args), "{args:?}");
+    }
+    // Paths are always from the top here, so in a directory it isn't clear what is meant.
+    env.veyra(&["-C", "d", "archive", "HEAD", ":!f"]).assert().code(1).stdout("");
+}
+
+/// Magic that isn't supported, unknown or contradictory is an error in every command, and nothing happens. Some
+/// commands take none at all. Taken as a name, `:!a` selects nothing, and then `a` isn't left out.
+#[test]
+fn pathspec_magic_that_is_not_understood_is_refused_by_every_command() {
     require_git!();
     let template = old_and_new_env();
     let env = template.copy();
@@ -8496,8 +8858,8 @@ fn pathspec_magic_is_refused_by_every_command() {
     let before = env.marked_state();
     let journal = || std::fs::read(env.repo.join(".git/veyra/oplog.jsonl")).unwrap();
     let entries = journal();
-    let refuses = |args: &[&str], magic: &str| {
-        let stderr = predicate::str::contains(format!("'{magic}'")).and(predicate::str::contains("isn't supported"));
+    let refuses = |args: &[&str], magic: &str, why: &str| {
+        let stderr = predicate::str::contains(format!("'{magic}'")).and(predicate::str::contains(why));
         env.veyra(args).assert().code(1).stdout("").stderr(stderr);
         assert_eq!(env.marked_state(), before, "{args:?}");
         assert!(journal() == entries, "{args:?} is in the journal");
@@ -8533,36 +8895,38 @@ fn pathspec_magic_is_refused_by_every_command() {
         "ai resolve",
         "intent suggest --dry-run",
     ];
+    let without_any = ["submodule init", "submodule update", "ai resolve", "intent suggest --dry-run"];
     for command in commands {
-        let command: Vec<&str> = command.split(' ').map(|a| if a == "ID" { id.as_str() } else { a }).collect();
-        refuses(&[&command[..], &[".", ":!f"]].concat(), ":!f");
-        refuses(&[&command[..], &[":(exclude)f", "."]].concat(), ":(exclude)f");
-    }
-    for magic in
-        [":^f", ":/", ":/f", ":(top)f", ":(icase)F", ":(glob)**/a", ":(literal)f", ":(attr:x)f", ":", ":f", "::f"]
-    {
-        refuses(&["restore", "f", magic], magic);
-        refuses(&["clean", "-f", "n1", magic], magic);
-    }
-    // Without `--`, these are revisions if they are one, and nothing else.
-    for command in ["checkout", "reset", "diff", "log", "grep mine", "archive"] {
-        for magic in [":!f", ":^f", ":(exclude)f", ":/"] {
-            refuses(&command.split(' ').chain([magic]).collect::<Vec<_>>(), magic);
+        let args: Vec<&str> = command.split(' ').map(|a| if a == "ID" { id.as_str() } else { a }).collect();
+        if without_any.contains(command) {
+            refuses(&[&args[..], &[".", ":!f"]].concat(), ":!f", "isn't supported");
+            refuses(&[&args[..], &[":(top)f"]].concat(), ":(top)f", "isn't supported");
+        } else {
+            refuses(&[&args[..], &[".", ":(exclude,attr:x)f"]].concat(), ":(exclude,attr:x)f", "isn't supported");
+            refuses(&[&args[..], &[":(excluded)f", "."]].concat(), ":(excluded)f", "unknown pathspec magic");
         }
     }
-    refuses(&["checkout", ".", ":!f"], ":!f");
-    refuses(&["rerere", "forget", ":!f"], ":!f");
-    // From a file, and in a directory.
-    std::fs::write(env.home.join("list"), ".\n:!f\n").unwrap();
+    for (magic, why) in [
+        (":(literal,glob)f", "contradict"),
+        (":(exclude f", "no ')'"),
+        (":%f", "unknown pathspec magic: '%'"),
+        (":!-f", "unknown pathspec magic: '-'"),
+        (":!../f", "outside the repository"),
+    ] {
+        refuses(&["restore", "f", magic], magic, why);
+        refuses(&["clean", "-f", "n1", magic], magic, why);
+    }
+    refuses(&["rerere", "forget", ":!f"], ":!f", "isn't supported");
+    std::fs::write(env.home.join("list"), ".\n:(attr:x)f\n").unwrap();
     let list = format!("--pathspec-from-file={}", env.home.join("list").display());
     for command in [&["rm", "-r", "-f"][..], &["restore"], &["restore", "-S", "-W"]] {
-        refuses(&[command, &[&list]].concat(), ":!f");
-        let quoted = std::fs::File::open(env.home.join("list")).unwrap();
-        let out = env.veyra(&[command, &["--pathspec-from-file=-"]].concat()).stdin(quoted).output().unwrap();
-        assert!(!out.status.success());
+        refuses(&[command, &[&list]].concat(), ":(attr:x)f", "isn't supported");
     }
-    refuses(&["-C", "d", "restore", ".", ":!a"], ":!a");
-    assert_eq!(env.marked_state(), before);
+    // Where only a revision can be.
+    for command in ["show", "archive", "switch"] {
+        env.veyra(&[command, ":!f"]).assert().code(1).stdout("");
+        assert_eq!(env.marked_state(), before);
+    }
 }
 
 /// A file whose name starts with a colon is `./:name`, as in Git.

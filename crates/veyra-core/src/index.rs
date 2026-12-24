@@ -296,6 +296,7 @@ impl Repo {
         let mut batch = crate::objects::BlobBatch::new(self);
         let mut outcome = AddOutcome::default();
         let mut matched_args = vec![false; spec.args.len()];
+        // (Also what is left out: naming it isn't a mistake.)
         let mut note_match = |path: &BStr| {
             for (i, arg) in spec.args.iter().enumerate() {
                 if arg.matches(path) {
@@ -306,10 +307,7 @@ impl Repo {
 
         // Tracked paths matching the spec also count as matches even when unchanged (git doesn't error).
         for entry in index.entries() {
-            let path = entry.path(&index);
-            if spec.matches(path) {
-                note_match(path);
-            }
+            note_match(entry.path(&index));
         }
 
         let mut upserts: Vec<(BString, FlatEntry, Stat, bool)> = Vec::new();
@@ -326,10 +324,10 @@ impl Repo {
             .chain(changes.conflicted.iter().map(|p| (p, false)))
             .chain(changes.untracked.iter().map(|p| (p, true)));
         for (path, is_new) in candidates {
+            note_match(path.as_ref());
             if !spec.matches(path.as_ref()) {
                 continue;
             }
-            note_match(path.as_ref());
             let previous = index.entry_by_path(path.as_ref()).and_then(|e| FlatEntry::kind_from_index_mode(e.mode));
             match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, &mut batch)? {
                 Some((entry, stat)) => upserts.push((path.clone(), entry, stat, is_new)),
@@ -348,6 +346,9 @@ impl Repo {
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
             if fs_path.is_file() || fs_path.is_symlink() {
+                if force && spec.leaves_out(rela.as_ref()) {
+                    continue;
+                }
                 if force {
                     match self.hash_worktree_file(&mut pipeline, &index, rela.as_ref(), None, &mut batch)? {
                         Some((entry, stat)) => upserts.push((rela.clone(), entry, stat, true)),
@@ -367,6 +368,10 @@ impl Repo {
             }
         }
 
+        if spec.has_exclusions() {
+            let staged: BTreeSet<BString> = index.entries().iter().map(|e| e.path(&index).to_owned()).collect();
+            refuse_to_replace_left_out(spec, upserts.iter().map(|(p, ..)| p), &staged)?;
+        }
         batch.finish()?;
 
         // Apply to the index.
@@ -473,8 +478,8 @@ impl Repo {
 
         let mut removal = Removal::default();
         for arg in &spec.args {
-            let (text, rela) = (&arg.text, &arg.path);
-            let matches: Vec<(&BStr, bool)> =
+            let text = &arg.text;
+            let mut matches: Vec<(&BStr, bool)> =
                 tracked.iter().filter(|(p, _)| arg.matches(p)).map(|(p, outside)| (*p, *outside)).collect();
             if matches.is_empty() {
                 if options.ignore_unmatch {
@@ -483,12 +488,13 @@ impl Repo {
                 bail!("pathspec '{text}' did not match any tracked files");
             }
             // Files a wildcard matches are named by it; files in a named directory need -r.
-            let is_inside = |m: &BStr| m != rela && flat::path_is_within(m, rela.as_ref());
-            if !options.recursive && matches.iter().any(|(m, outside)| !outside && is_inside(m)) {
+            // (As in Git, that's also the case if all of them are left out with `:!path`.)
+            if !options.recursive && matches.iter().any(|(m, outside)| !outside && arg.is_directory_of(m)) {
                 bail!("not removing '{text}' recursively without -r");
             }
+            matches.retain(|(m, _)| !spec.leaves_out(m));
             // As in Git, it's no error if the sparse checkout leaves out only some of the files.
-            if matches.iter().all(|(_, outside)| *outside) && !options.ignore_unmatch {
+            if !matches.is_empty() && matches.iter().all(|(_, outside)| *outside) && !options.ignore_unmatch {
                 removal.outside.push(text.clone());
             }
             removal.paths.extend(matches.iter().filter(|(_, outside)| !outside).map(|(p, _)| (*p).to_owned()));
@@ -626,6 +632,30 @@ impl Repo {
         }
         self.write_index_with_marks(&flat, &BTreeMap::new(), &marks, &conflicts)
     }
+}
+
+/// Refuse if one of the paths `written` needs the place of a file in `there` that `spec` leaves out: one of them is a
+/// file where the other one needs a directory.
+pub(crate) fn refuse_to_replace_left_out<'a>(
+    spec: &Pathspec,
+    written: impl Iterator<Item = &'a BString>,
+    there: &BTreeSet<BString>,
+) -> Result<()> {
+    if !spec.has_exclusions() {
+        return Ok(());
+    }
+    for path in written {
+        let dir = BString::from([path.as_bytes(), b"/"].concat());
+        let inside = there.range(dir.clone()..).take_while(|p| p.starts_with(dir.as_bytes())).cloned();
+        let above = flat::ancestors(path).filter(|p| there.contains(p));
+        if let Some(file) = inside.chain(above).find(|p| spec.leaves_out(p.as_ref())) {
+            bail!(
+                "'{path}' can't be there together with '{file}', which is to be left out, so nothing was changed\n  \
+                 hint: leave out both"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The checksum trailer of the index file at `path` (`None` if there is no file, or it was written

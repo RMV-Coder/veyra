@@ -202,8 +202,10 @@ impl Repo {
     /// Resolve any revision spec (`HEAD~2`, `main`, `v1.0^{tree}`, abbreviated ids…) to an object id.
     pub fn rev_parse(&self, spec: &str) -> Result<ObjectId> {
         let found = self.git.rev_parse(spec).map_err(|err| {
-            if crate::worktree::is_certainly_magic(spec) {
-                return anyhow!(crate::worktree::unsupported_magic(spec));
+            if crate::magic::is_certainly_magic(spec) {
+                return anyhow!(
+                    "'{spec}' is a path with Git's pathspec magic, not a revision\n  hint: put `--` before paths"
+                );
             }
             anyhow!("unknown revision '{spec}': {err}")
         })?;

@@ -8,6 +8,7 @@ use gix::bstr::ByteSlice;
 use gix::objs::tree::EntryKind;
 
 use crate::Repo;
+use crate::worktree::Pathspec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -209,19 +210,33 @@ fn zip_bytes(entries: &[Entry], mtime: i64, comment: &str) -> Result<Vec<u8>> {
 }
 
 impl Repo {
-    /// Archive the tree of `commit` (optionally only `paths`), each entry under `prefix`.
+    /// Archive the tree of `commit` (optionally only `paths`), each entry under `prefix`. Paths are from the top of
+    /// the repository. They are names, unless one of them has pathspec magic.
     pub fn archive(&self, commit: ObjectId, format: ArchiveFormat, prefix: &str, paths: &[String]) -> Result<Vec<u8>> {
         let info = self.commit_info(commit)?;
         let flat = self.flat_from_tree(info.tree)?;
         let selects =
             |wanted: &str, p: &str| p == wanted || p.starts_with(&format!("{}/", wanted.trim_end_matches('/')));
-        if let Some(path) = paths.iter().find(|w| !flat.keys().any(|p| selects(w, &p.to_str_lossy()))) {
+        // (Plain names also work without a working tree.)
+        let spec = match paths.iter().any(|p| crate::magic::is_magic(p)) {
+            true => Some(Pathspec::new(self, self.workdir()?, paths)?),
+            false => None,
+        };
+        let unmatched = match &spec {
+            Some(spec) => spec.args.iter().find(|w| !flat.keys().any(|p| w.matches(p.as_ref()))).map(|w| &w.text),
+            None => paths.iter().find(|w| !flat.keys().any(|p| selects(w, &p.to_str_lossy()))),
+        };
+        if let Some(path) = unmatched {
             bail!("pathspec '{path}' did not match any files in that commit");
         }
         let mut entries = Vec::new();
         for (path, e) in &flat {
             let p = path.to_str_lossy();
-            if !paths.is_empty() && !paths.iter().any(|w| selects(w, &p)) {
+            let selected = match &spec {
+                Some(spec) => spec.matches(path.as_ref()),
+                None => paths.is_empty() || paths.iter().any(|w| selects(w, &p)),
+            };
+            if !selected {
                 continue;
             }
             let full = format!("{prefix}{p}");

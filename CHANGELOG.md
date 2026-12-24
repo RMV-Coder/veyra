@@ -3,6 +3,22 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.34
+
+- **Paths can be left out, and Git's other pathspec magic works.** `veyra add . ':!secret.txt'` adds everything but that
+  file. Exclusions (`:!a`, `:^a`, `:(exclude)a`) apply to what the other paths select, in any order; alone, they mean
+  everything else. Also new: paths from the top of the repository (`:/a`, `:(top)a`), `:(icase)`, `:(literal)`, `:(glob)`
+  and combinations such as `:(top,exclude)a` or `:!/a`. This goes for `add` (also `-p`), `restore`, `discard`, `unstage`,
+  `checkout`, `reset`, `rm`, `clean`, `diff`, `log`, `grep`, `archive`, `checkpoint diff` and `checkpoint restore`, and for
+  lists from `--pathspec-from-file`. `diff ':!Cargo.lock'` and `grep text ':!dist'` work without `--`, as in Git.
+- What is left out is never touched. `clean -f -d . ':!build/keep'` keeps `build/keep` and deletes the rest of `build`,
+  where Git deletes the whole directory. A command that would have to put a file where one is that is left out refuses
+  before it changes anything.
+- Magic that is unknown, contradictory or not supported (`:(attr:…)`) is an error before anything happens. `submodule`,
+  `rerere forget`, `ai resolve` and `intent suggest` still refuse all magic.
+- `checkout ':/text' <paths>` and `reset ':/text'` refuse if `:/text` is both a commit with that text in its message and a
+  path, as in Git. Before, it was always the commit.
+
 ## 1.3.33
 
 - **Fixed: paths to leave out were ignored, and those files overwritten or deleted.** Git's pathspec magic, such as `:!a`

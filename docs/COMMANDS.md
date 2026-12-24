@@ -27,11 +27,36 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git clone --sparse` | `veyra clone <url> --scope <name>` / `--sparse <dir>…` | ✅ | Only the scope's directories are checked out (cone-mode sparse). Scopes are declared in `.veyra/scopes.toml`. Add `--filter=blob:none` to download only the scope's files. |
 | `git sparse-checkout set/add/list/disable` | `veyra sparse set [dirs] [--scope s] [--no-cone]` / `add` / `list` / `disable` | ✅ | Same `.git/info/sparse-checkout` and skip-worktree bits as Git (`git sparse-checkout list` agrees). `--no-cone` takes Git's gitignore-style patterns (last match wins). Refuses to hide files with local changes. |
 
+## Paths
+
+Every command that takes paths understands Git's pathspec magic (`git help glossary`, "pathspec"). Quote it: shells have
+their own ideas about `!`, `*` and `(`.
+
+| Path | Selects |
+|---|---|
+| `src`, `*.rs` | A file, a directory with everything in it, or what the pattern matches (`*` also matches `/`) |
+| `:!a`, `:^a`, `:(exclude)a` | Leaves out `a`, whatever the other paths select and in any order. If there are only such paths, everything else is meant: in the whole repository, or for `rm`, `clean` and `grep` in the current directory |
+| `:/a`, `:(top)a` | `a` in the top directory of the repository, wherever you are. `:/` is everything |
+| `:(icase)a` | `a` or `A` |
+| `:(literal)a*` | The file `a*`, without wildcards |
+| `:(glob)a/*` | `*` and `?` don't match `/`, but `**/` matches any directories |
+| `:(top,exclude,glob)*.o`, `:!/a` | Combinations |
+| `./:a` | A file whose name starts with a colon |
+
+A pattern has to match files, not only their directory: leave out `':!*/build/*'`, not `':!*/build'` (as in Git).
+
+What is left out is never touched. **Difference:** Git's `clean` deletes a whole untracked directory with the file in it
+that should be left out, and `restore`, `checkout` and `add` replace such a file if a directory of that name has to go
+there or the other way round. Veyra keeps the file, or refuses.
+
+Not supported: `:(attr:…)`, and any magic in `submodule`, `rerere forget`, `ai resolve` and `intent suggest`. That is an
+error before anything happens. `archive` takes magic in the top directory of the working tree only.
+
 ## Staging and committing
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git add <paths>` / `.` | `veyra add <paths>` (alias `stage`) | ✅ | Globs (`*.rs`) work even in PowerShell. As in Git, a path with wildcard characters also names the file or directory called exactly that, such as `"src/[id]/page.tsx"` (this goes for every command that takes paths). Git's pathspec magic, such as `:!a` (all but `a`) and `:/`, isn't supported: every command that takes paths refuses anything that starts with `:`, before it does anything. A file with such a name is `./:name`. A symbolic link is staged as a link, wherever it leads; paths through one (`linkdir/x`) are refused. Stages deletions, like Git 2.x. Named ignored paths are reported (exit 1) while the rest is still staged, like Git. |
+| `git add <paths>` / `.` | `veyra add <paths>` (alias `stage`) | ✅ | Globs (`*.rs`) work even in PowerShell. As in Git, a path with wildcard characters also names the file or directory called exactly that, such as `"src/[id]/page.tsx"` (this goes for every command that takes paths). Paths can be left out with `':!a'`, see [Paths](#paths). A symbolic link is staged as a link, wherever it leads; paths through one (`linkdir/x`) are refused. Stages deletions, like Git 2.x. Named ignored paths are reported (exit 1) while the rest is still staged, like Git. |
 | `git add -A` / `-u` | `veyra add -A` / `-u` | ✅ | |
 | `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |

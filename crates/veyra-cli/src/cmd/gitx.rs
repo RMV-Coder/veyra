@@ -9,10 +9,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::history::{BisectStep, DescribeOptions, GrepSource};
 use veyra_core::log::{LogQuery, Revisions};
+use veyra_core::magic::{is_certainly_magic, is_magic};
 use veyra_core::patches::ApplyTo;
 use veyra_core::{ByteSlice, ObjectId, Repo};
 
-use super::{journal, pathspec, plural};
+use super::{journal, pathspec_from_here, plural};
 use crate::cli::{BisectCommand, BundleCommand, GrepArgs, NotesCommand, ReleaseCommand};
 use crate::{Ctx, Reported, ui};
 
@@ -91,17 +92,22 @@ pub fn grep(ctx: &Ctx, args: GrepArgs) -> Result<()> {
     }
     let re =
         regex::RegexBuilder::new(&pattern).case_insensitive(args.ignore_case).build().context("invalid pattern")?;
-    let source = match (&args.revision, args.cached) {
+    // Like in Git, `grep text ':!dist'` works without `--`.
+    let (revision, paths) = match args.revision {
+        Some(path) if is_certainly_magic(&path) && args.paths.is_empty() => (None, vec![path]),
+        revision => (revision, args.paths),
+    };
+    let source = match (&revision, args.cached) {
         (Some(rev), _) => GrepSource::Tree(repo.rev_parse_tree(rev)?),
         (None, true) => GrepSource::Index,
         (None, false) => GrepSource::Worktree,
     };
-    let spec = pathspec(ctx, &repo, &args.paths)?;
+    let spec = pathspec_from_here(ctx, &repo, &paths)?;
     let matches = repo.grep(&re, source, &spec)?;
     if ctx.json {
         ui::json(&serde_json::to_value(&matches)?);
     } else {
-        let prefix = args.revision.as_deref().map(|r| format!("{r}:")).unwrap_or_default();
+        let prefix = revision.as_deref().map(|r| format!("{r}:")).unwrap_or_default();
         let mut last = "";
         for m in &matches {
             if args.files_with_matches {
@@ -537,6 +543,11 @@ pub fn am(ctx: &Ctx, inputs: &[String]) -> Result<()> {
 // ------------------------------------------------------------------------------------------
 // archive and bundles
 
+/// Are these two the same directory?
+fn is_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn archive(
     ctx: &Ctx,
     revision: Option<String>,
@@ -547,7 +558,14 @@ pub fn archive(
 ) -> Result<()> {
     use veyra_core::archive::ArchiveFormat;
     let repo = ctx.repo()?;
-    veyra_core::worktree::refuse_magic(paths)?;
+    if let Some(path) = paths.iter().find(|p| is_magic(p))
+        && !repo.workdir().is_ok_and(|dir| is_same_dir(dir, &ctx.cwd))
+    {
+        bail!(
+            "'{path}' uses Git's pathspec magic, which `archive` only supports in the top directory of the working tree\n  \
+             hint: its paths are always relative to that directory"
+        );
+    }
     let commit = repo.rev_parse_commit(revision.as_deref().unwrap_or("HEAD"))?;
     let format = match (&format, &output) {
         (Some(f), _) => ArchiveFormat::parse(f).with_context(|| format!("unknown format '{f}' (tar, tgz, zip)"))?,

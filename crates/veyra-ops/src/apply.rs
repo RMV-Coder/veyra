@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
-use veyra_core::worktree::{AttributeSource, is_attributes_file};
+use veyra_core::worktree::{AttributeSource, PathArg, Pathspec, is_attributes_file};
 use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat};
 
 use crate::log::{OpLog, Operation, Transaction};
@@ -353,7 +353,7 @@ impl OpLog<'_> {
     pub fn restore_checkpoint(
         &self,
         id: &str,
-        paths: &[BString],
+        paths: &Pathspec,
         before: bool,
         command: &str,
     ) -> Result<(Operation, Operation, Vec<String>)> {
@@ -366,10 +366,8 @@ impl OpLog<'_> {
         let repo = self.repo;
         let wanted = flat_of(repo, tree)?;
         let current = tx.before.worktree_flat.clone().unwrap_or_default();
-        let selected =
-            |p: &BString| paths.is_empty() || paths.iter().any(|q| flat::path_is_within(p.as_ref(), q.as_ref()));
         let pick = |t: &FlatTree| -> FlatTree {
-            t.iter().filter(|(p, _)| selected(p)).map(|(p, e)| (p.clone(), *e)).collect()
+            t.iter().filter(|(p, _)| paths.matches(p.as_ref())).map(|(p, e)| (p.clone(), *e)).collect()
         };
         let (mut cur, want) = (pick(&current), pick(&wanted));
         if view.index_flags.is_none() {
@@ -381,20 +379,26 @@ impl OpLog<'_> {
                 };
             }
         }
-        let is_nowhere =
-            |q: &&BString| !cur.keys().chain(want.keys()).any(|p| flat::path_is_within(p.as_ref(), q.as_ref()));
-        let mut nowhere: Vec<&BString> = paths.iter().filter(is_nowhere).collect();
-        if want.is_empty() && nowhere.is_empty() {
-            nowhere = paths.iter().collect();
+        // (Naming a file and leaving it out is no mistake.)
+        let is_nowhere = |arg: &&PathArg| {
+            !cur.keys().chain(want.keys()).any(|p| arg.matches(p.as_ref()))
+                && !current.keys().chain(wanted.keys()).any(|p| arg.matches(p.as_ref()) && paths.leaves_out(p.as_ref()))
+        };
+        let mut nowhere: Vec<&PathArg> = paths.args.iter().filter(is_nowhere).collect();
+        if want.is_empty() && !cur.is_empty() && nowhere.is_empty() {
+            nowhere = paths.args.iter().collect();
         }
         if !nowhere.is_empty() {
             bail!(
                 "checkpoint {} has no files under {}",
                 target.short_id(),
-                nowhere.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                nowhere.iter().map(|arg| arg.text.as_str()).collect::<Vec<_>>().join(", ")
             );
         }
-        let changed: Vec<String> = flat::diff(&cur, &want).into_iter().map(|c| c.path.to_string()).collect();
+        let changes = flat::diff(&cur, &want);
+        let written = changes.iter().filter(|c| c.new.is_some()).map(|c| &c.path);
+        repo.keep_left_out(paths, written, &FlatTree::new())?;
+        let changed: Vec<String> = changes.into_iter().map(|c| c.path.to_string()).collect();
         let attributes = attributes_then(repo, &wanted, &flat_of(repo, &view.index_tree)?, &current)?;
         repo.apply_worktree(&cur, &want, &attributes)?;
         let op = tx.commit(&format!("restore {} file(s) from checkpoint {}", changed.len(), target.short_id()))?;

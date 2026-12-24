@@ -26,6 +26,7 @@ pub mod hooks;
 pub mod impact;
 pub mod index;
 pub mod log;
+pub mod magic;
 pub mod maintenance;
 pub mod marks;
 pub mod merge;

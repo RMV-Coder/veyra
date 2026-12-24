@@ -210,7 +210,7 @@ fn checkpoints_recover_deleted_untracked_files() {
     );
 
     std::fs::remove_file(fx.root().join("notes/draft.md")).unwrap();
-    let (_, _, changed) = log.restore_checkpoint(&cp.id, &[], false, "veyra checkpoint restore").unwrap();
+    let (_, _, changed) = log.restore_checkpoint(&cp.id, &Pathspec::all(), false, "veyra checkpoint restore").unwrap();
     assert_eq!(changed, vec!["notes/draft.md".to_owned()]);
     assert_eq!(fx.read("notes/draft.md").as_deref(), Some("four hours of work\n"));
 }

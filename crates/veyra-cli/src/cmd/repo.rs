@@ -8,7 +8,7 @@ use veyra_core::commit::CommitRequest;
 use veyra_core::index::RemoveOptions;
 use veyra_core::{HeadState, Repo};
 
-use super::{given_paths, journal, maybe_auto_checkpoint, pathspec, plural};
+use super::{given_paths, journal, maybe_auto_checkpoint, pathspec, pathspec_from_here, plural};
 use crate::cli::{CommitArgs, RestoreArgs, RmArgs};
 use crate::{Ctx, ui};
 
@@ -275,7 +275,7 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) 
 pub fn rm(ctx: &Ctx, args: RmArgs) -> Result<()> {
     let repo = ctx.repo()?;
     let paths = given_paths(ctx, args.paths, args.pathspec_from_file.as_deref(), args.pathspec_file_nul)?;
-    let spec = pathspec(ctx, &repo, &paths)?;
+    let spec = pathspec_from_here(ctx, &repo, &paths)?;
     let options = RemoveOptions {
         cached: args.cached,
         force: args.force,
@@ -357,7 +357,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
                 ui::hint(&format!(
                     "{} staged changes; `veyra restore --staged --worktree {}` discards those too",
                     if staged == 1 { "1 path has".to_owned() } else { format!("{staged} paths have") },
-                    paths.join(" ")
+                    paths.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(" ")
                 ));
             }
         }
@@ -370,6 +370,12 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A path argument as it can be typed: shells have their own ideas about what `!`, `(` or `*` mean.
+fn quoted(path: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "./_-\\:".contains(c);
+    if path.chars().all(plain) { path.to_owned() } else { format!("'{path}'") }
 }
 
 /// `checkout <commit> -- <paths>`: unlike `restore --source`, it also stages the files, and it leaves files
@@ -730,7 +736,7 @@ pub fn clean(ctx: &Ctx, force: bool, dry_run: bool, dirs: bool, paths: Vec<Strin
             "refusing to clean without -f or -n (clean.requireForce)\n  hint: `veyra clean -n` shows what would go; removed files are checkpointed, so `veyra undo` restores them"
         );
     }
-    let spec = pathspec(ctx, &repo, &paths)?;
+    let spec = pathspec_from_here(ctx, &repo, &paths)?;
     let removed = if dry_run {
         repo.clean(&spec, dirs, true)?
     } else {

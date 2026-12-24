@@ -62,9 +62,13 @@ and what is not supported yet.
   `add -u` and `commit -a` with such files changed. One deliberate difference: for an ignored
   file or directory with such a name, `veyra add` stops with the usual message, while Git skips
   it silently.
-* **Pathspec magic.** Git's `:(exclude)a`, `:!a`, `:^a`, `:/a` and the like aren't supported yet. Every command that
-  takes paths refuses an argument that starts with a colon and does nothing, and so do lists of paths from a file. Git gives
-  every leading colon a meaning (`:a` is `a`), so a file whose name starts with one is `./:name` for both.
+* **Pathspec magic.** The suite gives Git and Veyra the same exclusions (`:!a`, `:^a`, `:(exclude)a`), `:/a`, `:(top)`,
+  `:(icase)`, `:(literal)`, `:(glob)` and combinations, from the top and from a directory, and compares the index, the
+  files and the success of `add`, `restore` (with `--staged`, `--worktree` and `--source`), `checkout`, `reset`, `rm` and
+  `clean`, and the output of `diff`, `grep` and `log`. Deliberate differences: `clean` keeps a file that is left out in an
+  untracked directory (Git deletes the directory); a file that is left out is never replaced by a directory or the other
+  way round, but the command refuses; and `:!a/` leaves out `a` also if it is a file. `:(attr:…)` isn't supported, and
+  neither is any magic in `submodule`, `rerere forget`, `ai resolve` and `intent suggest`: those refuse it.
 * **Restoring files.** The suite compares the index with its marks, `git status`, the files and the success of
   `restore` with Git's, with `--staged`, `--worktree`, both, `--source` and lists of paths: files that are edited, staged,
   staged and then edited, missing, only going to be added, in conflict, marked or outside the sparse checkout, tracked files

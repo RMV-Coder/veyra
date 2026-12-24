@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::Repo;
 use veyra_core::checkout::{ResetMode, SwitchTarget};
+use veyra_core::magic::is_magic;
 use veyra_core::merge::MergeOutcome;
 use veyra_core::refs::{branch_full_name, tag_full_name};
 
@@ -306,6 +307,17 @@ fn previous_branch(repo: &Repo) -> Result<String> {
         .context("no previous branch")
 }
 
+/// Fail if `:/text`, which is a commit with that text in its message, also names tracked files as `:/path`.
+fn refuse_commit_or_path(ctx: &Ctx, repo: &Repo, arg: &str) -> Result<()> {
+    if arg.starts_with(":/")
+        && let Ok(spec) = pathspec(ctx, repo, &[arg.to_owned()])
+        && repo.flat_index()?.keys().any(|p| spec.matches(p.as_ref()))
+    {
+        bail!("'{arg}' is both a commit and a path\n  hint: put `--` before the paths, or name the commit by its id");
+    }
+    Ok(())
+}
+
 /// `checkout <commit> <paths>` or `checkout <paths>`, without `--`: `first` and `more` as a commit, if there
 /// is one, and paths.
 fn split_commit_and_paths(
@@ -321,6 +333,7 @@ fn split_commit_and_paths(
     let repo = ctx.repo()?;
     let first = first.unwrap_or_default();
     if repo.rev_parse_tree(&first).is_ok() {
+        refuse_commit_or_path(ctx, &repo, &first)?;
         if ctx.cwd.join(&first).symlink_metadata().is_ok() {
             bail!("'{first}' is both a commit and a file\n  hint: put `--` before the paths");
         }
@@ -366,7 +379,9 @@ pub fn checkout(
         return switch(ctx, Some(target), None, true, force);
     }
     // Not a branch or commit: maybe a path, like `git checkout file.txt`.
-    veyra_core::worktree::refuse_magic(std::slice::from_ref(&target))?;
+    if is_magic(&target) {
+        return super::repo::restore(ctx, crate::cli::RestoreArgs { paths: vec![target], ..Default::default() });
+    }
     if repo.flat_index()?.keys().any(|p| {
         veyra_core::flat::path_is_within(p.as_ref(), repo.to_repo_path(&ctx.cwd, &target).unwrap_or_default().as_ref())
     }) {
@@ -507,6 +522,9 @@ pub fn merge(
 
 pub fn reset(ctx: &Ctx, soft: bool, hard: bool, target: Option<String>, paths: Vec<String>) -> Result<()> {
     let repo = ctx.repo()?;
+    if let Some(target) = target.as_deref().filter(|t| !soft && !hard && repo.rev_parse_commit(t).is_ok()) {
+        refuse_commit_or_path(ctx, &repo, target)?;
+    }
     // `veyra reset <paths>` / `veyra reset -- <paths>`: unstage.
     let target_is_commit = target.as_deref().is_some_and(|t| repo.rev_parse_commit(t).is_ok());
     if !paths.is_empty() || (target.is_some() && !target_is_commit) {

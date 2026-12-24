@@ -249,6 +249,7 @@ impl Repo {
         let current = pick(&snapshot.flat);
         let target = pick(&source);
         let changes = flat::diff(&current, &target);
+        self.keep_left_out(spec, changes.iter().filter(|c| c.new.is_some()).map(|c| &c.path), &FlatTree::new())?;
         self.make_way_for_restored(&changes)?;
         let changed: Vec<BString> = changes.into_iter().map(|c| c.path).collect();
         let on_disk = |p: &BString| snapshot.flat.contains_key(p) && !current.contains_key(p);
@@ -291,6 +292,7 @@ impl Repo {
         let target = pick(&source);
         let changes = flat::diff(&current, &target);
         self.refuse_unsaved(&selected, &changes, (&index, &source), &snapshot, options)?;
+        self.keep_left_out(spec, target.keys(), &index)?;
         self.make_way_for_restored(&changes)?;
 
         let mut new_index = index.clone();
@@ -375,6 +377,37 @@ impl Repo {
         Ok(id.transpose()? == Some(entry.id))
     }
 
+    /// Refuse if writing the files `written` into the worktree, and into `index`, would need the place of a file
+    /// that `spec` leaves out. (Git deletes such a file.)
+    pub fn keep_left_out<'a>(
+        &self,
+        spec: &Pathspec,
+        written: impl Iterator<Item = &'a BString> + Clone,
+        index: &FlatTree,
+    ) -> Result<()> {
+        if !spec.has_exclusions() {
+            return Ok(());
+        }
+        let mut there: BTreeSet<BString> = index.keys().cloned().collect();
+        let workdir = self.workdir()?;
+        for path in written.clone() {
+            let metadata = |p: &BString| -> Result<_> {
+                Ok(workdir.join(crate::repo::fs_path(p.as_ref())?).symlink_metadata().ok())
+            };
+            for dir in ancestors(path) {
+                if metadata(&dir)?.is_some_and(|md| !md.is_dir()) {
+                    there.insert(dir);
+                }
+            }
+            if metadata(path)?.is_some_and(|md| md.is_dir()) && !self.is_through_link(path.as_ref())? {
+                let mut files = Vec::new();
+                files_below(workdir, path, &mut files)?;
+                there.extend(files);
+            }
+        }
+        crate::index::refuse_to_replace_left_out(spec, written, &there)
+    }
+
     /// Refuse if one of `changes` writes a file where there is a directory with files that `changes` doesn't
     /// delete. Empty directories there are removed.
     fn make_way_for_restored(&self, changes: &[PathChange]) -> Result<()> {
@@ -426,7 +459,8 @@ impl Repo {
         for arg in &spec.args {
             let mut left_out = false;
             let mut matched = false;
-            for (path, entry) in source.iter().filter(|(p, _)| arg.matches(p.as_ref())) {
+            // (Unlike elsewhere, it is a mistake in Git to name what is left out.)
+            for (path, entry) in source.iter().filter(|(p, _)| arg.matches(p.as_ref()) && spec.matches(p.as_ref())) {
                 if left_alone(path, entry) {
                     left_out = true;
                 } else {
@@ -453,6 +487,7 @@ impl Repo {
         if writes.is_empty() {
             return Ok(Vec::new());
         }
+        self.keep_left_out(spec, writes.iter().map(|(p, _)| p), &index)?;
         let in_the_way = self.make_way_for(&writes, &snapshot, force)?;
         self.delete_from_worktree(&in_the_way)?;
         for (path, _) in writes.iter().filter(|(_, e)| e.is_some_and(|e| e.kind != EntryKind::Commit)) {
@@ -561,6 +596,10 @@ impl Repo {
             Some(selected) => selected.contains(p),
             None => spec.matches(p.as_ref()),
         };
+        if spec.has_exclusions() {
+            let there: BTreeSet<BString> = index.keys().chain(conflicts.paths()).cloned().collect();
+            crate::index::refuse_to_replace_left_out(spec, source.keys().filter(|p| is_selected(p)), &there)?;
+        }
         let mut new_index = index.clone();
         let mut changed = Vec::new();
         for change in flat::diff(&index, &source) {
@@ -614,7 +653,10 @@ fn select_to_restore(
     // A file that is only going to be added is in the index without content. That isn't what its owner wants back.
     let intents = marks.intents().map(|(p, _)| p).filter(|_| staged);
     let tracked = index.keys().chain(source.keys()).chain(intents);
-    let mut found: BTreeSet<&BString> = tracked.filter(|p| spec.matches(p.as_ref())).collect();
+    // Naming a file and leaving it out is no mistake.
+    let mut selected: BTreeSet<&BString> = tracked.filter(|p| spec.selects(p.as_ref())).collect();
+    selected.extend(conflicts.paths().filter(|p| spec.leaves_out(p.as_ref())));
+    let mut found: BTreeSet<&BString> = selected.iter().copied().filter(|p| spec.matches(p.as_ref())).collect();
     let in_conflict_here = |p: &&BString| spec.matches(p.as_ref()) && (staged || !source.contains_key(*p));
     let unmerged: BTreeSet<&BString> = conflicts.paths().filter(in_conflict_here).collect();
     if staged {
@@ -631,7 +673,9 @@ fn select_to_restore(
             if let Some(path) = unmerged.iter().find(|p| arg.matches(p.as_ref())) {
                 return Err(in_conflict(path));
             }
-            unmatched.push(format!("'{}'", arg.text));
+            if !selected.iter().any(|p| spec.leaves_out(p.as_ref()) && arg.matches(p.as_ref())) {
+                unmatched.push(format!("'{}'", arg.text));
+            }
         } else if paths.all(|p| left_alone(p)) {
             return Err(kept_by_mark(&arg.text));
         }

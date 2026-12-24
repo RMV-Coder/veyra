@@ -17,6 +17,7 @@ use gix::objs::tree::EntryKind;
 use crate::Repo;
 use crate::conflicts::IndexConflicts;
 use crate::flat::{self, FlatEntry, FlatTree, PathChange};
+use crate::magic::{self, Magic, Wildcards};
 use crate::marks::MarkedChanges;
 
 /// Index-vs-worktree differences for tracked files, plus untracked files.
@@ -104,13 +105,25 @@ impl Default for SnapshotOptions {
     }
 }
 
-/// Paths selected by the user: files, directories, or wildcards like `*.rs`.
+/// Paths selected by the user: files, directories, or wildcards like `*.rs`, without those that are left out with
+/// `:!path`. See [`magic`] for what else an argument can say.
 #[derive(Debug, Clone)]
 pub struct Pathspec {
     /// Select everything, whatever `args` says.
     all: bool,
-    /// The individual arguments, also for "did not match" errors.
+    /// The individual arguments that select something, also for "did not match" errors.
     pub args: Vec<PathArg>,
+    /// Those that take something away from that.
+    excluded: Vec<PathArg>,
+}
+
+/// How [`Pathspec::read`] takes the arguments, where commands differ.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PathReading {
+    /// Exclusions alone are taken from the current directory, not from the whole repository.
+    pub from_here: bool,
+    /// Arguments without magic are names, even if they have wildcard characters.
+    pub names: bool,
 }
 
 /// One path argument. Like in Git, it selects the file or directory of that very name and, if it
@@ -123,6 +136,8 @@ pub struct PathArg {
     /// The argument as a repository path.
     pub path: BString,
     wildcard: Option<Wildcard>,
+    /// From this byte on, upper and lower case are the same. The part before is the current directory.
+    any_case_from: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,14 +146,44 @@ struct Wildcard {
     /// the current directory, so it is a name even if it has wildcard characters.
     dir: BString,
     pattern: BString,
+    /// `*` and `?` don't match a slash, but `**` does.
+    glob: bool,
+    any_case: bool,
+}
+
+impl Wildcard {
+    fn matches(&self, path: &BStr) -> bool {
+        use gix::glob::{wildmatch, wildmatch::Mode};
+        let Some(rest) = path.strip_prefix(self.dir.as_bytes()) else { return false };
+        if !self.glob && !self.any_case {
+            return glob::matches(&self.pattern, rest);
+        }
+        let mut mode = Mode::empty();
+        mode.set(Mode::NO_MATCH_SLASH_LITERAL, self.glob);
+        mode.set(Mode::IGNORE_CASE, self.any_case);
+        wildmatch(self.pattern.as_ref(), rest.as_bstr(), mode)
+    }
 }
 
 impl PathArg {
+    fn name(text: impl Into<String>, path: BString) -> Self {
+        PathArg { text: text.into(), path, wildcard: None, any_case_from: None }
+    }
+
     pub fn matches(&self, path: &BStr) -> bool {
-        flat::path_is_within(path, self.path.as_ref())
-            || self.wildcard.as_ref().is_some_and(|w| {
-                path.strip_prefix(w.dir.as_bytes()).is_some_and(|rest| glob::matches(&w.pattern, rest))
-            })
+        self.names(path) || self.wildcard.as_ref().is_some_and(|w| w.matches(path))
+    }
+
+    /// Is `path` the file or directory with the name of this argument, or in that directory?
+    fn names(&self, path: &BStr) -> bool {
+        let len = self.path.len();
+        len == 0
+            || path.len() >= len && self.same_start(path, self.path.iter()) && path.get(len).is_none_or(|b| *b == b'/')
+    }
+
+    /// Is `path` in the directory with the name of this argument?
+    pub fn is_directory_of(&self, path: &BStr) -> bool {
+        self.names(path) && path.len() > self.path.len()
     }
 
     /// Does this argument have wildcard characters?
@@ -148,18 +193,24 @@ impl PathArg {
 
     /// Does this select `path` and also everything that could be below it?
     fn covers(&self, path: &BStr) -> bool {
-        flat::path_is_within(path, self.path.as_ref())
-            || self.wildcard.as_ref().is_some_and(|w| w.pattern.ends_with(b"*")) && self.matches(path)
+        self.names(path)
+            || self.wildcard.as_ref().is_some_and(|w| !w.glob && w.pattern.ends_with(b"*") && w.matches(path))
     }
 
     /// Could this select something below the directory `dir` (which ends with a slash)?
     fn reaches_into(&self, dir: &BStr) -> bool {
-        self.path.starts_with(dir.as_bytes())
+        self.names(dir)
+            || self.path.len() >= dir.len() && self.same_start(dir, self.path.iter())
             || self.wildcard.as_ref().is_some_and(|w| {
                 // Everything that it matches starts with the part before the first wildcard.
-                let start = w.dir.iter().chain(w.pattern.iter().take_while(|c| !b"*?[".contains(c)));
-                dir.iter().zip(start).all(|(a, b)| a == b)
+                self.same_start(dir, w.dir.iter().chain(w.pattern.iter().take_while(|c| !b"*?[\\".contains(c))))
             })
+    }
+
+    /// Are `path` and `name` the same as far as both go?
+    fn same_start<'a>(&self, path: &BStr, name: impl Iterator<Item = &'a u8>) -> bool {
+        let any_case = |at: usize| self.any_case_from.is_some_and(|from| at >= from);
+        path.iter().zip(name).enumerate().all(|(at, (a, b))| a == b || any_case(at) && a.eq_ignore_ascii_case(b))
     }
 }
 
@@ -171,53 +222,92 @@ pub fn has_wildcards(text: &str) -> bool {
 impl Pathspec {
     /// Match everything.
     pub fn all() -> Self {
-        Pathspec { all: true, args: Vec::new() }
+        Pathspec { all: true, args: Vec::new(), excluded: Vec::new() }
     }
 
     /// Match exactly these repository paths (and what is below them). They are names, never
     /// wildcards, so this is the one to use for paths that don't come from the user.
     pub fn literal<'a>(paths: impl IntoIterator<Item = &'a BString>) -> Self {
-        let args = paths
-            .into_iter()
-            .map(|p| PathArg { text: p.to_str_lossy().into_owned(), path: p.clone(), wildcard: None })
-            .collect();
-        Pathspec { all: false, args }
+        let args = paths.into_iter().map(|p| PathArg::name(p.to_str_lossy(), p.clone())).collect();
+        Pathspec { all: false, args, excluded: Vec::new() }
     }
 
-    /// Build a pathspec from user arguments relative to `cwd`. Fails for [pathspec magic](refuse_magic).
+    /// Build a pathspec from user arguments relative to `cwd`.
     pub fn new(repo: &Repo, cwd: &Path, args: &[String]) -> Result<Self> {
+        Self::read(repo, cwd, args, PathReading::default())
+    }
+
+    /// [`Self::new`], for commands that take the arguments in another way.
+    pub fn read(repo: &Repo, cwd: &Path, args: &[String], how: PathReading) -> Result<Self> {
         if args.is_empty() {
             return Ok(Self::all());
         }
-        refuse_magic(args)?;
-        let args = args
-            .iter()
-            .map(|arg| {
-                if has_wildcards(arg) {
-                    wildcard_arg(repo, cwd, arg)
-                } else {
-                    Ok(PathArg { text: arg.clone(), path: repo.to_repo_path(cwd, arg)?, wildcard: None })
-                }
-            })
-            .collect::<Result<Vec<PathArg>>>()?;
-        for arg in &args {
-            refuse_directory_elsewhere(repo, arg)?;
+        let mut spec = Pathspec { all: false, args: Vec::new(), excluded: Vec::new() };
+        for text in args {
+            let (mut magic, path) = magic::parse(text)?;
+            if how.names && !magic::is_magic(text) {
+                magic.wildcards = Wildcards::Literal;
+            }
+            let dir = if magic.top { repo.workdir()? } else { cwd };
+            // Only the magic is left without a path: `:/`, `:!` or `:`.
+            let path = if path.is_empty() && path.len() < text.len() { "." } else { path };
+            let wild = magic.wildcards != Wildcards::Literal && has_wildcards(path);
+            if cfg!(not(windows)) && wild && magic::is_magic(text) && path.contains('\\') {
+                bail!(
+                    "'{text}': a backslash in a pattern isn't supported\n  hint: `:(literal)` takes wildcards as they are"
+                );
+            }
+            let arg = if wild || magic.icase {
+                wildcard_arg(repo, dir, path, magic)
+            } else {
+                repo.to_repo_path(dir, path).map(|path| PathArg::name("", path))
+            };
+            // (An error only knows the part after the magic.)
+            let mut arg = arg.map_err(|err| if path == text { err } else { anyhow!("'{text}': {err}") })?;
+            arg.text = text.clone();
+            if magic.exclude {
+                spec.excluded.push(arg);
+            } else {
+                refuse_directory_elsewhere(repo, &arg)?;
+                spec.args.push(arg);
+            }
         }
-        Ok(Pathspec { all: false, args })
-    }
-
-    pub fn is_all(&self) -> bool {
-        self.all || self.args.iter().any(|a| a.path.is_empty())
+        if spec.args.is_empty() {
+            spec.args.push(match how.from_here {
+                true => PathArg::name(".", repo.to_repo_path(cwd, ".")?),
+                false => PathArg::name(":/", BString::default()),
+            });
+        }
+        Ok(spec)
     }
 
     pub fn matches(&self, path: &BStr) -> bool {
+        self.selects(path) && !self.leaves_out(path)
+    }
+
+    /// Does an argument select `path`, whether or not another one leaves it out?
+    pub fn selects(&self, path: &BStr) -> bool {
         self.all || self.args.iter().any(|a| a.matches(path))
+    }
+
+    /// Is `path` one of those that are left out with `:!path`?
+    pub fn leaves_out(&self, path: &BStr) -> bool {
+        self.excluded.iter().any(|a| a.matches(path))
+    }
+
+    /// Is there anything that is left out? (It can be that it doesn't exist.)
+    pub fn has_exclusions(&self) -> bool {
+        !self.excluded.is_empty()
     }
 
     /// Does this select `path` and also everything that could be below it? (It can be that it does,
     /// although this says no.)
     pub fn covers(&self, path: &BStr) -> bool {
-        self.all || self.args.iter().any(|a| a.covers(path))
+        (self.all || self.args.iter().any(|a| a.covers(path)))
+            && (self.excluded.is_empty() || {
+                let dir = BString::from([path.as_bytes(), b"/"].concat());
+                !self.excluded.iter().any(|a| a.matches(path) || a.reaches_into(dir.as_ref()))
+            })
     }
 
     /// Could this select something below the directory `dir` (which ends with a slash)?
@@ -226,27 +316,16 @@ impl Pathspec {
     }
 }
 
-/// Fail if one of these path arguments uses Git's pathspec magic: `:(exclude)a`, `:!a`, `:^a`, `:/a`, and also `:a`
-/// and `:`, as anything that starts with a colon is special to Git. None of it is supported yet. Taken as a name,
-/// `:!a` would select nothing, and `restore . ':!a'` would overwrite just the file to be left out.
-///
-/// Everything that takes paths from the user goes through here: [`Pathspec::new`], or this directly if the paths
-/// are looked up in another way. Support for magic would start here too, with what an argument means.
+/// Fail if one of these path arguments uses Git's pathspec magic, for the commands that don't support it: those that
+/// don't look paths up with a [`Pathspec`]. Taken as a name, `:!a` would select nothing, and `a` wouldn't be left out.
 pub fn refuse_magic(args: &[String]) -> Result<()> {
-    match args.iter().find(|arg| arg.starts_with(':')) {
-        Some(arg) => bail!("{}", unsupported_magic(arg)),
+    match args.iter().find(|arg| magic::is_magic(arg)) {
+        Some(arg) => bail!(
+            "'{arg}' uses Git's pathspec magic, which isn't supported by this command\n  \
+             hint: a file of that name is `./{arg}`"
+        ),
         None => Ok(()),
     }
-}
-
-/// Is this Git's pathspec magic, even where a revision is expected? (There, `:/text` is a commit with that text, and
-/// `:path` a file in the index.)
-pub fn is_certainly_magic(arg: &str) -> bool {
-    arg == ":/" || [":(", ":!", ":^"].iter().any(|magic| arg.starts_with(magic))
-}
-
-pub(crate) fn unsupported_magic(arg: &str) -> String {
-    format!("'{arg}' uses Git's pathspec magic, which isn't supported\n  hint: a file of that name is `./{arg}`")
 }
 
 /// The path arguments in a file made for `--pathspec-from-file`: one per line, in double quotes with C-style
@@ -295,8 +374,8 @@ fn refuse_directory_elsewhere(repo: &Repo, arg: &PathArg) -> Result<()> {
     Ok(())
 }
 
-/// A user argument with wildcard characters, relative to `cwd`.
-fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str) -> Result<PathArg> {
+/// A path that a user gave, with wildcard characters or in any case, relative to `cwd`.
+fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str, magic: Magic) -> Result<PathArg> {
     let slashed = arg.replace('\\', "/");
     let typed = Path::new(&slashed);
     // An absolute path starts from the part of it that exists, a relative one from `cwd`.
@@ -328,14 +407,18 @@ fn wildcard_arg(repo: &Repo, cwd: &Path, arg: &str) -> Result<PathArg> {
     // If it names something that exists, take the spelling on disk, as for any other path.
     let path = if cwd.join(&slashed).exists() { repo.to_repo_path(cwd, &slashed).unwrap_or(name) } else { name };
     let pattern = parts[dir_len..].join("/");
-    let wildcard = has_wildcards(&pattern).then(|| {
-        let mut dir = parts[..dir_len].join("/");
-        if !dir.is_empty() {
-            dir.push('/');
-        }
-        Wildcard { dir: dir.into(), pattern: pattern.into() }
+    let mut dir = parts[..dir_len].join("/");
+    if !dir.is_empty() {
+        dir.push('/');
+    }
+    let any_case_from = magic.icase.then_some(dir.len());
+    let wildcard = (magic.wildcards != Wildcards::Literal && has_wildcards(&pattern)).then(|| Wildcard {
+        dir: dir.into(),
+        pattern: pattern.into(),
+        glob: magic.wildcards == Wildcards::Glob,
+        any_case: magic.icase,
     });
-    Ok(PathArg { text: arg.to_owned(), path, wildcard })
+    Ok(PathArg { text: arg.to_owned(), path, wildcard, any_case_from })
 }
 
 /// Does a configured `pattern` (a file, a directory, or a wildcard; relative to the repository's
@@ -523,27 +606,126 @@ mod pathspec_tests {
     }
 
     #[test]
-    fn magic_is_refused() {
+    fn magic() {
+        let slashes = ["src/[id]/page.tsx", "src/i/page.tsx", "src/a/page.tsx"];
+        // From the top, or from the current directory.
+        assert_eq!(selected("src/b", ":/k"), ["k"]);
+        assert_eq!(selected("src/b", ":(top)src/b"), ["src/b/x.rs"]);
+        assert_eq!(selected("src/b", ":"), ["src/b/x.rs"]);
+        assert_eq!(selected("src/b", ":x.rs"), ["src/b/x.rs"]);
+        assert_eq!(selected("src/b", ":/").len(), 7);
+        assert_eq!(selected("src/b", ":/*.rs"), ["src/b/x.rs"]);
+        // Names and patterns.
+        assert_eq!(selected("", ":(literal)src/[id]/page.tsx"), ["src/[id]/page.tsx"]);
+        assert_eq!(selected("", ":(glob)src/[id]/page.tsx"), ["src/[id]/page.tsx", "src/i/page.tsx"]);
+        assert!(selected("", ":(literal)*.rs").is_empty());
+        assert_eq!(selected("", ":(glob)*"), ["k"]);
+        assert_eq!(selected("", ":(glob)src/*/page.tsx"), slashes);
+        assert_eq!(selected("", ":(glob)src/*"), ["src/[idx]"]);
+        assert_eq!(selected("", ":(glob)**/page.tsx"), slashes);
+        assert_eq!(selected("", ":(glob)src/**/*.rs"), ["src/b/x.rs"]);
+        assert_eq!(selected("", ":(glob)src/b"), ["src/b/x.rs"]);
+        assert!(selected("", ":(glob)**/b").is_empty(), "a pattern matches files, not directories");
+        // Upper and lower case, but not in the current directory.
+        assert_eq!(selected("", ":(icase)SRC/B"), ["src/b/x.rs"]);
+        assert_eq!(selected("src", ":(icase)*.RS"), ["src/b/x.rs"]);
+        assert_eq!(selected("src/b", ":(icase)../A/Page.TSX"), ["src/a/page.tsx"]);
+        assert_eq!(selected("", ":(icase,literal)SRC/[ID]"), ["src/[id]/page.tsx", "src/[id]/deep/q.tsx"]);
+        assert!(selected("", ":(icase,glob)SRC/*.TSX").is_empty());
+        let spec = Pathspec {
+            all: false,
+            args: vec![PathArg { any_case_from: Some(4), ..PathArg::name("", "Src/B".into()) }],
+            excluded: Vec::new(),
+        };
+        assert!(spec.matches("Src/b/x".into()) && !spec.matches("src/b/x".into()) && !spec.matches("Src/bb".into()));
+    }
+
+    #[test]
+    fn exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        std::fs::create_dir_all(dir.path().join("d/[id]")).unwrap();
+        let read = |cwd: &str, args: &str, how: PathReading| {
+            let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+            let spec = Pathspec::read(&repo, &dir.path().join(cwd), &args, how).unwrap();
+            let paths = ["f", "d/f", "d/[id]/p", "d/i/p", "e/f"];
+            paths.into_iter().filter(|p| spec.matches((*p).into())).collect::<Vec<_>>()
+        };
+        let default = PathReading::default();
+        assert_eq!(read("", ". :!f", default), ["d/f", "d/[id]/p", "d/i/p", "e/f"]);
+        assert_eq!(read("", ":!f .", default), ["d/f", "d/[id]/p", "d/i/p", "e/f"]);
+        assert_eq!(read("", "d :!d/[id]", default), ["d/f", "d/i/p"]);
+        assert_eq!(read("", "d :!d/[id]/p", default), ["d/f"]);
+        assert_eq!(read("", "d :(exclude,literal)d/[id]/p", default), ["d/f", "d/i/p"]);
+        assert_eq!(read("", ". :!*f", default), ["d/[id]/p", "d/i/p"]);
+        assert_eq!(read("", ". :(exclude,glob)*", default), ["d/f", "d/[id]/p", "d/i/p", "e/f"]);
+        assert!(read("", "f :!f", default).is_empty());
+        assert_eq!(read("d", ":!f", default), ["f", "d/[id]/p", "d/i/p", "e/f"]);
+        assert_eq!(read("d", ":!f", PathReading { from_here: true, ..default }), ["d/[id]/p", "d/i/p"]);
+        assert!(read("d", ":!", PathReading { from_here: true, ..default }).is_empty());
+        // Wildcards only with magic.
+        let names = PathReading { names: true, ..default };
+        assert_eq!(read("", "d/[id]/p", names), ["d/[id]/p"]);
+        assert_eq!(read("", ". :!*f", names), ["d/[id]/p", "d/i/p"]);
+        assert!(read("", "*f", names).is_empty());
+    }
+
+    /// What `covers` and `reaches_into` say is true, so that whole directories can be taken or passed over.
+    #[test]
+    fn directories_are_only_taken_as_a_whole_if_nothing_in_them_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let paths = ["a", "b/a", "b/c/a", "b/c/d", "B/c", "bc/a"];
+        let args = [
+            ".",
+            ":!a",
+            ":!b/c",
+            ":!b/c/d",
+            ":!*/d",
+            ":(exclude,glob)b/*",
+            ":(exclude,icase)B/C/A",
+            "b",
+            ":(icase)B",
+            ":(glob)b/*",
+            ":(glob)**/a",
+            "b*",
+        ];
+        for first in args {
+            for second in args {
+                let spec = Pathspec::new(&repo, dir.path(), &[first.into(), second.into()]).unwrap();
+                for d in ["b", "b/c", "B", "bc"] {
+                    let inside: Vec<&str> = paths.into_iter().filter(|p| p.starts_with(&format!("{d}/"))).collect();
+                    let is_selected = |p: &&str| spec.matches((*p).into());
+                    if spec.covers(d.into()) {
+                        assert!(inside.iter().all(is_selected), "{first} {second} covers {d}");
+                    }
+                    if !spec.covers(d.into()) && !spec.reaches_into(format!("{d}/").as_str().into()) {
+                        assert!(!inside.iter().any(is_selected), "{first} {second} doesn't reach into {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magic_that_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), Some("main")).unwrap();
         let new = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             Pathspec::new(&repo, dir.path(), &args).map_err(|err| err.to_string())
         };
-        for magic in
-            [":(exclude)a", ":(top,icase)a", ":()a", ":!a", ":^a", ":!/a", ":/", ":/a", ":!:a", "::a", ":a", ":"]
-        {
-            let err = new(&["b", magic]).unwrap_err();
-            assert!(err.starts_with(&format!("'{magic}' uses Git's pathspec magic, which isn't supported")), "{err}");
-            assert!(err.ends_with(&format!("`./{magic}`")), "{err}");
+        for wrong in [":(attr:x)a", ":(excluded)a", ":%a", ":!../a", ":(top)../a"] {
+            assert!(new(&["b", wrong]).is_err(), "{wrong}");
         }
-        // Only at the start.
-        for arg in ["./:!a", "ab:!c", "!a", "^a", "(a)"] {
-            assert!(new(&["b", arg]).is_ok(), "{arg}");
-        }
+        assert_eq!(new(&["b", r":!a\*"]).is_err(), cfg!(not(windows)));
         assert!(new(&["./:!a"]).unwrap().matches(":!a".into()));
         // Paths that don't come from the user are never magic.
         assert!(Pathspec::literal([&BString::from(":!a")]).matches(":!a".into()));
+        for magic in [":!a", ":/a", ":(top)a", ":a", ":"] {
+            assert!(refuse_magic(&["a".into(), magic.into()]).is_err(), "{magic}");
+        }
+        assert!(refuse_magic(&["./:!a".into(), "a:!".into()]).is_ok());
     }
 
     #[test]

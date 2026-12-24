@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::diff::NewSide;
-use veyra_core::{BString, flat};
+use veyra_core::flat;
+use veyra_core::worktree::{PathReading, Pathspec};
 use veyra_ops::{ApplyReport, OpLog, Operation, targets};
 
 use super::plural;
@@ -317,12 +318,13 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
             }
         }
         CheckpointCommand::Restore { id, paths, before } => {
-            veyra_core::worktree::refuse_magic(&paths)?;
+            // Plain paths are names here, not patterns.
+            let how = PathReading { names: true, ..Default::default() };
+            let spec = Pathspec::read(&repo, &ctx.cwd, &paths, how)?;
             ctx.confirm_destructive("checkpoint restore")?;
-            let rel: Vec<BString> = paths.iter().map(|p| repo.to_repo_path(&ctx.cwd, p)).collect::<Result<_>>()?;
             let op = log.find(&id)?;
             let use_before = before || op.kind != "checkpoint";
-            let (target, _, changed) = log.restore_checkpoint(&id, &rel, use_before, &ctx.argv)?;
+            let (target, _, changed) = log.restore_checkpoint(&id, &spec, use_before, &ctx.argv)?;
             if changed.is_empty() {
                 anstream::println!("Nothing to restore: those files already match checkpoint {}.", target.short_id());
             } else {

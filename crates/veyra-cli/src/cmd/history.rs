@@ -7,7 +7,8 @@ use serde_json::json;
 use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
-use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, is_certainly_magic};
+use veyra_core::magic::is_certainly_magic;
+use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards};
 use veyra_core::{FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
@@ -291,8 +292,14 @@ fn worktree_flat(repo: &Repo, tracked_in: &[&FlatTree]) -> Result<FlatTree> {
     Ok(snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect())
 }
 
-pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
+pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
     let repo = ctx.repo()?;
+    // Like in Git, `diff ':!Cargo.lock'` works without `--`.
+    if args.paths.is_empty()
+        && let Some(first) = args.revisions.iter().position(|arg| is_certainly_magic(arg))
+    {
+        args.paths = args.revisions.split_off(first);
+    }
     maybe_auto_checkpoint(ctx, &repo);
     let spec = pathspec(ctx, &repo, &args.paths)?;
     let (old, new) = match (args.staged, args.revisions.as_slice()) {

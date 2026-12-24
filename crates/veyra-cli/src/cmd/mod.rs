@@ -15,6 +15,7 @@ mod tools;
 
 use anyhow::Result;
 use veyra_core::Repo;
+use veyra_core::worktree::{PathReading, Pathspec};
 use veyra_ops::OpLog;
 
 use crate::cli::Command;
@@ -220,9 +221,15 @@ pub(crate) fn maybe_auto_checkpoint(ctx: &Ctx, repo: &Repo) {
     }
 }
 
-/// Paths given on the command line, as a pathspec relative to the current directory.
-pub(crate) fn pathspec(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Result<veyra_core::worktree::Pathspec> {
-    veyra_core::worktree::Pathspec::new(repo, &ctx.cwd, paths)
+/// Paths given on the command line, as a pathspec relative to the current directory. If there are only exclusions,
+/// they are taken from the whole repository.
+pub(crate) fn pathspec(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Result<Pathspec> {
+    Pathspec::new(repo, &ctx.cwd, paths)
+}
+
+/// [`pathspec`] for the commands where Git takes exclusions alone from the current directory: `rm`, `clean`, `grep`.
+pub(crate) fn pathspec_from_here(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Result<Pathspec> {
+    Pathspec::read(repo, &ctx.cwd, paths, PathReading { from_here: true, ..Default::default() })
 }
 
 /// The paths to work on: those on the command line, or those in the file given with `--pathspec-from-file`.
