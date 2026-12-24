@@ -66,9 +66,11 @@ and what is not supported yet.
   `:(icase)`, `:(literal)`, `:(glob)` and combinations, from the top and from a directory, and compares the index, the
   files and the success of `add`, `restore` (with `--staged`, `--worktree` and `--source`), `checkout`, `reset`, `rm` and
   `clean`, and the output of `diff`, `grep` and `log`. Deliberate differences: `clean` keeps a file that is left out in an
-  untracked directory (Git deletes the directory); a file that is left out is never replaced by a directory or the other
-  way round, but the command refuses; and `:!a/` leaves out `a` also if it is a file. `:(attr:…)` isn't supported, and
-  neither is any magic in `submodule`, `rerere forget`, `ai resolve` and `intent suggest`: those refuse it.
+  untracked directory (Git deletes the directory), and a whole untracked directory that such a pattern matches; a file
+  that is left out is never replaced by a directory or the other way round, but the command refuses; and `:!a/` leaves out
+  `a` also if it is a file. With `add src/ ':!*.log'` (not `add src`), Git skips all untracked files in `src`, because the
+  exclusion starts with `*`; Veyra adds those that aren't left out. `:(attr:…)` isn't supported, and neither is any magic in `submodule`,
+  `rerere forget`, `ai resolve` and `intent suggest`: those refuse it.
 * **Restoring files.** The suite compares the index with its marks, `git status`, the files and the success of
   `restore` with Git's, with `--staged`, `--worktree`, both, `--source` and lists of paths: files that are edited, staged,
   staged and then edited, missing, only going to be added, in conflict, marked or outside the sparse checkout, tracked files

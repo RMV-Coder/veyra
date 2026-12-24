@@ -14,7 +14,7 @@ use crate::conflicts::{IndexConflicts, in_conflict};
 use crate::flat::{self, FlatEntry, FlatTree};
 use crate::marks::{IndexMarks, Marks};
 use crate::racy;
-use crate::worktree::Pathspec;
+use crate::worktree::{Pathspec, TrackedDirectories};
 
 /// What `add` did.
 #[derive(Debug, Default, Clone)]
@@ -305,6 +305,12 @@ impl Repo {
             }
         };
 
+        let tracked: Vec<BString> = match spec.has_exclusions() {
+            true => index.entries().iter().map(|e| e.path(&index).to_owned()).collect(),
+            false => Vec::new(),
+        };
+        let tracked_dirs = TrackedDirectories::of(&tracked);
+
         // Tracked paths matching the spec also count as matches even when unchanged (git doesn't error).
         for entry in index.entries() {
             note_match(entry.path(&index));
@@ -325,7 +331,7 @@ impl Repo {
             .chain(changes.untracked.iter().map(|p| (p, true)));
         for (path, is_new) in candidates {
             note_match(path.as_ref());
-            if !spec.matches(path.as_ref()) {
+            if !spec.matches(path.as_ref()) || is_new && spec.leaves_out_untracked(path, &tracked_dirs, false) {
                 continue;
             }
             let previous = index.entry_by_path(path.as_ref()).and_then(|e| FlatEntry::kind_from_index_mode(e.mode));
@@ -346,7 +352,7 @@ impl Repo {
             }
             let fs_path = self.workdir()?.join(crate::repo::fs_path(rela.as_bstr())?);
             if fs_path.is_file() || fs_path.is_symlink() {
-                if force && spec.leaves_out(rela.as_ref()) {
+                if force && spec.leaves_out_untracked(rela, &tracked_dirs, false) {
                     continue;
                 }
                 if force {
@@ -369,8 +375,8 @@ impl Repo {
         }
 
         if spec.has_exclusions() {
-            let staged: BTreeSet<BString> = index.entries().iter().map(|e| e.path(&index).to_owned()).collect();
-            refuse_to_replace_left_out(spec, upserts.iter().map(|(p, ..)| p), &staged)?;
+            let tracked = tracked.into_iter().collect();
+            refuse_to_replace_left_out(spec, upserts.iter().map(|(p, ..)| p), &tracked)?;
         }
         batch.finish()?;
 

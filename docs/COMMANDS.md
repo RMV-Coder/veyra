@@ -44,6 +44,8 @@ their own ideas about `!`, `*` and `(`.
 | `./:a` | A file whose name starts with a colon |
 
 A pattern has to match files, not only their directory: leave out `':!*/build/*'`, not `':!*/build'` (as in Git).
+Untracked directories are the exception: `clean` keeps those that such a pattern matches, and `':(exclude,glob)a/*'` also
+leaves out what is deeper in `a`, as in Git.
 
 What is left out is never touched. **Difference:** Git's `clean` deletes a whole untracked directory with the file in it
 that should be left out, and `restore`, `checkout` and `add` replace such a file if a directory of that name has to go

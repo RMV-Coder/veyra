@@ -12,8 +12,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   `checkout`, `reset`, `rm`, `clean`, `diff`, `log`, `grep`, `archive`, `checkpoint diff` and `checkpoint restore`, and for
   lists from `--pathspec-from-file`. `diff ':!Cargo.lock'` and `grep text ':!dist'` work without `--`, as in Git.
 - What is left out is never touched. `clean -f -d . ':!build/keep'` keeps `build/keep` and deletes the rest of `build`,
-  where Git deletes the whole directory. A command that would have to put a file where one is that is left out refuses
-  before it changes anything.
+  where Git deletes the whole directory. `clean` also keeps whole untracked directories that such a pattern matches. A
+  command that would have to put a file where one is that is left out refuses before it changes anything.
 - Magic that is unknown, contradictory or not supported (`:(attr:…)`) is an error before anything happens. `submodule`,
   `rerere forget`, `ai resolve` and `intent suggest` still refuse all magic.
 - `checkout ':/text' <paths>` and `reset ':/text'` refuse if `:/text` is both a commit with that text in its message and a

@@ -1,6 +1,6 @@
 //! History views: `blame`, `log --graph`, and `clean`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
 use gix::ObjectId;
@@ -9,6 +9,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use crate::Repo;
 use crate::commit::CommitInfo;
 use crate::log::LogEntry;
+use crate::worktree::TrackedDirectories;
 
 /// One line of `blame` output.
 #[derive(Debug, Clone)]
@@ -72,22 +73,11 @@ impl Repo {
     pub fn clean(&self, paths: &crate::worktree::Pathspec, dirs: bool, dry_run: bool) -> Result<Vec<BString>> {
         let changes = self.worktree_changes()?;
         let index = self.flat_index()?;
-        let tracked_dirs: HashSet<BString> = index
-            .keys()
-            .flat_map(|p| {
-                let bytes = p.as_bytes();
-                bytes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| **b == b'/')
-                    .map(|(i, _)| BString::from(&bytes[..i]))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let tracked_dirs = TrackedDirectories::of(index.keys());
         let doomed: Vec<BString> = changes
             .untracked
             .iter()
-            .filter(|p| paths.matches(p.as_ref()))
+            .filter(|p| paths.selects(p.as_ref()) && !paths.leaves_out_untracked(p, &tracked_dirs, true))
             .filter(|p| {
                 dirs || match p.rfind_byte(b'/') {
                     None => true,

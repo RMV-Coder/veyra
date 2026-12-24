@@ -5,7 +5,7 @@
 //! passes the smudge filter — exactly the pipeline Git itself uses. This is what keeps
 //! Veyra and Git agreeing on what is "modified", especially on Windows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -115,6 +115,20 @@ pub struct Pathspec {
     pub args: Vec<PathArg>,
     /// Those that take something away from that.
     excluded: Vec<PathArg>,
+}
+
+/// The directories that have tracked files in them, for [`Pathspec::leaves_out_untracked`].
+#[derive(Debug, Default)]
+pub struct TrackedDirectories(HashSet<BString>);
+
+impl TrackedDirectories {
+    pub fn of<'a>(tracked: impl IntoIterator<Item = &'a BString>) -> Self {
+        TrackedDirectories(tracked.into_iter().flat_map(flat::ancestors).collect())
+    }
+
+    pub fn contains(&self, dir: &BString) -> bool {
+        self.0.contains(dir)
+    }
 }
 
 /// How [`Pathspec::read`] takes the arguments, where commands differ.
@@ -293,6 +307,17 @@ impl Pathspec {
     /// Is `path` one of those that are left out with `:!path`?
     pub fn leaves_out(&self, path: &BStr) -> bool {
         self.excluded.iter().any(|a| a.matches(path))
+    }
+
+    /// [`Self::leaves_out`] for an untracked file. A pattern can also leave out the directory that it is in, if there
+    /// are no `tracked` files in there: like Git, this looks for `dir/`, which `dir/*` matches, but not `di*`.
+    /// With `in_doubt` it is enough to match `dir`, for commands that would delete the file.
+    pub fn leaves_out_untracked(&self, path: &BString, tracked: &TrackedDirectories, in_doubt: bool) -> bool {
+        let leaves_out_dir = |dir: BString| {
+            let inside = BString::from([dir.as_bytes(), b"/"].concat());
+            !tracked.0.contains(&dir) && (self.leaves_out(inside.as_ref()) || in_doubt && self.leaves_out(dir.as_ref()))
+        };
+        self.leaves_out(path.as_ref()) || self.has_exclusions() && flat::ancestors(path).any(leaves_out_dir)
     }
 
     /// Is there anything that is left out? (It can be that it doesn't exist.)
@@ -705,6 +730,31 @@ mod pathspec_tests {
                 }
             }
         }
+    }
+
+    /// (What Git does is in the end-to-end tests.)
+    #[test]
+    fn untracked_directories_are_left_out_by_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let tracked = TrackedDirectories::of(&[BString::from("d/s/f")]);
+        let left_out = |args: &str, path: &str| {
+            let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+            let spec = Pathspec::new(&repo, dir.path(), &args).unwrap();
+            [false, true].map(|in_doubt| spec.leaves_out_untracked(&path.into(), &tracked, in_doubt))
+        };
+        assert_eq!(left_out(". :!n/a", "n/a"), [true, true]);
+        assert_eq!(left_out(". :!n/a", "n/b"), [false, false]);
+        assert_eq!(left_out(". :(exclude,glob)n/*", "n/s/t/a"), [true, true]);
+        assert_eq!(left_out(". :(exclude,glob)*/*", "n/s/a"), [true, true]);
+        assert_eq!(left_out(". :(exclude,glob)n/s*", "n/s/a"), [false, true]);
+        assert_eq!(left_out(". :!n/?", "n/s/a"), [false, true]);
+        assert_eq!(left_out(". :!*/s", "n/s/a"), [false, true]);
+        assert_eq!(left_out(". :(exclude,glob)*", "n/a"), [false, true]);
+        assert_eq!(left_out(". :(exclude,glob)d/*", "d/n/a"), [false, true]);
+        // These have tracked files in them.
+        assert_eq!(left_out(". :(exclude,glob)d/*", "d/s/a"), [false, false]);
+        assert_eq!(left_out("d/s :!*/s", "d/s/a"), [false, false]);
     }
 
     #[test]

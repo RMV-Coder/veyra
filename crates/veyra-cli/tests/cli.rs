@@ -8546,7 +8546,7 @@ fn pathspec_magic_selects_what_it_does_in_git() {
         ("", ":(top)d/s"),
     ];
     let commands = ["restore", "restore --staged", "restore --source=old -S -W", "checkout old --", "add", "rm -rfq"];
-    let more: [(&str, &str); 22] = [
+    let more: [(&str, &str); 27] = [
         ("", "restore --source=old . :!f :!d"),
         ("", "restore --source=old d :!d/gone"),
         ("", "discard . :!f"),
@@ -8569,6 +8569,12 @@ fn pathspec_magic_selects_what_it_does_in_git() {
         ("d", "clean -fdq :!u"),
         ("", "clean -fdq :(glob)**/x"),
         ("", "add -A . :!n/keep"),
+        // A pattern that matches an untracked directory.
+        ("", "add . :(exclude,glob)n/*"),
+        ("", "add :(exclude,glob)*/*"),
+        ("", "add n/s :!n/?"),
+        ("", "clean -fdq n :(exclude,glob)n/*"),
+        ("", "clean -fdq . :(exclude,glob)n/*"),
     ];
     let mut cases: Vec<(&str, String)> = Vec::new();
     for command in commands {
@@ -8691,6 +8697,8 @@ fn what_is_left_out_does_not_go_with_its_directory() {
     for (dir, paths, left) in [
         (".", &[".", ":!n/keep"][..], &["n/keep"][..]),
         (".", &[":!n/s/keep"], &["n/s/keep"]),
+        (".", &[".", ":!*/s"], &["n/s/keep", "n/s/y"]),
+        (".", &[".", ":(exclude,glob)**/s"], &["n/s/keep", "n/s/y"]),
         (".", &["n", ":!n/s"], &["d/n/x", "d/u", "n/s/keep", "n/s/y", "u"]),
         (".", &[".", ":(exclude,glob)**/keep"], &["n/keep", "n/s/keep"]),
         (".", &[".", ":!*keep", ":!d"], &["d/n/x", "d/u", "n/keep", "n/s/keep"]),
