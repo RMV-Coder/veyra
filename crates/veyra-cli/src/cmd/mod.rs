@@ -77,7 +77,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         }
         Add { paths, patch: true, .. } => repo::add_patch(ctx, paths),
         Add { paths, all, update, force, patch: false } => repo::add(ctx, paths, all, update, force),
-        Rm { paths, cached, force, recursive } => repo::rm(ctx, paths, cached, force, recursive),
+        Rm(args) => repo::rm(ctx, args),
         Mv { source, destination, force } => repo::mv(ctx, &source, &destination, force),
         Restore(args) => repo::restore(ctx, args),
         Discard { paths } => {
@@ -227,6 +227,20 @@ pub(crate) fn maybe_auto_checkpoint(ctx: &Ctx, repo: &Repo) {
 /// Paths given on the command line, as a pathspec relative to the current directory.
 pub(crate) fn pathspec(ctx: &Ctx, repo: &Repo, paths: &[String]) -> Result<veyra_core::worktree::Pathspec> {
     veyra_core::worktree::Pathspec::new(repo, &ctx.cwd, paths)
+}
+
+/// The paths that `--pathspec-from-file` gives. `-` reads standard input.
+pub(crate) fn read_path_list(ctx: &Ctx, file: &std::path::Path, nul: bool) -> Result<Vec<String>> {
+    use anyhow::Context;
+    let data = if file.as_os_str() == "-" {
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut data)
+            .context("could not read the paths from standard input")?;
+        data
+    } else {
+        std::fs::read(ctx.cwd.join(file)).with_context(|| format!("could not read {}", file.display()))?
+    };
+    veyra_core::worktree::parse_path_list(&data, nul)
 }
 
 /// Tell the user about conflicts Veyra resolved or recorded automatically (never silently).

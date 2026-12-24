@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
-use gix::index::entry::{Flags, Stat};
+use gix::index::State;
+use gix::index::entry::{Flags, Mode, Stat};
+use gix::objs::tree::EntryKind;
 
 use crate::Repo;
 use crate::conflicts::{IndexConflicts, in_conflict};
@@ -23,6 +25,30 @@ pub struct AddOutcome {
     /// Paths named on the command line that are ignored and were therefore not staged (no
     /// `force`). Everything else was still staged, like `git add`.
     pub ignored: Vec<String>,
+}
+
+/// How [`Repo::remove`] works.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RemoveOptions {
+    /// Only remove from the index; keep the files.
+    pub cached: bool,
+    /// Also remove files with changes.
+    pub force: bool,
+    /// Also remove the files in the directories that are named.
+    pub recursive: bool,
+    /// A path that selects nothing is not an error.
+    pub ignore_unmatch: bool,
+    /// Also remove files outside the sparse checkout, and those with the skip-worktree mark.
+    pub sparse: bool,
+}
+
+/// What `rm` removes.
+#[derive(Debug, Default, Clone)]
+pub struct Removal {
+    /// The tracked files, sorted.
+    pub paths: Vec<BString>,
+    /// The arguments that select nothing but files outside the sparse checkout. Those files stay.
+    pub outside: Vec<String>,
 }
 
 impl AddOutcome {
@@ -395,61 +421,152 @@ impl Repo {
         self.add(&Pathspec::literal(&paths), false)
     }
 
+    /// What [`Self::remove`] would remove with these options, or why it would refuse to. Changes nothing.
+    pub fn plan_removal(&self, spec: &Pathspec, options: &RemoveOptions) -> Result<Removal> {
+        let index = self.load_index()?;
+        let removal = self.select_removal(&index, spec, options)?;
+        self.check_removal(&index, &removal.paths, options)?;
+        Ok(removal)
+    }
+
     /// Remove paths from the index (and the worktree unless `cached`).
     /// Without `force`, refuses when the file has changes that would be lost.
-    pub fn remove(&self, spec: &Pathspec, cached: bool, force: bool, recursive: bool) -> Result<Vec<BString>> {
+    pub fn remove(&self, spec: &Pathspec, options: &RemoveOptions) -> Result<Removal> {
         let index = self.load_index()?;
-        let head = self.flat_head()?;
+        let removal = self.select_removal(&index, spec, options)?;
+        self.check_removal(&index, &removal.paths, options)?;
+        let targets = &removal.paths;
+        if targets.is_empty() {
+            return Ok(removal);
+        }
+        if !options.cached {
+            self.refuse_directory_in_place(&index, targets)?;
+        }
+
         let staged = flat::flat_from_index_state(&index);
-        let marks = self.marks_of(&index)?;
         let mut conflicts = IndexConflicts::of(&index);
-        let changes = self.worktree_changes()?;
-        let mut dirty = changes.dirty_tracked();
-        let marked = self.changed_marked_files(&index, |p| spec.matches(p))?;
-        dirty.extend(marked.into_iter().filter(|(_, m)| !m.deleted).map(|(p, _)| p));
-
-        let mut targets = Vec::new();
-        for arg in &spec.args {
-            let (text, rela) = (&arg.text, &arg.path);
-            let tracked = staged.keys().chain(marks.intents().map(|(p, _)| p)).chain(conflicts.paths());
-            let matches: Vec<BString> = tracked.filter(|p| arg.matches(p.as_ref())).cloned().collect();
-            if matches.is_empty() {
-                bail!("pathspec '{text}' did not match any tracked files");
-            }
-            // Files a wildcard matches are named by it; files in a named directory need -r.
-            if !recursive && matches.iter().any(|m| m != rela && flat::path_is_within(m.as_ref(), rela.as_ref())) {
-                bail!("not removing '{text}' recursively without -r");
-            }
-            targets.extend(matches);
-        }
-        targets.sort();
-        targets.dedup();
-
-        if !force {
-            // (Removing a file in conflict resolves that, so it needs no force, as in Git.)
-            for path in targets.iter().filter(|p| !conflicts.contains(p)) {
-                let staged_differs = head.get(path) != staged.get(path);
-                let worktree_differs = dirty.contains(path);
-                if !cached && (staged_differs || worktree_differs) {
-                    bail!(
-                        "'{path}' has {} changes\n  hint: use --cached to keep the file, or --force to remove it anyway",
-                        if staged_differs { "staged" } else { "local" }
-                    );
-                }
-            }
-        }
-
         let mut flat = staged.clone();
-        for path in &targets {
+        for path in targets {
             flat.remove(path);
             conflicts.remove(path);
         }
-        let marks = marks.carried(&staged, &flat).without_intents(|p| targets.binary_search(p).is_ok());
+        let marks =
+            self.marks_of(&index)?.carried(&staged, &flat).without_intents(|p| targets.binary_search(p).is_ok());
         self.write_index_with_marks(&flat, &BTreeMap::new(), &marks, &conflicts)?;
-        if !cached {
-            self.delete_from_worktree(&targets)?;
+        if !options.cached {
+            self.delete_from_worktree(targets)?;
         }
-        Ok(targets)
+        Ok(removal)
+    }
+
+    /// The tracked paths that `spec` selects for removal.
+    fn select_removal(&self, index: &State, spec: &Pathspec, options: &RemoveOptions) -> Result<Removal> {
+        let sparse = if options.sparse { None } else { self.sparse()? };
+        // For each tracked path, is it one that the sparse checkout leaves out? The mark alone counts too.
+        let mut tracked: BTreeMap<&BStr, bool> = BTreeMap::new();
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let outside = !options.sparse
+                && (entry.flags.contains(Flags::SKIP_WORKTREE) || sparse.as_ref().is_some_and(|s| !s.includes(path)));
+            *tracked.entry(path).or_default() |= outside;
+        }
+
+        let mut removal = Removal::default();
+        for arg in &spec.args {
+            let (text, rela) = (&arg.text, &arg.path);
+            let matches: Vec<(&BStr, bool)> =
+                tracked.iter().filter(|(p, _)| arg.matches(p)).map(|(p, outside)| (*p, *outside)).collect();
+            if matches.is_empty() {
+                if options.ignore_unmatch {
+                    continue;
+                }
+                bail!("pathspec '{text}' did not match any tracked files");
+            }
+            // Files a wildcard matches are named by it; files in a named directory need -r.
+            let is_inside = |m: &BStr| m != rela && flat::path_is_within(m, rela.as_ref());
+            if !options.recursive && matches.iter().any(|(m, outside)| !outside && is_inside(m)) {
+                bail!("not removing '{text}' recursively without -r");
+            }
+            // As in Git, it's no error if the sparse checkout leaves out only some of the files.
+            if matches.iter().all(|(_, outside)| *outside) && !options.ignore_unmatch {
+                removal.outside.push(text.clone());
+            }
+            removal.paths.extend(matches.iter().filter(|(_, outside)| !outside).map(|(p, _)| (*p).to_owned()));
+        }
+        removal.paths.sort();
+        removal.paths.dedup();
+        Ok(removal)
+    }
+
+    /// Refuse to remove `targets` if that would lose changes.
+    fn check_removal(&self, index: &State, targets: &[BString], options: &RemoveOptions) -> Result<()> {
+        if options.force || targets.is_empty() {
+            return Ok(());
+        }
+        let head = self.flat_head()?;
+        let staged = flat::flat_from_index_state(index);
+        let conflicts = IndexConflicts::of(index);
+        let selected = |p: &BStr| targets.binary_search_by(|t| t.as_bstr().cmp(p)).is_ok();
+        let mut dirty = self.worktree_changes()?.dirty_tracked();
+        let marked = self.changed_marked_files(index, selected)?;
+        dirty.extend(marked.into_iter().filter(|(_, m)| !m.deleted).map(|(p, _)| p));
+        for path in targets {
+            // Removing a file in conflict resolves that, so it needs no force, as in Git. And without its
+            // file there is nothing left to protect: what is staged can only be meant to go too.
+            if conflicts.contains(path) || self.is_gone(path, staged.get(path))? {
+                continue;
+            }
+            let staged_differs = head.get(path) != staged.get(path);
+            let worktree_differs = dirty.contains(path);
+            if options.cached {
+                // The file stays, so this only loses what is staged, if that is nowhere else. (A path that is
+                // only going to be added has nothing staged.)
+                if staged_differs && worktree_differs && staged.contains_key(path) {
+                    bail!(
+                        "'{path}' has staged content different from both the file and HEAD, which would be lost\n  \
+                         hint: use --force to remove it from the index anyway"
+                    );
+                }
+            } else if staged_differs || worktree_differs {
+                bail!(
+                    "'{path}' has {} changes\n  hint: use --cached to keep the file, or --force to remove it anyway",
+                    if staged_differs { "staged" } else { "local" }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Is the file of the entry `path` no longer there? A directory in its place is another thing, except
+    /// for a submodule.
+    fn is_gone(&self, path: &BString, entry: Option<&FlatEntry>) -> Result<bool> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let file = self.workdir()?.join(crate::repo::fs_path(path.as_ref())?);
+        Ok(match file.symlink_metadata() {
+            Ok(md) => md.is_dir() && entry.is_none_or(|e| e.kind != EntryKind::Commit),
+            Err(err) => matches!(err.kind(), NotFound | NotADirectory),
+        })
+    }
+
+    /// Refuse if a directory with something in it took the place of the first file to remove. That is what
+    /// Git does. A directory in the place of a later file stays where it is, and only the entry goes.
+    fn refuse_directory_in_place(&self, index: &State, targets: &[BString]) -> Result<()> {
+        let Some(path) = targets.first() else { return Ok(()) };
+        let submodule = index.entry_by_path(path.as_ref()).is_some_and(|e| e.mode == Mode::COMMIT);
+        // (In a conflict, both a file and files in a directory of that name can be tracked.)
+        let below = targets[1..].iter().any(|t| flat::path_is_within(t.as_ref(), path.as_ref()));
+        if submodule || below || self.is_through_link(path.as_ref())? {
+            return Ok(());
+        }
+        let place = self.workdir()?.join(crate::repo::fs_path(path.as_ref())?);
+        let is_dir = place.symlink_metadata().is_ok_and(|md| md.is_dir());
+        if is_dir && std::fs::read_dir(&place).is_ok_and(|mut dir| dir.next().is_some()) {
+            bail!(
+                "'{path}' is a directory now, which is not empty\n  \
+                 hint: use --cached to remove only the file that was there, from the index"
+            );
+        }
+        Ok(())
     }
 
     /// Rename a tracked file in the index and on disk (`git mv`).

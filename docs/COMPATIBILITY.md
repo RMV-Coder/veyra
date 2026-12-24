@@ -74,6 +74,14 @@ and what is not supported yet.
   deliberate difference: Veyra doesn't overwrite files that its checkpoints don't have (ignored or very
   large ones) without `--force`, and doesn't delete a directory with such files, or with another
   repository in it, to put a file there.
+* **Removing files.** The suite compares the index with its marks, `git status`, the files, the output and the
+  success of `rm` with Git's: files that are missing, edited, staged, only going to be added, in conflict,
+  assumed unchanged, marked skip-worktree or outside the sparse checkout, directories with some or all files
+  missing, and files and directories that something else took the place of; with all options of `rm`, and
+  again after `undo` and `redo`. Deliberate differences: `rm` refuses files whose changes `status` doesn't show
+  because they are marked assume-unchanged or (with `--sparse`) skip-worktree, unless `-f` is given, while Git
+  deletes them; and `rm -n` always exits with 1 if `rm` would, while Git exits with 0 if some of the paths are outside
+  the sparse checkout.
 * **Files in conflict.** The suite stops a merge, cherry-pick, revert, rebase and `stash pop` with conflicts (modified
   by both, added by both, modified by one side and deleted by the other, renamed differently), runs commands for
   other files, for the files in conflict and for everything, and compares the index with all versions of the files,

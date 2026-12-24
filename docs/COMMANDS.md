@@ -35,7 +35,7 @@ Veyra records it as an `external` operation, so `veyra undo` still works afterwa
 | `git add -A` / `-u` | `veyra add -A` / `-u` | ✅ | |
 | `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
-| `git rm [--cached] [-r] [-f]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`. Removing a file in conflict resolves it |
+| `git rm [--cached] [-r] [-f] [-n] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=<file> [--pathspec-file-nul]]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`; files that are already gone are just taken out of the index. `--cached` keeps the file, and refuses if what is staged is in neither the file nor HEAD. Files outside the sparse checkout, or marked skip-worktree, stay without `--sparse`. Removing a file in conflict resolves it. `-n` only shows what would be removed |
 | `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |

@@ -5271,9 +5271,10 @@ fn assert_same_as_git(env: &Env, dir: &str, args: &[&str], setup: &dyn Fn(&Env))
         env.git(&["clean", "-qfdx"]);
         env.git(&["switch", "-q", "main"]);
         setup(env);
-        // `veyra rm` and `veyra reset` have no -q.
+        // `veyra reset` and `veyra clean` have no -q.
+        let without_q = veyra && args[0] != "rm";
         let args: Vec<String> =
-            args.iter().filter(|a| !(veyra && **a == "-q")).map(|a| a.replace("ROOT", root)).collect();
+            args.iter().filter(|a| !(without_q && **a == "-q")).map(|a| a.replace("ROOT", root)).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = tool(env, veyra, &args).current_dir(env.repo.join(dir)).output().unwrap();
         let stdout = if args[0] == "diff" { String::from_utf8(out.stdout).unwrap() } else { String::new() };
@@ -5694,6 +5695,7 @@ fn files_beyond_a_link_in_the_place_of_a_directory_are_left_alone() {
         &["add", "."],
         &["add", "-u"],
         &["rm", "-q", "-r", "--cached", "dir"],
+        &["rm", "-q", "-r", "dir"],
         &["restore", "dir"],
         &["restore", "."],
         &["diff", "--", "dir"],
@@ -6495,7 +6497,7 @@ fn undo_brings_index_marks_back() {
         &["reset", "--hard", "other"],
         &["restore", "--staged", "."],
         &["restore", "--staged", "n"],
-        &["rm", "--cached", "a", "b", "n"],
+        &["rm", "--cached", "--sparse", "a", "b", "n"],
         &["mv", "a", "a2"],
         &["add", "n"],
         &["stash", "-u"],
@@ -6689,6 +6691,91 @@ impl Env {
     }
 }
 
+/// What [`Env::differs_from_git`] looks at besides the index and the files.
+struct Compare {
+    /// Take the command back with `undo`.
+    undo: bool,
+    /// If the command succeeds, it prints what Git prints.
+    output: bool,
+    /// The command can fail and still have done something.
+    partly: bool,
+    /// Also `redo` after `undo`.
+    redo: bool,
+}
+
+impl Default for Compare {
+    fn default() -> Compare {
+        Compare { undo: true, output: false, partly: false, redo: true }
+    }
+}
+
+impl Env {
+    /// Run `command` with Git and with Veyra in copies of this repository, after the steps `before`, and then
+    /// `undo` and `redo`. Says what is wrong: a result that isn't Git's, a refusal that changed
+    /// something, or an undo or redo that doesn't lead back to the same state.
+    fn differs_from_git(&self, before: &[&str], command: &str, compare: &Compare) -> Option<String> {
+        let args: Vec<&str> = command.split(' ').collect();
+        let run = |veyra: bool| {
+            let env = self.copy();
+            env.try_steps(before);
+            let start = env.marked_state();
+            let out = tool(&env, veyra, &args).output().unwrap();
+            let state = env.marked_state();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            let ok = out.status.success();
+            let printed = if compare.output && ok { String::from_utf8(out.stdout).unwrap() } else { String::new() };
+            // (Veyra calls the current version by the name of the branch.)
+            (env, start, (ok, state, printed), said)
+        };
+        let (_, _, git, git_said) = run(false);
+        let (env, start, veyra, said) = run(true);
+        if veyra != git {
+            let show = |(ok, state, printed): &(bool, String, String)| format!("{ok}\n{state}\n{printed}");
+            return Some(format!(
+                "{before:?}, {command}:\nveyra {}{said}\ngit   {}{git_said}",
+                show(&veyra),
+                show(&git)
+            ));
+        }
+        let (ok, state, _) = veyra;
+        if state == start {
+            return None;
+        }
+        if !ok && !compare.partly {
+            return Some(format!("{before:?}, {command}: failed, but changed something\n{state}"));
+        }
+        if !compare.undo {
+            return None;
+        }
+        env.ok(&["undo"]);
+        let undone = env.marked_state();
+        if undone != start {
+            return Some(format!("{before:?}, undo {command}:\n{undone}\nbefore\n{start}"));
+        }
+        if compare.redo {
+            env.ok(&["redo"]);
+            let redone = env.marked_state();
+            if redone != state {
+                return Some(format!("{before:?}, redo {command}:\n{redone}\nafter\n{state}"));
+            }
+        }
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+        None
+    }
+}
+
+/// `check`, which says what is wrong, finds nothing in any of the cases. A few at a time.
+fn assert_all<T: Sync>(cases: &[T], check: impl Fn(&T) -> Option<String> + Sync) {
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let parts = cases.chunks(cases.len().div_ceil(4));
+        let check = &check;
+        let threads: Vec<_> =
+            parts.map(|part| s.spawn(move || part.iter().filter_map(check).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{} of {} are wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n\n"));
+}
+
 /// `checkout <commit> -- <paths>` puts the commit's version of the files into the index and the worktree, and
 /// leaves alone what the commit doesn't have. `restore --source` changes only what it is told to.
 #[test]
@@ -6777,54 +6864,13 @@ fn checkout_of_paths_from_a_commit_stages_them_like_git() {
         (&["f=staged", "add f", "f=mine"], "restore --source=old --staged --worktree f"),
     ];
     let template = old_and_new_env();
-    let check = |(before, command): &(&[&str], &str)| -> Option<String> {
-        let args: Vec<&str> = command.split(' ').collect();
-        let run = |veyra: bool| {
-            let env = template.copy();
-            env.try_steps(before);
-            let start = env.marked_state();
-            let out = tool(&env, veyra, &args).output().unwrap();
-            let state = env.marked_state();
-            let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            // (Veyra calls the current version by the name of the branch.)
-            (env, start, out.status.success(), state, said)
-        };
-        let (_, _, git_ok, git_state, git_said) = run(false);
-        let (env, start, ok, state, said) = run(true);
-        if (ok, &state) != (git_ok, &git_state) {
-            return Some(format!(
-                "{before:?}, {command}:\nveyra {ok}\n{state}\n{said}\ngit   {git_ok}\n{git_state}\n{git_said}"
-            ));
-        }
-        if !ok {
-            return (state != start).then(|| format!("{before:?}, {command}: failed, but changed something\n{state}"));
-        }
-        if state != start {
-            env.ok(&["undo"]);
-            let undone = env.marked_state();
-            if undone != start {
-                return Some(format!("{before:?}, undo {command}:\n{undone}\nbefore\n{start}"));
-            }
-            // (A look with `git status` at an index with conflicts counts as a change, which ends redo.)
-            // (A file outside the sparse checkout is staged again, but not written.)
-            if *before == MERGE || *command == "checkout old -- d" && before.contains(&"sparse-checkout set swap") {
-                return None;
-            }
-            env.ok(&["redo"]);
-            let redone = env.marked_state();
-            if redone != state {
-                return Some(format!("{before:?}, redo {command}:\n{redone}\nafter\n{state}"));
-            }
-        }
-        env.git(&["fsck", "--strict", "--no-dangling"]);
-        None
-    };
-    let wrong: Vec<String> = std::thread::scope(|s| {
-        let parts = cases.chunks(cases.len().div_ceil(4));
-        let threads: Vec<_> = parts.map(|part| s.spawn(|| part.iter().filter_map(check).collect::<Vec<_>>())).collect();
-        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    assert_all(cases, |(before, command)| {
+        // (A look with `git status` at an index with conflicts counts as a change, which ends redo.)
+        // (A file outside the sparse checkout is staged again, but not written.)
+        let redo =
+            !(*before == MERGE || *command == "checkout old -- d" && before.contains(&"sparse-checkout set swap"));
+        template.differs_from_git(before, command, &Compare { redo, ..Compare::default() })
     });
-    assert!(wrong.is_empty(), "{} of {} are wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n\n"));
 }
 
 /// Restoring a file from the index doesn't touch the conflicts of other files.
@@ -7891,4 +7937,228 @@ fn undo_keeps_the_conflicts_of_a_split_index() {
     assert_eq!(env.conflicts(), conflicts);
     env.steps(&["reset -q -- g/2"]);
     assert_eq!(env.git(&["ls-files", "-s"]), index);
+}
+
+/// `rm` removes, keeps and refuses what `git rm` does, says the same, and can be undone and redone.
+#[test]
+fn rm_removes_and_refuses_what_git_does() {
+    require_git!();
+    const STAGED_AND_EDITED: &[&str] = &["f=staged", "add f", "f=mine"];
+    // A directory with an untracked file took the place of the file.
+    const REPLACED: &[&str] = &["!f", "f/mine=mine"];
+    const REPLACED_X: &[&str] = &["!x", "x/mine=mine"];
+    const SKIPPED: &[&str] = &["update-index --skip-worktree f"];
+    const SKIPPED_AND_GONE: &[&str] = &["update-index --skip-worktree f", "!f"];
+    const SPARSE: &[&str] = &["sparse-checkout set swap"];
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "rm f"),
+        (&[], "rm -r d"),
+        (&[], "rm d"),
+        (&[], "rm nowhere f"),
+        // The file is gone already: there is nothing to lose, whatever is staged.
+        (&["!f"], "rm f"),
+        (&["f=staged", "add f", "!f"], "rm f"),
+        (&["n=n", "add n", "!n"], "rm n"),
+        (&["n=n", "add -N n", "!n"], "rm n"),
+        (&["!f"], "rm f new"),
+        (&["!f", "new=mine"], "rm f new"),
+        (&["!d/a"], "rm -r d"),
+        (&["!d/a", "!d/new"], "rm -r d"),
+        (&["!d/a", "!d/new"], "rm d"),
+        (&["!d/a"], "rm d/*"),
+        (&["!d/a"], "-C d rm a"),
+        (&["!d/a"], "-C d rm a new"),
+        (&["!swap/in"], "-C swap rm -r ."),
+        (&["update-index --assume-unchanged f", "!f"], "rm f"),
+        (&["!f"], "rm --cached f"),
+        (&["f=staged", "add f", "!f"], "rm --cached f"),
+        // A file with changes stays.
+        (&["f=mine"], "rm f"),
+        (&["f=mine"], "rm f new"),
+        (&["f=mine"], "rm -f f"),
+        (&["f=staged", "add f"], "rm f"),
+        (&["n=n", "add n"], "rm n"),
+        (&["n=n", "add -N n"], "rm n"),
+        (&["f=staged", "add f", "f=two"], "rm f"),
+        (&["f=mine"], "rm --cached f"),
+        (&["f=staged", "add f"], "rm --cached f"),
+        (&["n=n", "add n"], "rm --cached n"),
+        (&["n=n", "add -N n"], "rm --cached n"),
+        // What is staged is in no file and no commit.
+        (STAGED_AND_EDITED, "rm --cached f"),
+        (STAGED_AND_EDITED, "rm --cached f new"),
+        (STAGED_AND_EDITED, "rm --cached -f f"),
+        (STAGED_AND_EDITED, "rm f"),
+        (&["f=staged", "add f", "f=two"], "rm --cached f"),
+        (&["n=n", "add n", "n=mine"], "rm --cached n"),
+        (&["rm -q --cached f", "f=mine", "add -N f"], "rm --cached f"),
+        // Untracked files are never deleted: neither those in the place of a file, nor one in the place of a
+        // directory.
+        (REPLACED, "rm f"),
+        (REPLACED, "rm -f f"),
+        (REPLACED, "rm f new"),
+        (REPLACED, "rm --cached f"),
+        (&["f=staged", "add f", "!f", "f/mine=mine"], "rm f"),
+        (&["f=staged", "add f", "!f", "f/mine=mine"], "rm --cached f"),
+        (REPLACED_X, "rm f x"),
+        (REPLACED_X, "rm -f f x"),
+        (REPLACED_X, "rm -n x"),
+        (&["rm -rq d", "d=mine", "reset -q"], "rm -r d"),
+        (&["rm -rq d", "d=mine", "reset -q"], "rm d/a"),
+        // Conflicts: removing the file resolves it, and other conflicts stay.
+        (&["merge side"], "rm c"),
+        (&["merge side"], "rm --cached c"),
+        (&["merge side"], "rm f"),
+        // Outside the sparse checkout, or marked so.
+        (SKIPPED, "rm f"),
+        (SKIPPED, "rm -f f"),
+        (SKIPPED, "rm --cached f"),
+        (SKIPPED, "rm --sparse f"),
+        (SKIPPED, "rm --sparse --cached f"),
+        (SKIPPED, "rm nowhere f"),
+        (SKIPPED, "rm --ignore-unmatch f"),
+        (SKIPPED, "rm --ignore-unmatch f new"),
+        (SKIPPED_AND_GONE, "rm f"),
+        (SKIPPED_AND_GONE, "rm --sparse f"),
+        (&["update-index --skip-worktree f", "new=mine"], "rm f new"),
+        (&["update-index --skip-worktree d/a"], "rm -r d"),
+        (&["update-index --skip-worktree d/a"], "rm d"),
+        (&["update-index --skip-worktree d/a"], "rm d/*"),
+        (SPARSE, "rm -r d"),
+        (SPARSE, "rm d"),
+        (SPARSE, "rm d/a"),
+        (SPARSE, "rm --cached d/a"),
+        (SPARSE, "rm -r ."),
+        (SPARSE, "rm --sparse -r d"),
+        (SPARSE, "rm --sparse --cached d/a"),
+        (&["sparse-checkout set swap", "d/a=new a"], "rm d/a"),
+        (&["sparse-checkout set swap", "e/n=n", "add --sparse e/n"], "rm --cached e/n"),
+        // Options that change what is said, not what is done, and the other way round.
+        (&[], "rm -q f"),
+        (&[], "rm --quiet --cached -r d"),
+        (&[], "rm -n f"),
+        (&[], "rm --dry-run -r d f"),
+        (&[], "rm -n -q f"),
+        (&[], "rm -n d"),
+        (&["!f"], "rm -n f"),
+        (&["f=mine"], "rm -n f"),
+        (&["f=mine"], "rm -n -f f"),
+        (STAGED_AND_EDITED, "rm -n --cached f"),
+        (SKIPPED, "rm -n f"),
+        (&[], "rm --ignore-unmatch nowhere"),
+        (&[], "rm --ignore-unmatch nowhere/*"),
+        (&[], "rm --ignore-unmatch nowhere f"),
+        (&[], "rm --ignore-unmatch d"),
+        (&["f=mine"], "rm --ignore-unmatch f"),
+    ];
+    let template = old_and_new_env();
+    assert_all(cases, |(before, command)| {
+        // (`undo` doesn't know that a file with the skip-worktree mark was missing, and writes it.)
+        let undo = *before != SKIPPED_AND_GONE;
+        let redo = !before.contains(&"merge side");
+        template.differs_from_git(before, command, &Compare { undo, output: true, redo, ..Compare::default() })
+    });
+    // Like `add` with ignored paths: the other arguments are done, but it's a failure.
+    let partly: &[(&[&str], &str)] = &[(SKIPPED, "rm f new"), (SPARSE, "rm -r d swap"), (SPARSE, "rm d f")];
+    assert_all(partly, |(before, command)| {
+        template.differs_from_git(before, command, &Compare { partly: true, ..Compare::default() })
+    });
+}
+
+#[test]
+fn rm_says_why_it_refuses() {
+    require_git!();
+    let template = old_and_new_env();
+    for (before, command, why) in [
+        (&["f=staged", "add f", "f=mine"] as &[&str], "rm --cached f", "both the file and HEAD"),
+        (&["update-index --skip-worktree f"], "rm f new", "--sparse"),
+        (&["!f", "f/mine=mine"], "rm f", "'f' is a directory now"),
+        (&["f=mine"], "rm f", "local changes"),
+    ] {
+        let env = template.copy();
+        env.steps(before);
+        let args: Vec<&str> = command.split(' ').collect();
+        env.veyra(&args).assert().code(1).stderr(predicate::str::contains(why));
+    }
+    // Git deletes a changed file with the skip-worktree mark. Its changes don't show in `status`.
+    let env = template.copy();
+    env.steps(&["update-index --skip-worktree f", "f=mine"]);
+    env.veyra(&["rm", "--sparse", "f"]).assert().failure().stderr(predicate::str::contains("local changes"));
+    assert_eq!(env.read("f").as_deref(), Some("mine\n"));
+    env.ok(&["rm", "--sparse", "-f", "f"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.read("f").as_deref(), Some("mine\n"));
+    assert!(env.git(&["ls-files", "-v"]).contains("S f\n"));
+}
+
+/// Only an `rm` that removes something is an operation that `undo` can take back.
+#[test]
+fn rm_that_removes_nothing_is_not_journaled() {
+    require_git!();
+    let env = old_and_new_env().copy();
+    env.steps(&["update-index --skip-worktree x"]);
+    env.ok(&["rm", "same"]);
+    let journal = || std::fs::read(env.repo.join(".git/veyra/oplog.jsonl")).unwrap();
+    let (before, entries, refs) = (env.marked_state(), journal(), env.git(&["for-each-ref"]));
+    for command in
+        ["rm -n f", "rm -n -r -f d", "rm -n x", "rm --ignore-unmatch nowhere", "rm --ignore-unmatch x", "rm x"]
+    {
+        env.veyra(&command.split(' ').collect::<Vec<_>>()).output().unwrap();
+        assert_eq!(env.marked_state(), before, "{command}");
+        assert!(journal() == entries, "{command}");
+        assert_eq!(env.git(&["for-each-ref"]), refs, "{command}");
+    }
+    env.ok(&["undo"]);
+    assert_eq!(env.read("same").as_deref(), Some("same\n"));
+}
+
+#[test]
+fn rm_reads_paths_from_a_file_like_git() {
+    require_git!();
+    let cases: &[(&str, &str)] = &[
+        ("f\nd/a\n", ""),
+        ("f\nd/a", ""),
+        ("f\r\nd/a\r\n", ""),
+        ("\"f\"\n\"d/\\141\"\n", ""),
+        ("d/*\n", ""),
+        ("f\n\nd/a\n", ""),
+        ("nowhere\n", ""),
+        ("nowhere\nf\n", "--ignore-unmatch"),
+        ("", ""),
+        ("", "--ignore-unmatch"),
+        ("\"f\n", ""),
+        ("\"\\q\"\n", ""),
+        (" f\n", ""),
+        ("f\0d/a\0", "--pathspec-file-nul"),
+        ("f\0d/a", "--pathspec-file-nul"),
+        ("\"f\"\0", "--pathspec-file-nul"),
+        ("f\n", "--pathspec-file-nul"),
+        ("f\n", "new"),
+    ];
+    let template = old_and_new_env();
+    assert_all(cases, |(list, more)| {
+        let results = [false, true].map(|veyra| {
+            let env = template.copy();
+            std::fs::write(env.repo.join("../list"), list).unwrap();
+            let mut args = vec!["rm", "--pathspec-from-file=../list"];
+            args.extend(more.split(' ').filter(|a| !a.is_empty()));
+            let out = tool(&env, veyra, &args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            ((out.status.success(), env.marked_state(), out.stdout), said)
+        });
+        let [git, veyra] = &results;
+        (git.0 != veyra.0).then(|| format!("{list:?} {more}:\nveyra {veyra:?}\ngit   {git:?}"))
+    });
+
+    // From standard input, and relative to the current directory.
+    let env = template.copy();
+    std::fs::write(env.repo.join("list"), "a\n").unwrap();
+    let list = std::fs::File::open(env.repo.join("list")).unwrap();
+    env.veyra(&["-C", "d", "rm", "--pathspec-from-file=-"]).stdin(list).assert().success().stdout("rm 'd/a'\n");
+    env.ok(&["undo"]);
+    let out = env.veyra(&["rm", "--pathspec-from-file", "../list"]).current_dir(env.repo.join("d")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "rm 'd/a'\n");
+    env.veyra(&["rm", "--pathspec-from-file=missing"]).assert().failure();
+    env.veyra(&["rm", "--pathspec-file-nul", "f"]).assert().failure();
+    env.veyra(&["rm"]).assert().code(2);
 }

@@ -163,17 +163,7 @@ pub enum Command {
     },
     /// Remove files from the index and the working tree.
     #[command(visible_alias = "remove")]
-    Rm {
-        #[arg(required = true)]
-        paths: Vec<String>,
-        /// Only remove from the index; keep the file.
-        #[arg(long)]
-        cached: bool,
-        #[arg(short, long)]
-        force: bool,
-        #[arg(short)]
-        recursive: bool,
-    },
+    Rm(RmArgs),
     /// Move or rename a tracked file.
     #[command(visible_alias = "move")]
     Mv {
@@ -810,6 +800,39 @@ pub struct RestoreArgs {
     /// Restore from this commit instead of the index (or HEAD for --staged).
     #[arg(short, long)]
     pub source: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RmArgs {
+    #[arg(required_unless_present = "pathspec_from_file")]
+    pub paths: Vec<String>,
+    /// Only remove from the index; keep the file.
+    #[arg(long)]
+    pub cached: bool,
+    /// Also remove files with changes.
+    #[arg(short, long)]
+    pub force: bool,
+    /// Also remove the files in the given directories.
+    #[arg(short)]
+    pub recursive: bool,
+    /// Only show what would be removed.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Don't list the removed files.
+    #[arg(short, long)]
+    pub quiet: bool,
+    /// Succeed even if a path matches no tracked file.
+    #[arg(long)]
+    pub ignore_unmatch: bool,
+    /// Also remove files outside the sparse checkout, and files marked skip-worktree.
+    #[arg(long)]
+    pub sparse: bool,
+    /// Read the paths from a file, one per line (`-` reads standard input).
+    #[arg(long, value_name = "FILE", conflicts_with = "paths")]
+    pub pathspec_from_file: Option<std::path::PathBuf>,
+    /// The paths in that file are separated by NUL characters and never quoted.
+    #[arg(long)]
+    pub pathspec_file_nul: bool,
 }
 
 #[derive(Args, Debug)]

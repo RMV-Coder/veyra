@@ -3,6 +3,22 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.32
+
+- **Fixed: `rm --cached` could throw away the only copy of what is staged.** If a file was staged and then edited again,
+  `veyra rm --cached <file>` dropped the staged version, which was in no file and no commit (only `veyra undo` could bring
+  it back). Like Git, it now refuses, unless `--force` is given.
+- **Fixed: `rm` refused files that are already deleted.** After `rm a`, `veyra rm a` failed with "'a' has local changes",
+  and one missing file made `rm -r <directory>`, `rm a b` and `rm 'd/*'` fail as well. A file that is gone has nothing left
+  to lose, so it is now taken out of the index, as in Git, also if it has staged changes.
+- **Fixed: `rm` removed files outside the sparse checkout.** Files with the skip-worktree mark, and those that the sparse
+  checkout leaves out, now stay, with and without `--cached` and `--force`. If that is all that a path selects, `rm` says
+  so and exits with 1. The new `--sparse` removes them.
+- **Fixed:** `rm -f` of a file that a directory with other files took the place of now fails, as in Git, instead of only
+  removing it from the index. Nothing in that directory was or is deleted.
+- `rm` takes Git's `-n`/`--dry-run`, `-q`/`--quiet`, `--ignore-unmatch`, `--sparse`, and `--pathspec-from-file=<file>` with
+  `--pathspec-file-nul`. An `rm` that removes nothing is not recorded as an operation.
+
 ## 1.3.31
 
 - **Fixed: `undo` did nothing, and `redo` said "nothing to redo", if `git status` ran while files were in conflict.**

@@ -218,6 +218,34 @@ impl Pathspec {
     }
 }
 
+/// The path arguments in a file made for `--pathspec-from-file`: one per line, in double quotes with C-style
+/// escapes if needed (as Git prints unusual names), or with `nul` separated by NUL characters and as they are.
+pub fn parse_path_list(data: &[u8], nul: bool) -> Result<Vec<String>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let end = if nul { 0 } else { b'\n' };
+    data.strip_suffix(&[end])
+        .unwrap_or(data)
+        .split(|b| *b == end)
+        .map(|line| {
+            let mut path = std::borrow::Cow::Borrowed(line.as_bstr());
+            if !nul {
+                let line = line.strip_suffix(b"\r").unwrap_or(line).as_bstr();
+                path = match gix::quote::ansi_c::undo(line) {
+                    Ok((path, used)) if used == line.len() => path,
+                    _ => bail!("the list of paths has a line that is not quoted correctly: {line}"),
+                };
+            }
+            if path.is_empty() {
+                bail!("the list of paths has an empty line\n  hint: use `.` for everything");
+            }
+            let path = path.to_str().map_err(|_| anyhow!("the list has a path that is not UTF-8: {path}"))?;
+            Ok(path.to_owned())
+        })
+        .collect()
+}
+
 /// Git tracks the files below a junction. Veyra takes it as a link, so it names files that are
 /// outside the repository if that is where it leads. See [`crate::repo::is_beyond_symlink`].
 fn refuse_directory_elsewhere(repo: &Repo, arg: &PathArg) -> Result<()> {
@@ -415,6 +443,21 @@ mod pathspec_tests {
         let arg = arg.replace("ROOT", &dir.path().to_string_lossy());
         let spec = Pathspec::new(&repo, &dir.path().join(cwd), &[arg]).unwrap();
         PATHS.into_iter().filter(|p| spec.matches((*p).into())).collect()
+    }
+
+    #[test]
+    fn path_lists() {
+        let parse = |data: &str, nul| super::parse_path_list(data.as_bytes(), nul).ok();
+        let paths = |list: &[&str]| Some(list.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse("", false), paths(&[]));
+        assert_eq!(parse("a\nd/x\n", false), paths(&["a", "d/x"]));
+        assert_eq!(parse("a\r\n b c \r\nlast", false), paths(&["a", " b c ", "last"]));
+        assert_eq!(parse("\"a\\tb\"\n\"\\303\\244\"\r\na\"b\n", false), paths(&["a\tb", "ä", "a\"b"]));
+        assert_eq!(parse("a\0\"b\"\0c\nd\r", true), paths(&["a", "\"b\"", "c\nd\r"]));
+        for wrong in ["\"a\n", "\"a\"b\n", "\"\\q\"\n", "a\n\nb\n", "\n"] {
+            assert_eq!(parse(wrong, false), None, "{wrong:?}");
+        }
+        assert_eq!(parse("a\0\0b", true), None);
     }
 
     #[test]

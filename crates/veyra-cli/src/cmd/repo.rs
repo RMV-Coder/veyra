@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::commit::CommitRequest;
+use veyra_core::index::RemoveOptions;
 use veyra_core::{HeadState, Repo};
 
 use super::{journal, maybe_auto_checkpoint, pathspec, plural};
-use crate::cli::{CommitArgs, RestoreArgs};
+use crate::cli::{CommitArgs, RestoreArgs, RmArgs};
 use crate::{Ctx, ui};
 
 pub fn init(
@@ -271,16 +272,48 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) 
     Ok(())
 }
 
-pub fn rm(ctx: &Ctx, paths: Vec<String>, cached: bool, force: bool, recursive: bool) -> Result<()> {
+pub fn rm(ctx: &Ctx, args: RmArgs) -> Result<()> {
     let repo = ctx.repo()?;
+    // (clap doesn't check this if there are paths, which conflict with the option that is missing.)
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        bail!("--pathspec-file-nul requires --pathspec-from-file");
+    }
+    let paths = match &args.pathspec_from_file {
+        Some(file) => super::read_path_list(ctx, file, args.pathspec_file_nul)?,
+        None => args.paths,
+    };
+    if paths.is_empty() {
+        bail!("no paths given: which files should be removed?");
+    }
     let spec = pathspec(ctx, &repo, &paths)?;
-    let removed = journal(ctx, &repo, "rm", !cached, || {
-        let removed = repo.remove(&spec, cached, force, recursive)?;
-        let n = removed.len();
-        Ok((removed, format!("remove {}", plural(n, "path"))))
-    })?;
-    for p in removed {
-        anstream::println!("rm '{p}'");
+    let options = RemoveOptions {
+        cached: args.cached,
+        force: args.force,
+        recursive: args.recursive,
+        ignore_unmatch: args.ignore_unmatch,
+        sparse: args.sparse,
+    };
+    let mut removal = repo.plan_removal(&spec, &options)?;
+    // Removing nothing is no operation that could be undone.
+    if !args.dry_run && !removal.paths.is_empty() {
+        removal = journal(ctx, &repo, "rm", !args.cached, || {
+            let removal = repo.remove(&spec, &options)?;
+            let summary = format!("remove {}", plural(removal.paths.len(), "path"));
+            Ok((removal, summary))
+        })?;
+    }
+    if !args.quiet {
+        for p in &removal.paths {
+            anstream::println!("rm '{p}'");
+        }
+    }
+    // Everything else was removed above; like git, report these and fail.
+    if !removal.outside.is_empty() {
+        bail!(
+            "these paths are outside the sparse checkout (or marked skip-worktree) and were not removed:\n  {}\n  \
+             hint: use `veyra rm --sparse <path>` to remove them anyway",
+            removal.outside.join("\n  ")
+        );
     }
     Ok(())
 }
