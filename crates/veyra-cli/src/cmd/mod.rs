@@ -205,11 +205,13 @@ pub(crate) fn journal<T>(
             if tx.has_written_files() {
                 warn_lost(&tx.commit(&format!("{kind} (stopped by an error)"))?);
             }
+            report_autostashes(repo);
             return Err(err);
         }
     };
     let t2 = std::time::Instant::now();
     warn_lost(&tx.commit(&summary)?);
+    report_autostashes(repo);
     if profile {
         anstream::eprintln!(
             "[profile] journal begin {:?} · {kind} {:?} · journal commit {:?}",
@@ -219,6 +221,41 @@ pub(crate) fn journal<T>(
         );
     }
     Ok(value)
+}
+
+/// Say where the changes are that `--autostash` had put aside, as Git does: on stderr, also with `--quiet`.
+pub(crate) fn report_autostashes(repo: &Repo) {
+    use veyra_core::autostash::Autostash;
+    for what in repo.take_autostashes() {
+        match what {
+            Autostash::Applied => anstream::eprintln!("Applied autostash."),
+            Autostash::Conflicts(paths) => {
+                in_the_stash("Applying autostash resulted in conflicts.");
+                ui::hint(&format!("these files have conflict markers now:{}", veyra_core::saving::list(&paths)));
+            }
+            Autostash::Refused(why) => {
+                in_the_stash("Applying autostash resulted in conflicts.");
+                ui::hint(&format!("no file was changed: {why}"));
+            }
+            Autostash::Stored => in_the_stash("Autostash exists; creating a new stash entry."),
+            Autostash::NotStored { commit, why } => {
+                ui::warn(&format!(
+                    "the changes that --autostash had put aside are only in the commit {commit}, because the stash list \
+                     can't be written: {why}"
+                ));
+                ui::hint(&format!("`git stash store {commit}` puts them into the list"));
+            }
+            Autostash::Missing(id) => {
+                ui::warn(&format!("there is no autostash to apply: '{id}' is not a stash commit"))
+            }
+        }
+    }
+}
+
+fn in_the_stash(what: &str) {
+    anstream::eprintln!(
+        "{what}\nYour changes are safe in the stash.\nYou can run \"veyra stash pop\" or \"veyra stash drop\" at any time."
+    );
 }
 
 /// Did the command overwrite or delete files that `veyra undo` can't bring back?

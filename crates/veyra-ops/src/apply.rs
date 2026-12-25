@@ -773,7 +773,7 @@ impl OpLog<'_> {
     }
 
     /// Abort an in-progress merge by undoing the operation that started it. Also returns the files that weren't deleted
-    /// because they may have been there before.
+    /// because they may have been there before. What `git merge --autostash` had put aside comes back.
     pub fn abort_merge(&self, command: &str) -> Result<(Operation, Vec<String>)> {
         let repo = self.repo;
         let Some(merge_head) = repo.merge_head()? else {
@@ -804,6 +804,7 @@ impl OpLog<'_> {
                     nearest: None,
                 };
                 let report = apply_views(repo, &op.after, &op.before, &tx, how)?;
+                repo.end_merge_autostash(true)?;
                 tx.set_target(&op.id);
                 Ok((tx.commit(&format!("abort merge started by {}", op.short_id()))?, report.kept))
             }

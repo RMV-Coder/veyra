@@ -11253,6 +11253,134 @@ impl Env {
     fn stashes(&self) -> String {
         self.git(&["stash", "list", "--format=%gd %gs"])
     }
+
+    /// Put `k=edited` aside, as if a merge had done so that is over by now.
+    fn put_aside(&self) -> String {
+        self.steps(&["k=edited"]);
+        let id = self.git(&["stash", "create", "autostash"]);
+        self.steps(&["checkout -q -- k"]);
+        self.write(".git/MERGE_AUTOSTASH", &id);
+        id.trim().to_owned()
+    }
+}
+
+/// What a command says about an autostash. (Hints are Veyra's own.)
+fn about_stash(out: &std::process::Output) -> Vec<String> {
+    let said = String::from_utf8_lossy(&out.stderr).replace("\"git stash", "\"veyra stash");
+    let lines = said.lines().filter(|line| line.contains("stash") && !line.starts_with("hint:"));
+    lines.filter(|line| !line.starts_with("Created")).map(str::to_owned).collect()
+}
+
+/// Whatever ends a merge or rebase that Git began with `--autostash` brings the changes back, as Git does: into the files,
+/// or into the stash list. (`undo` and `redo` of that are in the table above.)
+#[test]
+fn autostashes_come_back_as_in_git() {
+    require_git!();
+    let template = progress_env();
+    template.steps(&["switch -qc ahead", "z=z", "add z", "commit -qm z", "switch -q work"]);
+    // What was edited, what Git began, what follows, and what ends it.
+    let mut cases: Vec<(&[&str], &[&str], &str)> = Vec::new();
+    const REBASE: &[&str] = &["g rebase --autostash other"];
+    const LAST_STOP: &[&str] = &["g rebase --autostash other", "fix", "g rebase --continue", "fix"];
+    const MERGE: &[&str] = &["g merge --autostash other"];
+    const RESOLVED: &[&str] = &["g merge --autostash other", "fix"];
+    const SQUASH: &[&str] = &["g merge -q --squash --autostash side~2"];
+    for edits in [&["k=edited"][..], &["a=edited", "k=edited"]] {
+        cases.extend([
+            (edits, REBASE, "rebase --abort"),
+            (edits, LAST_STOP, "rebase --continue"),
+            (edits, LAST_STOP, "rebase --skip"),
+            (edits, MERGE, "merge --abort"),
+            (edits, RESOLVED, "commit -m merged"),
+            (edits, RESOLVED, "merge --continue"),
+            (edits, MERGE, "reset"),
+            (edits, MERGE, "reset --hard"),
+            (edits, MERGE, "reset --hard base"),
+            (edits, MERGE, "reset -- a"),
+        ]);
+    }
+    for edits in [&["k=edited", "add k"][..], &["x=new", "add x"], &["rm -q k"]] {
+        cases.extend([
+            (edits, REBASE, "rebase --abort"),
+            (edits, LAST_STOP, "rebase --continue"),
+            (edits, RESOLVED, "commit -m merged"),
+            (edits, MERGE, "reset --hard"),
+        ]);
+    }
+    cases.push((&["k=edited"], SQUASH, "commit -m squashed"));
+    cases.push((&["k=edited"], SQUASH, "reset --hard"));
+    // The settings do the same as the option.
+    cases.push((&["k=edited"], &["g -c rebase.autoStash=true rebase other"], "rebase --abort"));
+    cases.push((&["k=edited"], &["g -c merge.autoStash=true merge other"], "reset --hard"));
+    // The file was edited again, or another one.
+    cases.push((&["k=edited"], &["g merge --autostash other", "fix", "k=again"], "commit -m merged"));
+    cases.push((&["k=edited"], &["g merge --autostash other", "fix", "n=again"], "commit -m merged"));
+    let failures = std::sync::Mutex::new(Vec::new());
+    let compare = |veyra: &Env, git: &Env, by_veyra: &str, by_git: &str, what: String| {
+        let (v, g) = (veyra.run(&format!("v {by_veyra}")), git.run(&format!("g {by_git}")));
+        let said = |out: &std::process::Output| (out.status.success(), about_stash(out));
+        let (is, expected) = ((said(&v), veyra.after_autostash()), (said(&g), git.after_autostash()));
+        if is != expected {
+            let text =
+                format!("{what}\n  veyra: {is:?}\n  git:   {expected:?}\n  {}", String::from_utf8_lossy(&v.stderr));
+            failures.lock().unwrap().push(text);
+        }
+    };
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            let (template, compare) = (&template, &compare);
+            s.spawn(move || {
+                for (edits, begins, ends) in part {
+                    let veyra = template.copy();
+                    veyra.steps(edits);
+                    veyra.go(begins);
+                    let git = veyra.copy();
+                    compare(&veyra, &git, ends, ends, format!("{edits:?}, {begins:?}, {ends}"));
+                }
+            });
+        }
+    });
+    // Git only ends a merge like this with `checkout`.
+    template.go(&["k=edited", "g merge --autostash other"]);
+    compare(&template.copy(), &template.copy(), "switch --force side", "checkout -q -f side", "switch --force".into());
+    // The merge is over, but not what it had put aside.
+    template.steps(&["reset -q --hard", "stash clear"]);
+    template.put_aside();
+    for ends in [
+        "commit --allow-empty -m x",
+        "commit --amend -m x",
+        "switch side",
+        "switch -c new",
+        "merge base",
+        "merge ahead",
+        "reset --hard",
+    ] {
+        compare(&template.copy(), &template.copy(), ends, ends, format!("only a note, {ends}"));
+    }
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{}:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Where Veyra can't bring back what was put aside, it says so, and doesn't forget it.
+#[test]
+fn an_autostash_stays_noted_until_it_is_somewhere() {
+    require_git!();
+    let env = progress_env();
+    let id = env.put_aside();
+    env.write(".git/refs/stash.lock", "");
+    let out = env.run("v reset --hard");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() && said.contains(&id) && said.contains("can't be written"), "{said}");
+    assert_eq!((env.read("k").as_deref(), env.stashes().as_str()), (Some("base\n"), ""));
+    std::fs::remove_file(env.repo.join(".git/refs/stash.lock")).unwrap();
+    env.ok(&["commit", "--allow-empty", "-m", "x"]);
+    assert_eq!((env.read("k").as_deref(), env.repo.join(".git/MERGE_AUTOSTASH").exists()), (Some("edited\n"), false));
+    // A note that says nothing.
+    env.steps(&["checkout -q -- k"]);
+    env.write(".git/MERGE_AUTOSTASH", "nothing\n");
+    let out = env.run("v commit --allow-empty -m y");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("'nothing' is not a stash"));
+    assert!(!env.repo.join(".git/MERGE_AUTOSTASH").exists());
 }
 
 /// `git merge --abort` only takes back what the merge did. So does Veyra, also if Git began it and did more just before.
@@ -11264,6 +11392,7 @@ fn merge_abort_leaves_other_changes_alone() {
         &["g merge --no-ff other", "k=edited", "v2=new"][..],
         &["v checkpoint", "g merge --no-ff other", "k=edited"],
         &["v checkpoint", "k=committed", "g commit -qam outside", "g merge --no-ff other"],
+        &["v checkpoint", "k=edited", "g merge --autostash other", "n=edited"],
         &["v checkpoint", "g merge --no-ff --no-commit side~2", "k=edited"],
         // The one that Veyra remembers was another one.
         &["v merge --no-ff other", "v merge --abort", "a=later", "g commit -qam later", "g merge --no-ff other"],

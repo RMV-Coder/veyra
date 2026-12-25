@@ -140,6 +140,7 @@ impl Repo {
             }
             sub.switch(SwitchTarget::Detach(target), false)
                 .with_context(|| format!("could not check out {} in submodule '{}'", crate::short(&target), sm.name))?;
+            self.note_autostashes(sub.take_autostashes());
             if recursive {
                 sub.submodule_update(true, true, &[])?;
             }

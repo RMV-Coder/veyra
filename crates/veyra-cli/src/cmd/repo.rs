@@ -695,7 +695,11 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     let changes = veyra_core::flat::diff(&repo.flat_from_tree(parent_tree)?, &repo.flat_from_tree(info.tree)?);
     let summary =
         format!("{} {} {}", if args.amend { "amend" } else { "commit" }, veyra_core::short(&id), info.summary());
-    tx.commit(&summary)?;
+    // If this concludes a merge that had put changes aside, they come back.
+    if let Err(err) = repo.end_merge_autostash(true) {
+        ui::warn(&format!("the changes that --autostash had put aside could not be brought back: {err:#}"));
+    }
+    super::warn_lost(&tx.commit(&summary)?);
     if let Some(err) = repo.run_post_hook("post-commit", &[]) {
         ui::warn(&err);
     }
@@ -709,6 +713,7 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if args.quiet {
         // `-q`: like git, no summary after a successful commit.
         super::report_auto_resolutions(&repo);
+        super::report_autostashes(&repo);
         return Ok(());
     }
     let branch = repo.head_label()?;
@@ -725,6 +730,7 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         line.push_str(&format!(", {deleted} deleted"));
     }
     anstream::println!("{line}");
+    super::report_autostashes(&repo);
     Ok(())
 }
 

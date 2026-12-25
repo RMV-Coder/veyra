@@ -5,6 +5,17 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
 ## 1.3.38
 
+- **Fixed: changes that `--autostash` had put aside could be lost (data loss).** This is in 1.3.37 and earlier. If a rebase
+  or merge that Git had begun with `--autostash` (or `rebase.autoStash`, `merge.autoStash`) stopped on a conflict, and
+  Veyra ended it, the uncommitted changes from before it were gone from the files and in no stash entry, and nothing said
+  so. That was the case for `rebase --abort`, `--continue` and `--skip`, `merge --abort` and `--continue`, `commit`, `reset`
+  and `switch --force`, and for `undo` of the rebase or merge itself. Now the changes come back as in Git, with the same
+  messages: into the files, or into the stash list, if they conflict or the merge was given up with `reset` or
+  `switch --force`. `undo` restores the state in which it had stopped, `redo` the one after it, and neither they nor
+  `op restore` drop such changes any more.
+  If this happened to you with 1.3.37: `veyra undo` gets you back to where it had stopped, and this version can end it again.
+  Or look for the lost commit: `git log --all --grep='autostash$'` lists it. With earlier versions, only
+  `git fsck --unreachable` does, unless `git gc` has deleted it. `git stash apply <commit>` applies the changes.
 - **Fixed: `stash pop` could drop an entry although not all of it was applied (data loss):** if the same change was staged,
   but not in the file, or if files were outside the sparse checkout. After a conflict, the untracked files in the entry were
   left out without a word. `stash apply` and `pop` now merge with what is staged, as Git does, so other staged changes stay

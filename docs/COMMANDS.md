@@ -124,16 +124,30 @@ error before anything happens. `archive` takes magic in the top directory of the
 |---|---|---|---|
 | `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
-| `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log. If Git began the merge, it leaves edits in other files alone, as Git does. **Difference:** a file that the merge changed and that was edited since goes back to HEAD's version, too, where Git refuses; `undo` brings the edit back |
+| `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log. If Git began the merge, it leaves edits in other files alone, as Git does. What `git merge --autostash` had put aside comes back (see [Autostash](#autostash)). **Difference:** a file that the merge changed and that was edited since goes back to HEAD's version, too, where Git refuses; `undo` brings the edit back |
 | `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
 | `git reset [rev] [--] <paths>` | `veyra reset [rev] [--] <paths>` / `unstage` | ✅ | Makes what is staged for the paths match HEAD, or the commit or tree. The files and the branch stay as they are |
 | `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
 | `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |
-| `git rebase <upstream> [--onto X]` | `veyra rebase` | ✅ | Defaults to the branch's upstream. `--continue` / `--skip` / `--abort`. State lives in Git's `.git/rebase-merge`, so a rebase started by either tool can be continued or aborted by the other. `veyra undo` restores the pre-rebase branch. |
+| `git rebase <upstream> [--onto X]` | `veyra rebase` | ✅ | Defaults to the branch's upstream. `--continue` / `--skip` / `--abort`. State lives in Git's `.git/rebase-merge`, so a rebase started by either tool can be continued or aborted by the other. What `git rebase --autostash` had put aside comes back at the end (see [Autostash](#autostash)). `veyra undo` restores the pre-rebase branch. |
 | `git rebase -i` | `veyra rebase -i <upstream>` | ✅ | `pick`, `reword`, `edit`, `squash`, `fixup`, `drop`, `exec`, `break` (and their one-letter forms), plus reordering. Uses `GIT_SEQUENCE_EDITOR` / `sequence.editor`, then the commit editor. |
 | `git rerere` / `rerere forget` / `rerere clear` | `veyra merge resolutions [status\|list\|forget <path>\|clear\|enable [--auto-stage]\|disable]` (alias `veyra rerere …`) | ✅ | Git's own `.git/rr-cache` format and conflict ids: resolutions recorded by Veyra are replayed by Git and vice versa. Enabled by `rerere.enabled` (or an existing rr-cache). Replays apply to merges, cherry-picks, reverts, rebases and stash applications, slightly shifted conflicts included; `rerere.autoUpdate` stages them. Every replay is reported. |
 | — | structural merge (automatic in `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `stash apply/pop`) | ✅ | When Git's line merge conflicts but the two sides changed *different* top-level symbols, Veyra merges the file symbol by symbol. It refuses on syntax errors, same-symbol edits, delete-vs-modify and reorders on both sides, and re-parses the result. Every resolution is printed, and recorded as a `Veyra-Structural-Merge:` trailer. `veyra.structuralMerge` = `true` · `stage` (resolve, then stop for review) · `false`. |
 | — | `veyra merge <branch> --assist` / `veyra ai resolve [paths]` | ✅ | AI-proposed resolutions for the conflicts that remain after structural merge and rerere. Proposals that still contain markers or don't parse are discarded; the rest are shown as a diff with a confidence level. Accepting stages the file (journaled, so `veyra undo` restores the conflict). `--yes` accepts only *high*-confidence proposals; uncertain ones always need a person. |
+
+### Autostash
+
+With `--autostash` (or `merge.autoStash`, `rebase.autoStash`), `git merge` and `git rebase` put uncommitted changes aside while
+they work. Veyra's own `merge` and `rebase` don't do that yet: `rebase` refuses with uncommitted changes, `merge` only if they
+are in the way. But if Git stopped on a conflict and Veyra ends it, the changes come back as in Git:
+
+| What ends the merge or rebase | Where the changes go |
+|---|---|
+| `merge --abort`, `merge --continue`, `commit`, `rebase --abort`, and `rebase --continue` or `--skip` at the end | Into the files, unstaged (new files staged). If they conflict, or can't be applied, into the stash list |
+| `reset` with or without `--hard`, `switch --force` (merges only: neither ends a rebase) | Into the stash list, as `autostash` |
+
+If the stash list can't be written either, Veyra names the commit that has them, and tries again with the next `commit`,
+`reset`, `switch` or `merge`.
 
 ## Undo, recovery and checkpoints (Veyra-only)
 

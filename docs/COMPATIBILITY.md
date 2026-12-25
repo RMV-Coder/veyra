@@ -196,7 +196,7 @@ hooks that call `git`.
 | `rerere` (`.git/rr-cache`) | ✅ | Shared with Git |
 | Notes (`refs/notes/*`) | ✅ | Used for attestations |
 | Merge strategies (`-s ours`, `-s subtree`, octopus) and options (`-X ours`, `-X theirs`, `-X subtree=<dir>`) | ✅ | An octopus merge with a conflict is refused before anything changes, as in Git |
-| Operations in progress: merge, rebase (`.git/rebase-merge`), cherry-pick/revert sequences (`.git/sequencer`), bisect | ✅ | Started by either tool, continued or aborted by the other |
+| Operations in progress: merge, rebase (`.git/rebase-merge`), cherry-pick/revert sequences (`.git/sequencer`), bisect | ✅ | Started by either tool, continued or aborted by the other, also with changes that Git's `--autostash` put aside |
 | Object verification | ✅ | `veyra doctor --full` rehashes every object, checks pack checksums and connectivity (like `git fsck --full`) |
 | Transports: HTTPS, SSH, local paths, `file://` | ✅ | Fetch and clone via gitoxide; push via Veyra's receive-pack client |
 | Git protocol v2 for fetch | ✅ | Push uses v0/v1, like Git |

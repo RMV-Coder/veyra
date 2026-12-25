@@ -439,6 +439,7 @@ pub fn merge(
         let (op, kept) = log.abort_merge(&ctx.argv)?;
         super::warn_lost(&op);
         super::warn_kept(&kept);
+        super::report_autostashes(&repo);
         anstream::println!("Merge aborted; the repository is back to its state before the merge.");
         return Ok(());
     }

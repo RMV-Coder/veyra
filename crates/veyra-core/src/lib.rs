@@ -12,6 +12,7 @@
 pub mod annotate;
 pub mod archive;
 pub mod attest;
+pub mod autostash;
 pub mod bundle;
 pub mod checkout;
 pub mod commit;

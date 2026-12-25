@@ -729,7 +729,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// As in Git, a stash gets another entry if it isn't on top already.
+    /// As in Git, a stash gets another entry if it isn't on top already. For an autostash, one anywhere is enough.
     #[test]
     fn the_same_stash_can_have_two_entries() {
         let fx = Fixture::new();
@@ -739,7 +739,10 @@ pub(crate) mod tests {
         let two = fx.stash("two");
         fx.repo.stash_store(two, "again").unwrap();
         assert_eq!(fx.messages(), ["On main: two", "On main: one"]);
+        fx.repo.store_autostash(one).unwrap();
+        assert_eq!(fx.messages(), ["On main: two", "On main: one"]);
         fx.repo.stash_store(one, "again").unwrap();
+        fx.repo.store_autostash(two).unwrap();
         assert_eq!(fx.messages(), ["again", "On main: two", "On main: one"]);
         fx.repo.stash_drop(&fx.repo.stash_entry(Some("2")).unwrap()).unwrap();
         assert_eq!(fx.messages(), ["again", "On main: two"]);

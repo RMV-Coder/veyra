@@ -712,8 +712,10 @@ impl Repo {
         self.clear_pick_state()
     }
 
+    /// The rebase is over. What `--autostash` had put aside comes back.
     pub fn clear_rebase_state(&self) -> Result<()> {
         self.clear_rebase_stop()?;
+        self.end_autostash(&self.rebase_dir().join("autostash"), true)?;
         match std::fs::remove_dir_all(self.rebase_dir()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

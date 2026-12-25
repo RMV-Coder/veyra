@@ -96,7 +96,8 @@ impl Repo {
         std::fs::read_to_string(self.git_dir().join("MERGE_MSG")).ok()
     }
 
-    /// Forget an in-progress merge's bookkeeping files (not the worktree).
+    /// Forget an in-progress merge's bookkeeping files (not the worktree). What it had put aside is another matter:
+    /// see [`crate::autostash`].
     pub fn clear_merge_state(&self) -> Result<()> {
         self.clear_merge_rr()?;
         for f in merge_files(self) {
@@ -149,12 +150,24 @@ impl Repo {
         let stats = self.apply_worktree(&current, &target, &head)?;
         let marks = self.marks_of(&index_file)?.carried_in_move(&index, &head);
         self.write_index_with_marks(&head, &stats, &marks, &Default::default())?;
-        self.clear_stopped_state()
+        self.clear_stopped_state()?;
+        self.end_merge_autostash(true)
     }
 
     /// Merge one or more heads (`label` is how each is named in messages) into the current branch.
     /// More than one head is an octopus merge.
     pub fn merge_with(&self, heads: &[(ObjectId, String)], opts: &MergeOptions) -> Result<MergeOutcome> {
+        let outcome = self.merge_heads(heads, opts)?;
+        // If an earlier merge has left something aside, this is where Git brings it back.
+        match outcome {
+            MergeOutcome::Conflicts { .. } => {}
+            MergeOutcome::AlreadyUpToDate => self.end_merge_autostash(false)?,
+            MergeOutcome::FastForward { .. } | MergeOutcome::Merged { .. } => self.end_merge_autostash(true)?,
+        }
+        Ok(outcome)
+    }
+
+    fn merge_heads(&self, heads: &[(ObjectId, String)], opts: &MergeOptions) -> Result<MergeOutcome> {
         if self.merge_head()?.is_some() {
             bail!(
                 "a merge is already in progress\n  hint: resolve conflicts and `veyra commit`, or `veyra merge --abort`"
@@ -324,7 +337,7 @@ impl Repo {
         }
         match todo.len() {
             0 => return Ok(MergeOutcome::AlreadyUpToDate),
-            1 => return self.merge_with(&todo, opts),
+            1 => return self.merge_heads(&todo, opts),
             _ => {}
         }
         if opts.ff_only {

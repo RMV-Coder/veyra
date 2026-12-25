@@ -184,7 +184,8 @@ impl Repo {
     }
 
     /// Switch to a branch (`refs/heads/<name>`) or detach at a commit. With `force`, that ends a merge,
-    /// cherry-pick or revert that stopped, like `git checkout -f`.
+    /// cherry-pick or revert that stopped, like `git checkout -f`. What a merge that is over had put aside goes into
+    /// the stash list.
     pub fn switch(&self, target: SwitchTarget, force: bool) -> Result<()> {
         let (commit, label) = match &target {
             SwitchTarget::Branch(full) => {
@@ -207,11 +208,15 @@ impl Repo {
             SwitchTarget::Branch(full) => self.set_head_symbolic(&full, &reflog)?,
             SwitchTarget::Detach(id) => self.set_head_detached(id, &reflog)?,
         }
+        if self.merge_head()?.is_none() {
+            self.end_merge_autostash(false)?;
+        }
         Ok(())
     }
 
     /// `git reset [--soft|--mixed|--hard] <commit>`. Except with `Soft`, that ends a merge, cherry-pick or
-    /// revert that stopped: otherwise the next commit would conclude it, without its changes.
+    /// revert that stopped: otherwise the next commit would conclude it, without its changes. What the merge had put
+    /// aside goes into the stash list.
     pub fn reset(&self, commit: ObjectId, mode: ResetMode) -> Result<()> {
         let old = self.head_commit_id()?;
         let target_tree = self.commit_tree_id(commit)?;
@@ -240,6 +245,9 @@ impl Repo {
         }
         let reflog = format!("reset: moving to {}", crate::short(&commit));
         self.update_head_target(commit, old, &reflog)?;
+        if mode != ResetMode::Soft {
+            self.end_merge_autostash(false)?;
+        }
         Ok(())
     }
 
