@@ -436,7 +436,9 @@ pub fn merge(
     let repo = ctx.repo()?;
     if abort {
         let log = veyra_ops::OpLog::open(&repo)?;
-        super::warn_lost(&log.abort_merge(&ctx.argv)?);
+        let (op, kept) = log.abort_merge(&ctx.argv)?;
+        super::warn_lost(&op);
+        super::warn_kept(&kept);
         anstream::println!("Merge aborted; the repository is back to its state before the merge.");
         return Ok(());
     }

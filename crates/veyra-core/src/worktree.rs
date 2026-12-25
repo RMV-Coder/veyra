@@ -1425,7 +1425,20 @@ impl Repo {
         let AttributeSource::Target(tree) = attributes else {
             return Ok(self.git.filter_pipeline(None)?.0);
         };
-        let governing = governing_attributes(paths, tree);
+        let index = self.index_of_rules(".gitattributes", paths, tree)?;
+        let source = gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree;
+        let stack = self.git.attributes_only(&index, source)?.detach();
+        Ok(gix::filter::Pipeline::new(&self.git, stack)?)
+    }
+
+    /// An index with only the files called `name` in `tree` that govern `paths`, for reading them from there.
+    fn index_of_rules<'p>(
+        &self,
+        name: &str,
+        paths: impl Iterator<Item = &'p BString>,
+        tree: &FlatTree,
+    ) -> Result<gix::index::State> {
+        let governing = governing_files(name, paths, tree);
         // Partial clones: they may not be among the files being written.
         if self.is_partial() {
             self.ensure_objects(governing.iter().map(|(_, e)| e.id))?;
@@ -1441,9 +1454,48 @@ impl Repo {
             );
         }
         index.sort_entries();
-        let source = gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree;
-        let stack = self.git.attributes_only(&index, source)?.detach();
-        Ok(gix::filter::Pipeline::new(&self.git, stack)?)
+        Ok(index)
+    }
+
+    /// Those of `files` that may have been ignored at `time` (in seconds), when the files in `tree` were there: because of
+    /// the `.gitignore` files in it, of those that are there now (one that ignores itself isn't in `tree`), or of the rules
+    /// that are elsewhere. If these may have changed since, that is all of `files`.
+    pub fn maybe_ignored_at(&self, time: i64, tree: &FlatTree, files: Vec<BString>) -> Result<BTreeSet<BString>> {
+        use gix::worktree::stack::state::ignore::Source;
+        if files.is_empty() || self.other_ignore_rules_changed_since(time)? {
+            return Ok(files.into_iter().collect());
+        }
+        let index = self.index_of_rules(".gitignore", files.iter(), tree)?;
+        let mut out = BTreeSet::new();
+        for source in [Source::IdMapping, Source::WorktreeThenIdMappingIfNotSkipped] {
+            let mut stack = self.git.excludes(&index, None, source)?;
+            for path in &files {
+                let file = gix::path::from_bstr(path.as_bstr())?;
+                if stack.at_path(file.as_ref(), Some(gix::index::entry::Mode::FILE))?.is_excluded() {
+                    out.insert(path.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Was `.git/info/exclude`, the file of `core.excludesFile`, or the configuration that names it, written after `time`?
+    fn other_ignore_rules_changed_since(&self, time: i64) -> Result<bool> {
+        let config = self.git.config_snapshot();
+        let mut files: BTreeSet<PathBuf> =
+            config.plumbing().sections().filter_map(|section| section.meta().path.clone()).collect();
+        files.insert(self.common_dir().join("info").join("exclude"));
+        match config.trusted_path("core.excludesFile")? {
+            Some(file) => files.insert(file),
+            None => {
+                let default = gix::path::env::xdg_config("ignore", &mut |name| gix::path::env::var(name));
+                default.is_some_and(|file| files.insert(file))
+            }
+        };
+        Ok(files.iter().filter_map(|file| file.metadata().ok()?.modified().ok()).any(|modified| {
+            let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            since_epoch.as_secs() as i64 > time
+        }))
     }
 
     /// Like [`Repo::write_worktree`], with an explicit sparse cone: paths outside it are never
@@ -1584,7 +1636,11 @@ pub fn is_attributes_file(path: &BStr) -> bool {
 
 /// The `.gitattributes` files in `tree` that apply to any of `paths`: those in the root and in
 /// each directory above a path.
-fn governing_attributes<'p>(paths: impl Iterator<Item = &'p BString>, tree: &FlatTree) -> Vec<(BString, FlatEntry)> {
+fn governing_files<'p>(
+    name: &str,
+    paths: impl Iterator<Item = &'p BString>,
+    tree: &FlatTree,
+) -> Vec<(BString, FlatEntry)> {
     let mut dirs: BTreeSet<&[u8]> = BTreeSet::new();
     for path in paths {
         let mut dir: &[u8] = path.as_ref();
@@ -1603,8 +1659,8 @@ fn governing_attributes<'p>(paths: impl Iterator<Item = &'p BString>, tree: &Fla
             if !dir.is_empty() {
                 file.push(b'/');
             }
-            file.extend_from_slice(b".gitattributes");
-            // Git doesn't follow a `.gitattributes` that is a symbolic link.
+            file.extend_from_slice(name.as_bytes());
+            // Git doesn't follow such a file if it is a symbolic link.
             let entry = tree.get(&file).filter(|e| matches!(e.kind, EntryKind::Blob | EntryKind::BlobExecutable))?;
             Some((file, *entry))
         })
@@ -1843,6 +1899,33 @@ mod tests {
     }
 
     #[test]
+    fn what_may_have_been_ignored_is_known_from_the_rules_of_that_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let rules = [
+            (".gitignore", "*.log\n!keep.log\nout/\n"),
+            ("sub/.gitignore", "/x.tmp\n"),
+            ("sub/other.gitignore", "*\n"),
+        ];
+        let blob = |text: &str| FlatEntry { id: repo.write_blob(text.as_bytes()).unwrap(), kind: EntryKind::Blob };
+        let tree: FlatTree = rules.iter().map(|(path, text)| (BString::from(*path), blob(text))).collect();
+        // They are different now. One that ignores itself can't be in the snapshot.
+        std::fs::write(dir.path().join(".gitignore"), "later\n").unwrap();
+        std::fs::create_dir(dir.path().join("cache")).unwrap();
+        std::fs::write(dir.path().join("cache/.gitignore"), "*\n").unwrap();
+        let files =
+            ["a.log", "keep.log", "out/deep/f", "sub/x.tmp", "x.tmp", "sub/deep/x.tmp", "later", "cache/f", "f.rs"];
+        let ignored = |time: i64| -> Vec<String> {
+            let maybe = repo.maybe_ignored_at(time, &tree, files.iter().map(|f| BString::from(*f)).collect()).unwrap();
+            maybe.iter().map(|path| path.to_string()).collect()
+        };
+        assert_eq!(ignored(i64::MAX), ["a.log", "cache/f", "later", "out/deep/f", "sub/x.tmp"]);
+        // The rules elsewhere, or the configuration, were written since. (Here, that is when the repository was made.)
+        assert_eq!(ignored(0).len(), files.len());
+        assert!(repo.maybe_ignored_at(0, &tree, Vec::new()).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_scan_that_raced_a_writer_is_run_again() {
         let mut calls = 0;
         let out = retry_while_files_change(SCAN_ATTEMPTS, || {
@@ -1888,7 +1971,7 @@ mod tests {
         let tree: FlatTree = files.iter().map(|p| (BString::from(*p), FlatEntry::new(EntryKind::Blob, id))).collect();
         let governing = |paths: &[&str]| -> Vec<String> {
             let paths: Vec<BString> = paths.iter().map(|p| BString::from(*p)).collect();
-            governing_attributes(paths.iter(), &tree).into_iter().map(|(p, _)| p.to_string()).collect()
+            governing_files(".gitattributes", paths.iter(), &tree).into_iter().map(|(p, _)| p.to_string()).collect()
         };
         assert_eq!(governing(&["f.txt"]), [".gitattributes"]);
         assert_eq!(governing(&["a/b/f.txt", "a/b/g.txt"]), [".gitattributes", "a/.gitattributes"]);

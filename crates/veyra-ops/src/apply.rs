@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
+use veyra_core::conflicts::IndexContent;
 use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::saving::{Loss, Spellings, WHY_NOT, list};
@@ -171,6 +172,8 @@ struct How<'v> {
     loss: Loss,
     /// `from` is the current state.
     from_now: bool,
+    /// When `to` was recorded, in seconds.
+    time: i64,
     /// The views of an external operation don't say what was in the working tree. This one does, if there is one.
     nearest: Option<Nearest<'v>>,
 }
@@ -285,7 +288,7 @@ fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<B
 
 /// Apply `from → to` onto the current state captured in `tx.before`.
 fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, how: How<'_>) -> Result<ApplyReport> {
-    let How { force, dry_run, loss, from_now, nearest } = how;
+    let How { force, dry_run, loss, from_now, time, nearest } = how;
     let current = &tx.before.view;
     let mut report = ApplyReport::default();
 
@@ -372,20 +375,30 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             let change = flat::three_way(&f, &t, &current_wt, force);
             in_conflict.extend(change.conflicts.iter().cloned());
             worktree_writes = change.applied.into_iter().map(|c| (c.path, c.new)).collect();
+            let unsaved = to.not_in_snapshot();
             // The views of an operation agree about the files that it only made visible, or staged (see `complete`). But if
             // `from` is the current state, a file that `to` lacks may have been there all the same. Before Veyra 1.3.35,
             // they didn't agree.
             if from_now {
                 kept = keep_what_was_there(repo, Some(to), &mut worktree_writes)?;
             } else if to.ignored.is_none() {
-                let mut others = worktree_writes.extract_if(.., |(p, _)| !index_from.contains_key(p)).collect();
-                kept = keep_what_was_there(repo, Some(to), &mut others)?;
-                worktree_writes.extend(others);
+                let is_staged =
+                    |index: &IndexContent, p: &BString| index.entries.contains_key(p) || index.conflicts.contains(p);
+                // The snapshot has all that was staged then, so what it lacks wasn't there. What the command put into the
+                // index, it also wrote. But that may have been in the place of an ignored file.
+                let deleted = worktree_writes.iter().filter(|(_, entry)| entry.is_none()).map(|(p, _)| p);
+                let new = deleted.filter(|p| is_staged(&content_from, p) && !is_staged(&content_to, p));
+                let maybe_ignored = repo.maybe_ignored_at(time, &t, new.cloned().collect())?;
+                let is_proven = |p: &BString| {
+                    let is_new = is_staged(&content_from, p) && !maybe_ignored.contains(p);
+                    (is_staged(&content_to, p) || is_new) && !unsaved.contains(p)
+                };
+                let unproven = worktree_writes.extract_if(.., |(p, entry)| entry.is_none() && !is_proven(p));
+                kept = unproven.map(|(path, _)| path).collect();
             }
             let above = files_above(repo, &worktree_writes)?;
             in_conflict.extend(above.into_values().filter(|file| !force || kept.contains(file)));
             // These have other content now than they had then: what was staged.
-            let unsaved = to.not_in_snapshot();
             let staged = worktree_writes.iter().filter(|(p, _)| !from_now && unsaved.contains(p));
             report.not_restored.extend(staged.map(|(p, _)| p.to_string()));
             report.not_restored.sort();
@@ -625,7 +638,7 @@ impl OpLog<'_> {
         }
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let nearest = nearest_snapshot(&ops, &target, true);
-        let how = How { force, dry_run, loss, from_now: false, nearest };
+        let how = How { force, dry_run, loss, from_now: false, time: target.time, nearest };
         let linked = target.linked.iter().rev().map(|c| (c.after.as_ref(), c.before.as_ref()));
         let report = self.apply(&target.after, &target.before, linked, &tx, how)?;
         if dry_run {
@@ -645,7 +658,7 @@ impl OpLog<'_> {
         };
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let nearest = nearest_snapshot(&ops, &target, false);
-        let how = How { force, dry_run: false, loss, from_now: false, nearest };
+        let how = How { force, dry_run: false, loss, from_now: false, time: target.time, nearest };
         let linked = target.linked.iter().map(|c| (c.before.as_ref(), c.after.as_ref()));
         let report = self.apply(&target.before, &target.after, linked, &tx, how)?;
         tx.set_target(&target.id);
@@ -666,7 +679,8 @@ impl OpLog<'_> {
             (desired.skipped, desired.excluded) = Default::default();
         }
         let current = tx.before.view.clone();
-        let how = How { force: true, dry_run: false, loss: Loss::Refuse, from_now: true, nearest: None };
+        let loss = Loss::Refuse;
+        let how = How { force: true, dry_run: false, loss, from_now: true, time: target.time, nearest: None };
         let report = apply_views(self.repo, &current, &desired, &tx, how)?;
         let label = if before { "before" } else { "after" };
         let op = tx.commit(&format!("restore to {label} {}: {}", target.short_id(), target.summary))?;
@@ -758,8 +772,9 @@ impl OpLog<'_> {
         ))
     }
 
-    /// Abort an in-progress merge by undoing the operation that started it.
-    pub fn abort_merge(&self, command: &str) -> Result<Operation> {
+    /// Abort an in-progress merge by undoing the operation that started it. Also returns the files that weren't deleted
+    /// because they may have been there before.
+    pub fn abort_merge(&self, command: &str) -> Result<(Operation, Vec<String>)> {
         let repo = self.repo;
         let Some(merge_head) = repo.merge_head()? else {
             bail!("there is no merge to abort");
@@ -778,10 +793,11 @@ impl OpLog<'_> {
         match started {
             Some(op) => {
                 let mut tx = self.begin("merge-abort", command, true)?;
-                let how = How { force: true, dry_run: false, loss: Loss::Tracked, from_now: false, nearest: None };
-                apply_views(repo, &op.after, &op.before, &tx, how)?;
+                let loss = Loss::Tracked;
+                let how = How { force: true, dry_run: false, loss, from_now: false, time: op.time, nearest: None };
+                let report = apply_views(repo, &op.after, &op.before, &tx, how)?;
                 tx.set_target(&op.id);
-                tx.commit(&format!("abort merge started by {}", op.short_id()))
+                Ok((tx.commit(&format!("abort merge started by {}", op.short_id()))?, report.kept))
             }
             None => {
                 // The merge was started by plain git: reset index and worktree to HEAD.
@@ -789,7 +805,7 @@ impl OpLog<'_> {
                 let head = repo.head_commit_id()?.context("HEAD is unborn")?;
                 repo.reset(head, veyra_core::checkout::ResetMode::Hard)?;
                 repo.clear_merge_state()?;
-                tx.commit("abort merge (started outside Veyra)")
+                Ok((tx.commit("abort merge (started outside Veyra)")?, Vec::new()))
             }
         }
     }

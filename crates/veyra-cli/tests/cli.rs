@@ -10857,17 +10857,7 @@ fn older_records_of_what_stopped_can_be_undone() {
         let env = template.copy();
         let start = env.stopped_state();
         env.go(&[command]);
-        let journal = env.repo.join(".git/veyra/oplog.jsonl");
-        let text = std::fs::read_to_string(&journal).unwrap();
-        let mut older = String::new();
-        for line in text.lines() {
-            let mut op: serde_json::Value = serde_json::from_str(line).unwrap();
-            for view in ["before", "after"] {
-                op[view].as_object_mut().unwrap().remove("in_progress").expect("this is what is new");
-            }
-            older.push_str(&format!("{op}\n"));
-        }
-        std::fs::write(&journal, older).unwrap();
+        env.take_from_records("in_progress");
         let stopped = env.stopped_state();
         env.ok(&["undo"]);
         assert_eq!(env.stopped_state(), start, "{command}");
@@ -10892,17 +10882,51 @@ fn bystanders_env(source: &str) -> Env {
     if source == ".gitignore" {
         env.steps(&["add .gitignore", "commit -qm rules"]);
     }
-    for file in BYSTANDERS {
-        let path = env.repo.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("{file}\n")).unwrap();
-    }
+    env.write_bystanders();
     env.steps(&["t=two"]);
     env.ok(&["commit", "-am", "two"]);
     env
 }
 
 impl Env {
+    /// Rewrite the journal, as an earlier version would have written it.
+    fn edit_records(&self, edit: impl FnOnce(&mut Vec<serde_json::Value>)) {
+        let journal = self.repo.join(".git/veyra/oplog.jsonl");
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let mut ops = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        edit(&mut ops);
+        std::fs::write(&journal, ops.iter().map(|op| format!("{op}\n")).collect::<String>()).unwrap();
+    }
+
+    /// Remove a field that earlier versions didn't have.
+    fn take_from_records(&self, field: &str) {
+        self.edit_records(|ops| {
+            let views = ops.iter_mut().flat_map(|op| {
+                let op = op.as_object_mut().unwrap();
+                op.iter_mut().filter(|(name, _)| ["before", "after"].contains(&name.as_str())).map(|(_, view)| view)
+            });
+            let taken = views.filter_map(|view| view.as_object_mut().unwrap().remove(field)).count();
+            assert!(taken > 0, "{field} is what is new");
+        });
+    }
+
+    /// Make the last record what a version before 1.3.35 would have written: its snapshot from before the command lacks
+    /// ignored files, although the command put them into the index. (It is from `seconds` later.)
+    fn age_last_record(&self, seconds: i64) {
+        self.take_from_records("ignored");
+        self.edit_records(|ops| {
+            let (last, earlier) = ops.split_last_mut().unwrap();
+            let snapshot = earlier.iter().rev().find_map(|op| op["after"]["worktree"].as_str()).expect("a snapshot");
+            assert_ne!(last["before"]["worktree"], snapshot, "the newer snapshot has them");
+            last["before"]["worktree"] = snapshot.into();
+            last["time"] = (last["time"].as_i64().unwrap() + seconds).into();
+        });
+    }
+
+    fn write_bystanders(&self) {
+        BYSTANDERS.iter().for_each(|file| self.write(file, &format!("{file}\n")));
+    }
+
     fn set_ignore_rules(&self, source: &str, rules: &str) {
         let file = match source {
             ".gitignore" => self.repo.join(".gitignore"),
@@ -11117,21 +11141,93 @@ fn with_older_records_undo_keeps_what_may_have_been_there() {
         env.set_ignore_rules(".gitignore", "only\n");
         env.go(steps);
         env.ok(&["checkpoint"]);
-        let journal = env.repo.join(".git/veyra/oplog.jsonl");
-        let text = std::fs::read_to_string(&journal).unwrap();
-        let mut older = String::new();
-        for line in text.lines() {
-            let mut op: serde_json::Value = serde_json::from_str(line).unwrap();
-            for view in ["before", "after"] {
-                op[view].as_object_mut().unwrap().remove("ignored");
-            }
-            older.push_str(&format!("{op}\n"));
-        }
-        std::fs::write(&journal, older).unwrap();
+        env.take_from_records("ignored");
         let args = if undo == ["undo"] { undo.to_vec() } else { [undo, &[first.as_str()]].concat() };
         let out = env.veyra(&args).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success() && said.contains("may have been there"), "{args:?}: {said}");
         env.assert_bystanders(&format!("{args:?}"));
+    }
+}
+
+/// The files that Veyra said it kept because they may have been there.
+fn kept_files(said: &str) -> Vec<&str> {
+    let lines = said.lines().skip_while(|line| !line.contains("may have been there")).skip(1);
+    lines.take_while(|line| line.starts_with("    ")).map(str::trim).collect()
+}
+
+/// Before Veyra 1.3.35, the snapshot before a `switch` lacked ignored files, also if they are tracked on the other branch.
+/// So `undo` keeps what may have been ignored, wherever the rules were, and all of it if they may have changed since. It
+/// still removes other files of that branch.
+#[test]
+fn with_older_records_undo_of_a_switch_keeps_what_may_have_been_ignored() {
+    require_git!();
+    for source in [".gitignore", "info/exclude", "core.excludesFile"] {
+        let template = bystanders_env(source);
+        template.steps(&["switch -qc other", "add -f nm ignored d", "theirs=new", "add theirs", "commit -qm theirs"]);
+        template.steps(&["switch -q main"]);
+        template.write_bystanders();
+        template.ok(&["checkpoint"]);
+        template.ok(&["switch", "other"]);
+        for rules_changed in [false, true] {
+            let env = template.copy();
+            // (A `.gitignore` is in the snapshot, so it doesn't matter if it changes.)
+            let is_unknown = rules_changed && source != ".gitignore";
+            env.age_last_record(if is_unknown { -100_000 } else { 100_000 });
+            if rules_changed {
+                env.set_ignore_rules(source, "only\n");
+            }
+            for round in 1..=2 {
+                let when = format!("{source}, rules changed: {rules_changed}, round {round}");
+                let out = env.veyra(&["undo"]).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(out.status.success(), "{when}: {said}");
+                env.assert_bystanders(&when);
+                assert_eq!(env.git(&["branch", "--show-current"]).trim(), "main", "{when}");
+                let mut kept = vec!["d/e/v.vec", "ignored", "nm/top", "nm/x/f"];
+                kept.extend(is_unknown.then_some("theirs"));
+                assert_eq!(kept_files(&said), kept, "{when}: {said}");
+                assert_eq!(env.repo.join("theirs").exists(), is_unknown, "{when}");
+                env.ok(&["redo"]);
+                env.assert_bystanders(&when);
+                assert!(env.repo.join("theirs").exists(), "{when}");
+            }
+        }
+    }
+}
+
+/// A file in conflict was put there by the merge, too, so `undo` and `merge --abort` remove it, also with older records. They
+/// keep one that may have been ignored before, and say so.
+#[test]
+fn older_records_of_a_conflict_about_a_deleted_file_can_be_undone() {
+    require_git!();
+    let template = Env::new();
+    template.steps(&[
+        ".gitignore=ignored",
+        "a=base",
+        "b=base",
+        "add .",
+        "commit -qm base",
+        "switch -qc other",
+        "a=theirs",
+    ]);
+    template.steps(&["c=new", "ignored=mine", "add -f .", "commit -qm theirs", "switch -q main", "rm -q a"]);
+    template.steps(&["commit -qm ours", "ignored=mine"]);
+    template.ok(&["checkpoint"]);
+    for back in [&["undo"][..], &["merge", "--abort"]] {
+        let env = template.copy();
+        env.go(&["v merge other"]);
+        assert!(["a", "c", "ignored"].iter().all(|file| env.repo.join(file).exists()));
+        assert!(env.repo.join(".git/MERGE_HEAD").exists(), "it stops because `a` was deleted");
+        env.age_last_record(100_000);
+        env.take_from_records("in_progress");
+        let out = env.veyra(back).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{back:?}: {said}");
+        assert_eq!(kept_files(&said), ["ignored"], "{back:?}: {said}");
+        assert_eq!(env.read("ignored").unwrap(), "mine\n", "{back:?}");
+        assert!(!env.repo.join("a").exists() && !env.repo.join("c").exists(), "{back:?}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "{back:?}");
+        assert!(!env.repo.join(".git/MERGE_HEAD").exists(), "{back:?}");
     }
 }

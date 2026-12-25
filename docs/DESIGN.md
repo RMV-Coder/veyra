@@ -227,10 +227,13 @@ merely moved (`git commit`, `git reset`) leaves files alone. That is the conserv
 file may have been ignored, or not staged yet. So each snapshot comes with a list of what else was there (`ignored`), without
 the contents: ignored files, and directories that are ignored as a whole or are other repositories. For an external operation,
 the snapshot of the operation next to it is used. As the user may have made files between that one and the `git` command,
-`undo` also only deletes files that Git checked out: those of a commit that existed before. Where there is no such list, as in records from before 1.3.37, nothing is
-proven. This applies to external operations, and wherever the current state is changed to an older one (`op restore`,
-`checkpoint restore`). The snapshots before and after one of Veyra's own commands don't need it: Veyra knows what it wrote, and
-gives both the same content for files that only became visible or ignored.
+`undo` also only deletes files that Git checked out: those of a commit that existed before. Where there is no such list, as
+in records from before 1.3.37, nothing is proven. This applies to external operations, and wherever the current state is
+changed to an older one (`op restore`, `checkpoint restore`). The snapshots before and after one of Veyra's own commands don't
+need it: Veyra knows what it wrote, and gives both the same content for files that only became visible or ignored. Versions
+before 1.3.35 didn't do that. So with records that have no list, files that the command put into the index are only deleted
+if they weren't ignored then, going by the `.gitignore` files in the snapshot and the other rules. If those may have changed
+since, nothing is proven either.
 
 ### 4.3 Worktree snapshots
 
