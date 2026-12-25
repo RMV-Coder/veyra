@@ -14,11 +14,13 @@ use veyra_core::conflicts::IndexContent;
 use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::saving::{Loss, Spellings, WHY_NOT, list};
+use veyra_core::stash::STASH_REF;
 use veyra_core::worktree::{AttributeSource, PathArg, Pathspec, is_attributes_file};
 use veyra_core::{ByteSlice, FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat, progress};
 
 use crate::linked::{LinkedWorktree, Steps};
 use crate::log::{OpLog, Operation, Transaction};
+use crate::stashes::{Change, StashChange, Stashes, Writes};
 use crate::view::{HeadView, View, parse_id};
 
 /// What an apply changed (or refused to change).
@@ -32,6 +34,8 @@ pub struct ApplyReport {
     pub kept: Vec<String>,
     /// What is in progress changed.
     pub in_progress: Option<ProgressChange>,
+    /// Stash entries, by their messages.
+    pub stashes: Vec<(StashChange, String)>,
     /// The linked worktrees that were removed or are back.
     pub worktrees: Vec<String>,
     pub conflicts: Vec<String>,
@@ -66,6 +70,7 @@ impl ApplyReport {
             && self.index_paths == 0
             && self.worktree_paths.is_empty()
             && self.in_progress.is_none()
+            && self.stashes.iter().all(|(change, _)| *change == StashChange::Kept)
             && self.worktrees.is_empty()
     }
 }
@@ -170,6 +175,10 @@ struct How<'v> {
     dry_run: bool,
     /// What to do about files that can't be saved.
     loss: Loss,
+    /// `from` is the state after an operation, and `to` the one before it.
+    is_undo: bool,
+    /// This is known to put an entry on top of the stash list. (Older records don't tell from the list.)
+    adds_stash: bool,
     /// `from` is the current state.
     from_now: bool,
     /// When `to` was recorded, in seconds.
@@ -189,7 +198,7 @@ struct Nearest<'v> {
 
 /// Snapshots lack ignored, excluded and very large files. Where `from` and `to` differ, and for the `others`, put what
 /// is really there into `current`.
-fn look_closer(
+pub(crate) fn look_closer(
     tx: &Transaction<'_, '_>,
     from: &FlatTree,
     to: &FlatTree,
@@ -261,7 +270,7 @@ fn checked_out_files(repo: &Repo, new: &View, old: &View) -> Result<FlatTree> {
 }
 
 /// The files in `writes` that can't be written because there is a file where a directory has to be, with that file.
-fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<BTreeMap<BString, BString>> {
+pub(crate) fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<BTreeMap<BString, BString>> {
     let workdir = repo.workdir()?;
     let deleted: BTreeSet<Vec<u8>> =
         writes.iter().filter(|(_, e)| e.is_none()).map(|(p, _)| p.to_ascii_lowercase()).collect();
@@ -288,16 +297,18 @@ fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<B
 
 /// Apply `from → to` onto the current state captured in `tx.before`.
 fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, how: How<'_>) -> Result<ApplyReport> {
-    let How { force, dry_run, loss, from_now, time, nearest } = how;
+    let How { force, dry_run, loss, is_undo, adds_stash, from_now, time, nearest } = how;
     let current = &tx.before.view;
     let mut report = ApplyReport::default();
 
     // --- refs -------------------------------------------------------------------------
     let mut ref_edits: Vec<(String, Option<ObjectId>)> = Vec::new();
     let names: BTreeSet<&String> = from.refs.keys().chain(to.refs.keys()).collect();
+    // `refs/stash` only goes with the list of stash entries, which is its reflog.
+    let has_stashes = from.stash_log.is_some() && to.stash_log.is_some();
     for name in names {
         let (f, t, c) = (from.refs.get(name), to.refs.get(name), current.refs.get(name));
-        if f == t || c == t {
+        if f == t || c == t || (name == STASH_REF && has_stashes) {
             continue;
         }
         if c != f && !force {
@@ -309,8 +320,9 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             continue;
         }
         ref_edits.push((name.clone(), t.map(|h| parse_id(h)).transpose()?));
-        report.refs_changed.push(name.clone());
     }
+    let stash_moved = ref_edits.extract_if(.., |(name, _)| name == STASH_REF).map(|(_, id)| id).next();
+    let mut stashes = Stashes::new(repo, from, to, current, stash_moved, adds_stash)?;
 
     // --- HEAD -------------------------------------------------------------------------
     let set_head = from.head != to.head && current.head != to.head;
@@ -351,7 +363,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     // --- worktree ---------------------------------------------------------------------
     let mut current_wt = tx.before.worktree_flat.as_deref().cloned().unwrap_or_default();
     let mut in_conflict: Vec<BString> = Vec::new();
-    let mut worktree_writes: Vec<(BString, Option<FlatEntry>)> = Vec::new();
+    let mut worktree_writes = Writes::new();
     let mut kept: Vec<BString> = Vec::new();
     let worktree_to = to.worktree.as_deref().map(|t| flat_of(repo, t)).transpose()?;
     match (&from.worktree, &worktree_to) {
@@ -452,8 +464,6 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
         // The older snapshot doesn't tell what was in files whose changes the status doesn't show.
         worktree_writes.retain(|(p, _)| !tx.before.marked.contains_key(p));
     }
-    report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
-    report.kept = kept.iter().map(|p| p.to_string()).collect();
 
     // --- what is in progress ------------------------------------------------------------
     let progress_now = current.progress(repo)?.unwrap_or_default();
@@ -466,6 +476,28 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             report.conflicts.push(format!("what is in progress (now {names})"));
         }
     }
+
+    // --- stashes ------------------------------------------------------------------------
+    if let Some(progress_then) = &progress_then {
+        let ref_then = |name: &String| match ref_edits.iter().find(|(edited, _)| edited == name) {
+            Some((_, id)) => *id,
+            None => current.refs.get(name).and_then(|hex| parse_id(hex).ok()),
+        };
+        let head = match if report.head_changed { &to.head } else { &current.head } {
+            HeadView::Symbolic(name) => ref_then(name),
+            HeadView::Detached(hex) => Some(parse_id(hex)?),
+        };
+        let change = Change { from, to, head, progress: [&progress_now, progress_then], is_undo };
+        stashes.keep_changes(tx, &change, &mut current_wt, &mut worktree_writes)?;
+    }
+    report.stashes = stashes.describe();
+    report.refs_changed = ref_edits.iter().map(|(name, _)| name.clone()).collect();
+    if stashes.move_the_reference() {
+        report.refs_changed.push(STASH_REF.into());
+        report.refs_changed.sort();
+    }
+    report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
+    report.kept = kept.iter().map(|p| p.to_string()).collect();
 
     if !report.conflicts.is_empty() {
         return Err(ApplyConflict { conflicts: report.conflicts, lost: repo.would_lose(&in_conflict)? }.into());
@@ -505,6 +537,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             HeadView::Detached(hex) => repo.set_head_detached(parse_id(hex)?, "veyra: undo/restore")?,
         }
     }
+    stashes.perform(repo)?;
     // Last, because it is about HEAD, the index and the files as they are now.
     if let Some(then) = progress_then.filter(|then| *then != progress_now) {
         repo.set_progress(&then)?;
@@ -638,7 +671,8 @@ impl OpLog<'_> {
         }
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let nearest = nearest_snapshot(&ops, &target, true);
-        let how = How { force, dry_run, loss, from_now: false, time: target.time, nearest };
+        let adds_stash = matches!(target.kind.as_str(), "stash-drop" | "stash-pop");
+        let how = How { force, dry_run, loss, is_undo: true, adds_stash, from_now: false, time: target.time, nearest };
         let linked = target.linked.iter().rev().map(|c| (c.after.as_ref(), c.before.as_ref()));
         let report = self.apply(&target.after, &target.before, linked, &tx, how)?;
         if dry_run {
@@ -658,7 +692,16 @@ impl OpLog<'_> {
         };
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let nearest = nearest_snapshot(&ops, &target, false);
-        let how = How { force, dry_run: false, loss, from_now: false, time: target.time, nearest };
+        let how = How {
+            force,
+            dry_run: false,
+            loss,
+            is_undo: false,
+            adds_stash: target.kind == "stash",
+            from_now: false,
+            time: target.time,
+            nearest,
+        };
         let linked = target.linked.iter().map(|c| (c.before.as_ref(), c.after.as_ref()));
         let report = self.apply(&target.before, &target.after, linked, &tx, how)?;
         tx.set_target(&target.id);
@@ -679,8 +722,16 @@ impl OpLog<'_> {
             (desired.skipped, desired.excluded) = Default::default();
         }
         let current = tx.before.view.clone();
-        let loss = Loss::Refuse;
-        let how = How { force: true, dry_run: false, loss, from_now: true, time: target.time, nearest: None };
+        let how = How {
+            force: true,
+            dry_run: false,
+            loss: Loss::Refuse,
+            is_undo: false,
+            adds_stash: false,
+            from_now: true,
+            time: target.time,
+            nearest: None,
+        };
         let report = apply_views(self.repo, &current, &desired, &tx, how)?;
         let label = if before { "before" } else { "after" };
         let op = tx.commit(&format!("restore to {label} {}: {}", target.short_id(), target.summary))?;
@@ -799,6 +850,8 @@ impl OpLog<'_> {
                     force: true,
                     dry_run: false,
                     loss: Loss::Tracked,
+                    is_undo: true,
+                    adds_stash: false,
                     from_now: false,
                     time: op.time,
                     nearest: None,

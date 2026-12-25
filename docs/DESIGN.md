@@ -150,6 +150,7 @@ A **view** is a full description of repository state at one moment:
 {
   "head": { "symbolic": "refs/heads/main" },          // or { "detached": "<oid>" }
   "refs": { "refs/heads/main": "<oid>", "refs/tags/v1": "<oid>", ... },  // everything except refs/veyra/*
+  "stash_log": "<blob oid>",        // the reflog of refs/stash, which is the list of stash entries ("" → none)
   "index_tree": "<tree oid>",       // stage-0 index entries written as a tree (dedupes subtrees)
   "index_blob": "<blob oid>",       // the raw index file, if files are in conflict (absent → none)
   "index_flags": "<blob oid>",      // entries marked assume-unchanged, skip-worktree or intent-to-add ("" → none)
@@ -196,6 +197,10 @@ An **operation** is a pair of views plus metadata:
 byte, so what one tool began can be restored for the other. `merge_head`, `pick_head` and `merge_message` are from before
 1.3.37. They are still written, for older versions, and read in records without `in_progress`.
 
+**Stash entries** are more than a ref: Git's list is the reflog of `refs/stash`, and dropping `stash@{1}` doesn't even change
+the ref. `stash_log` has the whole list, since 1.3.38. With older records, the list follows the ref: up to the entry that it
+points to.
+
 ### 4.2 Recording
 
 Every mutating command runs inside a transaction:
@@ -203,7 +208,7 @@ Every mutating command runs inside a transaction:
 1. Take the journal lock (`.git/veyra/lock`, created exclusively, like Git's `.lock` files). A lock
    older than 10 minutes is treated as left over from a crash.
 2. Capture the `before` view, including a worktree snapshot. This is the automatic checkpoint.
-3. **Detect external changes.** If the `before` view's HEAD, refs, index or merge state differ from
+3. **Detect external changes.** If the `before` view's HEAD, refs, stash entries, index or merge state differ from
    the last operation's `after` view, append an `external` operation first. That keeps undo correct
    after plain `git` commands. What Git only remembers for speed doesn't count as a difference: `git status`,
    which many editors run in the background, writes the time and size of files to the index. So index files
@@ -222,6 +227,13 @@ files apart from what the user edited, so undoing an external operation restores
 index. It rewrites files only when HEAD was switched to a different branch or commit
 (`git checkout`/`git switch`), and then only files the user hasn't touched since. A branch that
 merely moved (`git commit`, `git reset`) leaves files alone. That is the conservative choice.
+
+**Stashes are the exception,** because they say themselves what was in the files. `git stash`, and `--autostash` of a merge or
+rebase that stopped, took changes out of them. If undoing the operation just dropped the stash, the changes would be nowhere
+(`stashes.rs`). So they are merged into HEAD's version, and where the files still have that, they get the result. If a file
+has something else, or the stash was made in another worktree, nothing is written. Then the entry stays in the list, and an
+autostash gets one. In general, `undo`, `redo` and `op restore` never drop an autostash: afterwards, its changes are in the
+files or in the list, or it is still noted.
 
 **A file is only deleted if it is proven that it wasn't there.** That a snapshot or an index lacks a file proves little: the
 file may have been ignored, or not staged yet. So each snapshot comes with a list of what else was there (`ignored`), without
@@ -287,6 +299,12 @@ lacks the file because it is ignored, excluded or very large. So a file that the
 `undo` doesn't overwrite it. With `--force`, it is saved first, like for any other command. Files in `X.before.lost`
 are left as they are, and named.
 
+Stash entries are a list, and each of them is a key: those that were added are removed, those that were dropped come back
+above the entry that they were above, and all others stay. So there are no conflicts, and what was stashed since isn't
+lost. The same commit can be there twice, if a script stashed the same change twice within a second. So entries are told
+apart by their places, which a diff of the lists finds. `refs/stash` isn't treated as a ref. It is written with the list,
+under the lock that Git takes for it, too.
+
 The files about what is in progress only make sense together, so all of them are one key. Some are only notes that go with
 it, such as `MERGE_MSG`, `ORIG_HEAD` and `MERGE_RR`: a change of just those is no conflict and no `external` operation.
 
@@ -318,12 +336,12 @@ and worktree) match that operation's `after` view. Current state is snapshotted 
 `refs/veyra/keep` points at one synthetic commit:
 
 * **Tree:** `ops/<id[0..2]>/<id>/{before,after}-{worktree,index,index-raw,index-flags}` entries, which keep every
-  retained snapshot reachable, and the same for `in-progress` and for `linked` worktrees. The two-level fan-out keeps
+  retained snapshot reachable, and the same for `in-progress`, `stash-log` and `linked` worktrees. The two-level fan-out keeps
   per-operation rewrites small.
 * **Parents:** commits that an operation **orphaned**, meaning a ref moved from A to B where A is
   not an ancestor of B, or a ref was deleted. These are exactly the commits a user might want back.
-  Also those that only the files about what is in progress name (an autostash, commits still to be picked), and those
-  that were checked out in a linked worktree.
+  Also those that only the files about what is in progress name (an autostash, commits still to be picked), those
+  that were checked out in a linked worktree, and all stash entries.
 
 `veyra op prune --older-than 14d` (and `checkpoint prune`) drops old records and rebuilds the keep
 commit. After that, `git gc` reclaims the space.

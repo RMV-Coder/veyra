@@ -16,7 +16,7 @@ mod tools;
 use anyhow::Result;
 use veyra_core::Repo;
 use veyra_core::worktree::{PathReading, Pathspec};
-use veyra_ops::OpLog;
+use veyra_ops::{OpLog, StashChange};
 
 use crate::cli::Command;
 use crate::{Ctx, ui};
@@ -287,6 +287,22 @@ pub(crate) fn warn_kept(paths: &[String]) {
             "these files weren't recorded, but may have been there then (ignored files, for example), so they were kept:{}",
             list(paths)
         ));
+    }
+}
+
+/// Say which stash entries undo, redo or restore made or kept, because the changes are nowhere else.
+pub(crate) fn warn_stashes(stashes: &[(StashChange, String)]) {
+    let kept: Vec<String> =
+        stashes.iter().filter(|(change, _)| *change == StashChange::Kept).map(|(_, message)| message.clone()).collect();
+    if !kept.is_empty() {
+        ui::warn(&format!(
+            "these stash entries stay, because their changes aren't in the files and don't fit there:{}",
+            list(&kept)
+        ));
+    }
+    if stashes.iter().any(|(change, _)| *change == StashChange::New) {
+        ui::warn("what --autostash had put aside goes into the stash list, because it would be nowhere else");
+        ui::hint("`veyra stash pop` applies it");
     }
 }
 

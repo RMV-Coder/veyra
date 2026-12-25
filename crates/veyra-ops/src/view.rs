@@ -10,6 +10,7 @@ use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::marks::{IndexMarks, MarkedChanges};
 use veyra_core::pick::PickKind;
 use veyra_core::progress;
+use veyra_core::stash::StashLog;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{BString, FlatTree, HeadState, ObjectId, Repo};
 
@@ -29,6 +30,11 @@ pub struct View {
     pub head: HeadView,
     /// Every ref except `refs/veyra/*`, as hex ids.
     pub refs: BTreeMap<String, String>,
+    /// Id of a blob with the stash entries, as [`StashLog::to_bytes`] writes them. Empty if there are none, and absent
+    /// from records made before Veyra 1.3.38: these only have the newest one, as `refs/stash`. Earlier versions still
+    /// read that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_log: Option<String>,
     /// Stage-0 index entries written as a tree.
     pub index_tree: String,
     /// Raw `.git/index` bytes, stored only when the index has conflict stages (which a tree can't hold). They also
@@ -90,11 +96,26 @@ impl View {
     pub(crate) fn same_except_marks(&self, other: &View, repo: &Repo) -> bool {
         self.head == other.head
             && self.refs == other.refs
+            && self.same_stashes(other)
             && self.index_tree == other.index_tree
             && self.merge_head == other.merge_head
             && (self.pick_head == other.pick_head || self.pick_head.is_none() || other.pick_head.is_none())
             && self.same_progress(other, repo)
             && self.same_conflicts(other, repo)
+    }
+
+    /// Are the stash entries the same, as far as was recorded?
+    pub(crate) fn same_stashes(&self, other: &View) -> bool {
+        self.stash_log == other.stash_log || self.stash_log.is_none() || other.stash_log.is_none()
+    }
+
+    /// The stash entries, if they were recorded.
+    pub fn stashes(&self, repo: &Repo) -> Result<Option<StashLog>> {
+        match self.stash_log.as_deref() {
+            None => Ok(None),
+            Some("") => Ok(Some(StashLog::default())),
+            Some(hex) => Ok(Some(StashLog::parse(&repo.read_blob(parse_id(hex)?)?))),
+        }
     }
 
     /// Is the same in progress, as far as was recorded? Mere notes, such as the prepared message, don't count.
@@ -252,6 +273,12 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
         HeadState::Detached(id) => HeadView::Detached(id.to_string()),
     };
     let refs = repo.all_refs()?.into_iter().map(|(k, v)| (k, v.to_string())).collect();
+    // (No command is to fail because the list can't be read.)
+    let stash_log = match repo.stash_log().ok() {
+        Some(log) if log.is_empty() => Some(String::new()),
+        Some(log) => Some(repo.write_blob(&log.to_bytes())?.to_string()),
+        None => None,
+    };
     let index = repo.load_index()?;
     let has_conflicts = index.entries().iter().any(|e| e.stage_raw() != 0);
     let index_tree = repo.write_flat(&veyra_core::flat::flat_from_index_state(&index))?.to_string();
@@ -287,6 +314,7 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
         view: View {
             head,
             refs,
+            stash_log,
             index_tree,
             index_blob,
             index_flags: Some(index_flags),

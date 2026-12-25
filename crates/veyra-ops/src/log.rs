@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use veyra_core::gix;
 use veyra_core::gix::objs::tree::EntryKind;
+use veyra_core::stash::STASH_REF;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{ObjectId, Repo};
 
@@ -333,15 +334,14 @@ impl<'r> OpLog<'r> {
             }
             None => (repo.empty_tree_id(), Vec::new()),
         };
+        let mut known: BTreeSet<ObjectId> = parents.iter().copied().collect();
         let mut editor = repo.git().edit_tree(base_tree)?;
         let kept = Kept::by(repo, op)?;
+        parents.extend(kept.new_commits(repo, &mut known));
         for (path, kind, id) in kept.objects {
             editor.upsert(path, kind, id)?;
         }
         let tree = editor.write()?.detach();
-
-        let mut known: BTreeSet<ObjectId> = parents.iter().copied().collect();
-        parents.extend(kept.commits.into_iter().filter(|commit| known.insert(*commit)));
         write_keep_commit(repo, tree, &parents, previous)
     }
 
@@ -378,10 +378,10 @@ impl<'r> OpLog<'r> {
         let mut editor = repo.git().edit_tree(repo.empty_tree_id())?;
         for op in &kept {
             let kept = Kept::by(repo, op)?;
+            parents.extend(kept.new_commits(repo, &mut known));
             for (path, kind, id) in kept.objects {
                 editor.upsert(path, kind, id)?;
             }
-            parents.extend(kept.commits.into_iter().filter(|commit| known.insert(*commit)));
         }
         let tree = editor.write()?.detach();
         write_keep_commit(repo, tree, &parents, previous)?;
@@ -396,6 +396,9 @@ struct Kept {
     objects: Vec<(String, EntryKind, ObjectId)>,
     /// Its parents.
     commits: Vec<ObjectId>,
+    /// More parents: the stash entries, unless the list names one that is gone. (It doesn't keep them for long itself,
+    /// because any of them can be dropped.)
+    stashes: Vec<ObjectId>,
 }
 
 impl Kept {
@@ -422,6 +425,14 @@ impl Kept {
         Ok(kept)
     }
 
+    /// The parents that aren't `known` yet.
+    fn new_commits(&self, repo: &Repo, known: &mut BTreeSet<ObjectId>) -> Vec<ObjectId> {
+        let mut out: Vec<ObjectId> = self.commits.iter().copied().filter(|commit| known.insert(*commit)).collect();
+        let stashes = self.stashes.iter().copied().filter(|commit| known.insert(*commit));
+        out.extend(stashes.filter(|commit| repo.git().find_commit(*commit).is_ok()));
+        out
+    }
+
     fn add(&mut self, repo: &Repo, prefix: &str, view: &View) -> Result<()> {
         for (name, kind, hex) in [
             ("worktree", EntryKind::Tree, view.worktree.clone()),
@@ -430,6 +441,7 @@ impl Kept {
             ("index-flags", EntryKind::Blob, flags_blob(view)),
             ("ignored", EntryKind::Blob, view.ignored.clone().filter(|hex| !hex.is_empty())),
             ("in-progress", EntryKind::Tree, view.in_progress.clone().filter(|hex| !hex.is_empty())),
+            ("stash-log", EntryKind::Blob, view.stash_log.clone().filter(|hex| !hex.is_empty())),
         ] {
             if let Some(hex) = hex {
                 self.objects.push((format!("{prefix}-{name}"), kind, parse_id(&hex)?));
@@ -440,6 +452,9 @@ impl Kept {
             self.commits.extend(named.commits);
             let trees = named.trees.into_iter().enumerate();
             self.objects.extend(trees.map(|(i, id)| (format!("{prefix}-merged-{i}"), EntryKind::Tree, id)));
+        }
+        if let Some(stashes) = view.stashes(repo)? {
+            self.stashes.extend(stashes.entries().into_iter().map(|entry| entry.commit));
         }
         Ok(())
     }
@@ -511,6 +526,9 @@ fn describe_external(repo: &Repo, before: &View, after: &View) -> String {
         let names: Vec<&str> = changed.iter().take(3).map(|k| veyra_core::refs::shorten(k)).collect();
         let more = if changed.len() > 3 { format!(" +{}", changed.len() - 3) } else { String::new() };
         parts.push(format!("refs changed: {}{more}", names.join(", ")));
+    }
+    if !before.same_stashes(after) && before.refs.get(STASH_REF) == after.refs.get(STASH_REF) {
+        parts.push("stash entries changed".into());
     }
     if before.index_tree != after.index_tree {
         parts.push("index changed".into());

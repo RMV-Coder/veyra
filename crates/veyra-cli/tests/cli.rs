@@ -10229,7 +10229,7 @@ impl Env {
             std::fs::read_to_string(self.repo.join(".git/HEAD")).unwrap(),
             git(&["for-each-ref", "--exclude=refs/veyra"]),
             git(&["ls-files", "-s"]),
-            git(&["stash", "list"]),
+            git(&["stash", "list", "--format=%gd %H %gs"]),
         );
         for note in NOTES {
             read(&self.repo.join(".git").join(note), (*note).to_owned(), &mut out);
@@ -10277,6 +10277,9 @@ impl Env {
     }
 }
 
+const THREE_STASHES: &[&str] =
+    &["a=1", "g stash push -qm one", "a=2", "v stash push -m two", "k=3", "v stash push -m three"];
+
 /// Everything that one command changes about what is in progress is taken back by `undo`, and done again by `redo`.
 #[test]
 fn undo_and_redo_restore_what_is_in_progress() {
@@ -10303,7 +10306,13 @@ fn undo_and_redo_restore_what_is_in_progress() {
         (&["g rebase other"], "v rebase --skip"),
         (&["g rebase other"], "v rebase --abort"),
         (&["g rebase --apply other", "fix"], "v commit -m by-hand"),
+        // … and had put changes aside. They come back when it ends.
         (&["k=edited", "g rebase --autostash other"], "v rebase --abort"),
+        (&["a=edited", "g rebase --autostash other"], "v rebase --abort"),
+        (&["k=edited", "g rebase --autostash other", "fix"], "v rebase --continue"),
+        (&["k=edited", "g rebase --autostash other", "fix", "v rebase --continue", "fix"], "v rebase --continue"),
+        (&["k=edited", "g rebase --autostash other", "v rebase --skip"], "v rebase --skip"),
+        (&["a=edited", "g rebase --autostash other", "fix", "v rebase --continue", "fix"], "v rebase --continue"),
         // Interactive.
         (&[], "v rebase -i base"),
         (&["v rebase -i base", "a=amended", "v add a"], "v commit --amend -m amended"),
@@ -10322,7 +10331,13 @@ fn undo_and_redo_restore_what_is_in_progress() {
         (&["g merge --no-ff other", "fix"], "v commit -m merged"),
         (&["g merge --no-ff other"], "v reset --hard"),
         (&["k=edited", "g merge --autostash other", "fix"], "v commit -m merged"),
+        (&["a=edited", "g merge --autostash other", "fix"], "v commit -m merged"),
+        (&["k=edited", "g merge --autostash other"], "v merge --abort"),
+        (&["k=edited", "g merge --autostash other"], "v reset"),
+        (&["k=edited", "g merge --autostash other"], "v reset --hard HEAD~1"),
+        (&["k=edited", "g merge --autostash other"], "v switch --force side"),
         (&["g merge -q --squash side~2"], "v commit -m squashed"),
+        (&["k=edited", "g merge -q --squash --autostash side~2"], "v commit -m squashed"),
         // One commit.
         (&[], "v cherry-pick other"),
         (&["v cherry-pick other", "fix"], "v cherry-pick --continue"),
@@ -10351,6 +10366,21 @@ fn undo_and_redo_restore_what_is_in_progress() {
         // Neither.
         (&["a=stashed", "g stash -q", "a=other", "add a", "commit -qm x"], "v stash pop"),
         (&["g bisect start HEAD base", "g checkout -q work"], "v merge other"),
+        // The stash list.
+        (&["a=1"], "v stash push -m one"),
+        (&["a=1", "v stash push -m one"], "v stash drop"),
+        (&["a=1", "v stash push -m one"], "v stash pop"),
+        (&["a=1", "v stash push -m one"], "v stash clear"),
+        (&["a=1", "v stash push -m one", "a=2"], "v stash push -m two"),
+        (&["a=1", "v stash push -m one", "a=2", "v stash push -m two"], "v stash drop"),
+        (&["a=1", "v stash push -m one", "a=2", "v stash push -m two"], "v stash drop stash@{1}"),
+        (&["a=1", "v stash push -m one", "a=2", "v stash push -m two"], "v stash pop stash@{1}"),
+        (&["a=1", "v stash push -m one", "a=2", "v stash push -m two"], "v stash clear"),
+        (THREE_STASHES, "v stash drop"),
+        (THREE_STASHES, "v stash drop stash@{1}"),
+        (THREE_STASHES, "v stash drop stash@{2}"),
+        (THREE_STASHES, "v stash pop"),
+        (THREE_STASHES, "v stash clear"),
     ];
     let failures = std::sync::Mutex::new(Vec::new());
     let check = |(before, command): &(&[&str], &str)| {
@@ -11383,6 +11413,50 @@ fn an_autostash_stays_noted_until_it_is_somewhere() {
     assert!(!env.repo.join(".git/MERGE_AUTOSTASH").exists());
 }
 
+/// Undoing what Git began also brings back what it had put aside. If that is nowhere else, it gets into the stash list.
+#[test]
+fn undo_of_what_git_began_keeps_the_autostash() {
+    require_git!();
+    let template = progress_env();
+    for begin in ["g rebase --autostash other", "g merge --autostash other"] {
+        let env = template.copy();
+        env.go(&["v checkpoint", "k=edited", "x=new", "add x", "v checkpoint"]);
+        let start = env.everything(false);
+        env.go(&[begin]);
+        let stopped = env.everything(false);
+        assert_eq!((env.read("k").as_deref(), env.read("x")), (Some("base\n"), None), "{begin}");
+        for round in 1..=2 {
+            env.ok(&["undo"]);
+            assert_eq!(env.everything(false), start, "{begin}, round {round}");
+            assert_eq!(
+                (env.read("k").as_deref(), env.read("x").as_deref()),
+                (Some("edited\n"), Some("new\n")),
+                "{begin}"
+            );
+            env.ok(&["redo"]);
+            assert_eq!(env.everything(false), stopped, "{begin}, round {round}");
+            assert_eq!((env.read("k").as_deref(), env.read("x")), (Some("base\n"), None), "{begin}");
+        }
+        // Edited again: then it doesn't fit.
+        let other = env.copy();
+        other.steps(&["k=again"]);
+        let out = other.run("v undo");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("goes into the stash list"), "{begin}: {out:?}");
+        assert_eq!((other.read("k").as_deref(), other.stashes().as_str()), (Some("again\n"), "stash@{0} autostash\n"));
+        // `op restore` leaves the files of an operation without a snapshot alone.
+        let external = env.operations().iter().position(|kind| kind == "external").unwrap();
+        let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+        env.ok(&["op", "restore", "--before", log[external]["id"].as_str().unwrap()]);
+        assert_eq!(
+            (env.read("k").as_deref(), env.stashes().as_str()),
+            (Some("base\n"), "stash@{0} autostash\n"),
+            "{begin}"
+        );
+        env.ok(&["undo"]);
+        assert_eq!(env.everything(false), stopped, "{begin}");
+    }
+}
+
 /// `git merge --abort` only takes back what the merge did. So does Veyra, also if Git began it and did more just before.
 #[test]
 fn merge_abort_leaves_other_changes_alone() {
@@ -11406,6 +11480,185 @@ fn merge_abort_leaves_other_changes_alone() {
         assert!(v.status.success() && g.status.success(), "{steps:?}: {v:?}");
         assert_eq!(veyra.after_autostash(), git.after_autostash(), "{steps:?}");
         assert!(!veyra.repo.join(".git/AUTO_MERGE").exists(), "{steps:?}");
+    }
+}
+
+/// The list of stash entries is the reflog of `refs/stash`. The journal knows it, also when Git changed it, and what was
+/// dropped survives `git gc`.
+#[test]
+fn undo_brings_back_stash_entries_that_git_dropped() {
+    require_git!();
+    let template = progress_env();
+    for n in 1..=3 {
+        for command in ["stash drop -q", "stash drop -q stash@{1}", "stash clear", "stash pop -q"] {
+            if n == 1 && command.contains("@{1}") {
+                continue;
+            }
+            let env = template.copy();
+            for i in 1..=n {
+                env.write("a", &format!("{i}\n"));
+                env.git(&["stash", "push", "-q", "-m", &format!("entry {i}")]);
+            }
+            env.ok(&["checkpoint"]);
+            let list = || env.git(&["stash", "list", "--format=%gd %H %gs"]);
+            let before = list();
+            assert_eq!(before.lines().count(), n);
+            env.git(&command.split(' ').collect::<Vec<_>>());
+            let after = list();
+            env.steps(&["gc -q --prune=now"]);
+            let what = format!("{command} with {n}");
+            for (undo, expected) in [("undo", &before), ("redo", &after), ("undo", &before)] {
+                env.ok(&[undo]);
+                assert_eq!(&list(), expected, "{what}, {undo}");
+            }
+            env.steps(&["checkout -q -- a", "gc -q --prune=now", "fsck --strict --no-dangling"]);
+            for i in 0..n {
+                env.git(&["stash", "apply", "-q", &format!("stash@{{{i}}}")]);
+                assert_eq!(env.read("a").unwrap(), format!("{}\n", n - i), "{what}");
+                env.steps(&["checkout -q -- a"]);
+            }
+        }
+    }
+}
+
+/// `op show` and `undo --json` name the stash entries that an operation changed.
+#[test]
+fn changed_stash_entries_are_named() {
+    require_git!();
+    let env = progress_env();
+    env.go(THREE_STASHES);
+    env.ok(&["stash", "drop", "1"]);
+    let log: serde_json::Value = serde_json::from_str(&env.ok(&["op", "log", "--json"])).unwrap();
+    let shown = env.ok(&["op", "show", log[0]["id"].as_str().unwrap()]);
+    let lines: Vec<&str> = shown.lines().filter(|line| line.starts_with("Stash:    D ")).collect();
+    assert!(lines.len() == 1 && lines[0].ends_with(" On work: two"), "{shown}");
+    let undone: serde_json::Value = serde_json::from_str(&env.ok(&["undo", "--json"])).unwrap();
+    assert_eq!(undone["stashes"], serde_json::json!([{"change": "back", "message": "On work: two"}]));
+}
+
+/// Undoing `git stash` puts the changes back into the files, because they would be nowhere else. If they don't fit there,
+/// the entry stays.
+#[test]
+fn undo_of_git_stash_keeps_the_changes() {
+    require_git!();
+    let template = progress_env();
+    template.ok(&["checkpoint"]);
+    for (edits, stash) in [
+        (&["a=edited"][..], "g stash"),
+        (&["a=staged", "add a", "a=edited", "k=edited", "x=new", "add x"], "g stash push -m message"),
+        (&["a=edited", "x=new"], "g stash -u"),
+    ] {
+        let env = template.copy();
+        env.go(edits);
+        env.ok(&["checkpoint"]);
+        let start = env.everything(true);
+        env.go(&[stash]);
+        let entry = env.git(&["stash", "list", "--format=%H %gs"]);
+        let said = env.ok(&["undo"]);
+        assert!(said.contains("stash    entry removed: "), "{stash}: {said}");
+        assert_eq!(env.everything(true), start, "{stash}");
+        env.ok(&["redo"]);
+        assert_eq!(env.git(&["stash", "list", "--format=%H %gs"]), entry, "{stash}");
+
+        let env = template.copy();
+        env.go(edits);
+        env.go(&[stash, "a=other"]);
+        let entry = env.git(&["stash", "list", "--format=%H %gs"]);
+        let out = env.run("v undo");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success() && said.contains("these stash entries stay"), "{stash}: {said}");
+        assert_eq!(env.git(&["stash", "list", "--format=%H %gs"]), entry, "{stash}");
+        assert_eq!(env.read("a").as_deref(), Some("other\n"), "{stash}");
+    }
+}
+
+/// Records from before Veyra 1.3.38 don't have the stash list, but the newest entry.
+#[test]
+fn older_records_about_stashes_can_be_undone() {
+    require_git!();
+    let template = progress_env();
+    template.go(THREE_STASHES);
+    let list = |env: &Env| env.git(&["stash", "list", "--format=%H"]);
+    let three = list(&template);
+    for (command, after_undo) in [("stash drop", 3), ("stash pop", 3), ("stash clear", 1), ("stash push -m four", 3)] {
+        let env = template.copy();
+        env.steps(&["b=4"]);
+        env.go(&[&format!("v {command}")]);
+        let after = list(&env);
+        env.take_from_records("stash_log");
+        env.ok(&["undo"]);
+        assert_eq!(
+            list(&env).lines().collect::<Vec<_>>(),
+            three.lines().take(after_undo).collect::<Vec<_>>(),
+            "{command}"
+        );
+        env.ok(&["redo"]);
+        assert_eq!(list(&env), after, "{command}");
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+    }
+}
+
+/// Stashes that are made within a second can be one and the same commit. Each is an entry of its own, as in Git, and
+/// `undo` and `redo` tell them apart by their places, also with older records, which only have `refs/stash`.
+#[test]
+fn the_same_stash_can_be_in_the_list_twice() {
+    require_git!();
+    let run = |env: &Env, command: &str| {
+        let (tool, args) = command.split_once(' ').unwrap();
+        let args: Vec<&str> = args.split(' ').collect();
+        let mut cmd = if tool == "v" { env.veyra(&args) } else { git_cmd(env, &args) };
+        let now = "1792483200 +0000";
+        let out = cmd.env("GIT_AUTHOR_DATE", now).env("GIT_COMMITTER_DATE", now).output().unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
+    };
+    let state = |env: &Env| (env.git(&["stash", "list", "--format=%gd %H %gs"]), env.read("a").unwrap());
+    // (The ids of the commits differ: Git doesn't end their messages with a newline.)
+    let contents = |env: &Env| (env.git(&["stash", "list", "--format=%gd %T %gs"]), env.read("a").unwrap());
+    let start = Env::new();
+    start.steps(&["a=base", "add .", "commit -qm base"]);
+    let [veyra, git] = ["v", "g"].map(|tool| {
+        let env = start.copy();
+        for content in ["1\n", "2\n", "1\n"] {
+            env.write("a", content);
+            run(&env, &format!("{tool} stash push"));
+        }
+        env
+    });
+    let three = state(&veyra);
+    assert_eq!(contents(&veyra), contents(&git));
+    let ids: Vec<&str> = three.0.lines().map(|line| line.split(' ').nth(1).unwrap()).collect();
+    assert!(ids.len() == 3 && ids[0] == ids[2] && ids[0] != ids[1], "{ids:?}");
+
+    // Older versions didn't record when an entry below the newest was dropped, and only that one comes back after `clear`.
+    let on_top = ["stash drop", "stash pop"];
+    let others =
+        ["stash drop stash@{1}", "stash drop stash@{2}", "stash pop stash@{1}", "stash pop stash@{2}", "stash clear"];
+    let newer = on_top.iter().chain(&others).map(|command| (*command, false));
+    for (command, older) in newer.chain(on_top.map(|command| (command, true))) {
+        let (veyra, git) = (veyra.copy(), git.copy());
+        run(&veyra, &format!("v {command}"));
+        run(&git, &format!("g {command}"));
+        let after = state(&veyra);
+        assert_eq!(contents(&veyra), contents(&git), "{command}");
+        if older {
+            veyra.take_from_records("stash_log");
+        }
+        for (back, expected) in [("undo", &three), ("redo", &after), ("undo", &three)] {
+            run(&veyra, &format!("v {back}"));
+            assert_eq!(&state(&veyra), expected, "{command}, {back}, older: {older}");
+        }
+    }
+    for older in [false, true] {
+        let env = veyra.copy();
+        if older {
+            env.take_from_records("stash_log");
+        }
+        run(&env, "v undo");
+        let (list, a) = state(&env);
+        let left: Vec<&str> = list.lines().map(|line| line.split(' ').nth(1).unwrap()).collect();
+        assert_eq!((&left[..], a.as_str()), (&ids[1..], "1\n"), "older: {older}");
+        run(&env, "v redo");
+        assert_eq!(state(&env), three, "older: {older}");
     }
 }
 
@@ -11494,4 +11747,58 @@ fn the_stash_list_is_written_as_by_git() {
         entries.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(list("v"), list("g"));
+}
+
+/// In a linked worktree, a merge or rebase has its own notes, but the stash list is shared.
+#[test]
+fn autostashes_come_back_in_a_linked_worktree() {
+    require_git!();
+    let linked = Linked::new();
+    linked.env.steps(&["b=main", "add b", "commit -qm m1"]);
+    let list = || linked.env.stashes();
+    let stop = |command: &str| {
+        linked.write("a", "edited\n");
+        assert!(
+            !git_cmd(&linked.env, &["-C", linked.dir.to_str().unwrap(), command, "--autostash", "main"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read_to_string(linked.dir.join("a")).unwrap(), "base\n");
+    };
+    let run = |args: &[&str]| {
+        let out = linked.veyra(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let read = || std::fs::read_to_string(linked.dir.join("a")).unwrap();
+    for command in ["rebase", "merge"] {
+        stop(command);
+        assert!(run(&[command, "--abort"]).contains("Applied autostash."), "{command}");
+        assert_eq!((read().as_str(), list().as_str()), ("edited\n", ""), "{command}");
+        run(&["undo"]);
+        assert_eq!(read(), "base\n", "{command}");
+        run(&["redo"]);
+        assert_eq!(
+            (read().as_str(), linked.git(&["status", "--porcelain"]).as_str()),
+            ("edited\n", " M a\n"),
+            "{command}"
+        );
+        linked.git(&["checkout", "-q", "--", "a"]);
+    }
+    stop("merge");
+    assert!(run(&["reset", "--hard"]).contains("creating a new stash entry"));
+    assert_eq!((read().as_str(), list().as_str()), ("base\n", "stash@{0} autostash\n"));
+    run(&["undo"]);
+    assert_eq!(list(), "");
+    linked.git(&["merge", "--abort"]);
+    assert_eq!(read(), "edited\n");
+
+    // An entry that was made in another worktree isn't for this one to take back.
+    run(&["checkpoint"]);
+    linked.env.steps(&["a=main", "stash -q"]);
+    let entry = list();
+    assert!(run(&["undo"]).contains("these stash entries stay"));
+    assert_eq!((read().as_str(), list()), ("edited\n", entry));
 }

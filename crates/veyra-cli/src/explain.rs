@@ -161,7 +161,7 @@ const KB: &[Entry] = &[
         risk: Risk::Destructive,
         risk_note: "Dropped stashes are only findable as dangling commits until gc.",
         recovery: "`git fsck --unreachable | grep commit`, then inspect candidates.",
-        veyra: "`veyra stash drop` / `stash clear` (git-compatible refs/stash). `veyra op log` still records the dropped commit id.",
+        veyra: "`veyra stash drop` / `stash clear` (git-compatible refs/stash). `veyra undo` brings the entries back.",
     },
     Entry {
         pattern: &[&["stash"], &["pop"]],
@@ -169,7 +169,7 @@ const KB: &[Entry] = &[
         risk: Risk::Caution,
         risk_note: "Conflicts leave the stash in place; a clean pop deletes it.",
         recovery: "The dropped stash's id is printed; `git stash apply <id>`.",
-        veyra: "`veyra stash pop` / `veyra unshelve`; a conflicted pop keeps the entry.",
+        veyra: "`veyra stash pop` / `veyra unshelve`; a conflicted pop keeps the entry, and `veyra undo` brings back a dropped one.",
     },
     Entry {
         pattern: &[&["stash"]],

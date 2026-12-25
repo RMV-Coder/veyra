@@ -16,6 +16,14 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   If this happened to you with 1.3.37: `veyra undo` gets you back to where it had stopped, and this version can end it again.
   Or look for the lost commit: `git log --all --grep='autostash$'` lists it. With earlier versions, only
   `git fsck --unreachable` does, unless `git gc` has deleted it. `git stash apply <commit>` applies the changes.
+- **Fixed: `undo` of `stash drop`, `pop` and `clear` didn't bring the entries back.** `refs/stash` was restored, but not its
+  reflog, which is the list that `stash list` shows, and each `undo` could add a wrong entry to it. `undo` after
+  `stash drop stash@{1}` undid what was before it instead. The operation log now has the list of stash entries, so all of
+  them come back, at their places, also after `git stash drop` or `clear`, and `git gc` doesn't delete them as long as the
+  operation is in the log. Records from earlier versions only have the newest entry, so with those, `undo` brings back that
+  one.
+- **Fixed: `undo` of `git stash` removed the entry, and the changes with it.** They are put back into the files now. If they
+  don't fit there any more, or were stashed in another worktree, the entry stays, and `undo` says so.
 - **Fixed: `stash pop` could drop an entry although not all of it was applied (data loss):** if the same change was staged,
   but not in the file, or if files were outside the sparse checkout. After a conflict, the untracked files in the entry were
   left out without a word. `stash apply` and `pop` now merge with what is staged, as Git does, so other staged changes stay
@@ -29,6 +37,7 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   the operation log had noticed the merge, it left the conflict markers in the files, and took back a commit that was made
   with Git just before the merge. If the same branch had been merged and given up before, files went back to what they were
   then, instead of the last commit. Now it does what Git does.
+- `undo --json` has a list of the stash entries that are back or gone (`stashes`), and `op show` names them, too.
 
 ## 1.3.37
 

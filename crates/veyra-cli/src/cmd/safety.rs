@@ -5,9 +5,9 @@ use serde_json::json;
 use veyra_core::diff::NewSide;
 use veyra_core::flat;
 use veyra_core::worktree::{PathReading, Pathspec};
-use veyra_ops::{ApplyReport, OpLog, Operation, passed_over, targets};
+use veyra_ops::{ApplyReport, OpLog, Operation, StashChange, passed_over, targets};
 
-use super::{plural, warn_kept, warn_lost, warn_not_restored};
+use super::{plural, warn_kept, warn_lost, warn_not_restored, warn_stashes};
 use crate::cli::{CheckpointArgs, CheckpointCommand, OpCommand};
 use crate::{Ctx, ui};
 
@@ -29,8 +29,21 @@ fn report_lines(report: &ApplyReport) -> Vec<String> {
         for what in &change.began {
             out.push(format!("state    {what} in progress again"));
         }
-        if change.ended.is_empty() && change.began.is_empty() {
+        if change.ended.is_empty() && change.began.is_empty() && !change.now.is_empty() {
             out.push(format!("state    {} in progress, as it was then", change.now.join(" and ")));
+        }
+    }
+    let stashes = |wanted: StashChange| {
+        let messages = report.stashes.iter().filter(move |(change, _)| *change == wanted).map(|(_, message)| message);
+        messages.collect::<Vec<_>>()
+    };
+    for (change, what) in
+        [(StashChange::Back, "entry is back"), (StashChange::Removed, "entry removed"), (StashChange::New, "new entry")]
+    {
+        let messages = stashes(change);
+        out.extend(messages.iter().take(5).map(|message| format!("stash    {what}: {message}")));
+        if messages.len() > 5 {
+            out.push(format!("stash    {what}: … and {} more", messages.len() - 5));
         }
     }
     for w in &report.worktrees {
@@ -88,6 +101,9 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
             "dry_run": dry_run, "operation": op.as_ref().map(|o| o.id.clone()),
             "refs": report.refs_changed, "files": report.worktree_paths, "index_paths": report.index_paths,
             "not_restored": report.not_restored, "worktrees": report.worktrees, "kept": report.kept,
+            "stashes": report.stashes.iter().map(|(change, message)| {
+                json!({"change": format!("{change:?}").to_lowercase(), "message": message})
+            }).collect::<Vec<_>>(),
         }));
         op.iter().for_each(warn_lost);
         return Ok(());
@@ -102,6 +118,7 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
     }
     warn_not_restored(&report.not_restored);
     warn_kept(&report.kept);
+    warn_stashes(&report.stashes);
     op.iter().for_each(warn_lost);
     if !dry_run {
         if matches!(target.kind.as_str(), "commit" | "amend") && !repo.staged_changes()?.is_empty() {
@@ -128,6 +145,7 @@ pub fn redo(ctx: &Ctx, force: bool) -> Result<()> {
     }
     warn_not_restored(&report.not_restored);
     warn_kept(&report.kept);
+    warn_stashes(&report.stashes);
     warn_lost(&op);
     Ok(())
 }
@@ -217,6 +235,13 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
                     anstream::println!("Ref:      {} {} → {}", veyra_core::refs::shorten(n), short(b), short(a));
                 }
             }
+            if let (Some(b), Some(a)) = (o.before.stashes(&repo)?, o.after.stashes(&repo)?) {
+                for (change, entries) in [('D', b.without(&a)), ('A', a.without(&b))] {
+                    for entry in entries {
+                        anstream::println!("Stash:    {change} {} {}", veyra_core::short(&entry.commit), entry.message);
+                    }
+                }
+            }
             for (path, change) in o.before.index_changes(&o.after, &repo)? {
                 anstream::println!("Index:    {change} {path}");
             }
@@ -250,6 +275,7 @@ pub fn op(ctx: &Ctx, command: OpCommand) -> Result<()> {
             }
             warn_not_restored(&report.not_restored);
             warn_kept(&report.kept);
+            warn_stashes(&report.stashes);
             ui::hint("`veyra undo` reverts this restore");
         }
         OpCommand::Prune { older_than } => prune(&log, &older_than)?,

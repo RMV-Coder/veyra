@@ -253,9 +253,57 @@ fn a_file_that_snapshots_lack_is_added_when_it_is_overwritten() {
 fn views_of_older_versions_can_be_read() {
     let old = r#"{"head":{"symbolic":"refs/heads/main"},"refs":{},"index_tree":""}"#;
     let view: crate::View = serde_json::from_str(old).unwrap();
-    assert!(view.excluded.is_empty() && view.lost.is_empty());
+    assert!(view.excluded.is_empty() && view.lost.is_empty() && view.stash_log.is_none());
     let new = serde_json::to_string(&view).unwrap();
-    assert!(!new.contains("excluded") && !new.contains("lost"), "{new}");
+    assert!(!new.contains("excluded") && !new.contains("lost") && !new.contains("stash"), "{new}");
+}
+
+/// Dropping an entry that isn't the newest one leaves `refs/stash` as it is.
+#[test]
+fn the_journal_has_the_stash_entries() {
+    let fx = Fixture::new();
+    fx.write("a.txt", "base\n");
+    fx.commit_all("c1");
+    for i in 0..3 {
+        fx.write("a.txt", &format!("{i}\n"));
+        fx.repo.stash_push(Some(&i.to_string()), false, false).unwrap();
+    }
+    let log = fx.log();
+    log.checkpoint(None, "veyra checkpoint", true).unwrap();
+    let all = fx.repo.stash_log().unwrap();
+    let drop = |i: usize| fx.repo.stash_drop(&fx.repo.stash_list().unwrap()[i]).unwrap();
+
+    let tx = log.begin("stash-drop", "veyra stash drop 1", false).unwrap();
+    drop(1);
+    let op = tx.commit("drop").unwrap();
+    assert!(op.is_undoable(&fx.repo) && op.before.refs == op.after.refs);
+    // Another program, meanwhile.
+    drop(0);
+    let two = fx.repo.stash_log().unwrap();
+    let (target, _, report) = log.undo(None, false, false, "veyra undo").unwrap();
+    assert_eq!((target.kind.as_str(), report.refs_changed.len(), report.stashes.len()), ("external", 1, 1));
+    assert!(target.summary.contains("refs changed: refs/stash"), "{}", target.summary);
+    log.undo(None, false, false, "veyra undo").unwrap();
+    assert_eq!(fx.repo.stash_log().unwrap(), all);
+    log.redo(false, "veyra redo").unwrap();
+    log.redo(false, "veyra redo").unwrap();
+    assert_eq!(fx.repo.stash_log().unwrap(), two);
+
+    // An entry that was added since stays.
+    fx.write("a.txt", "later\n");
+    fx.repo.stash_push(Some("later"), false, false).unwrap();
+    log.checkpoint(None, "veyra checkpoint", true).unwrap();
+    log.undo(Some(&op.id), false, false, "veyra undo --op").unwrap();
+    let messages: Vec<String> = fx.repo.stash_list().unwrap().into_iter().map(|e| e.message).collect();
+    assert_eq!(messages, ["On main: later", "On main: 1", "On main: 0"]);
+
+    // The journal keeps the commits, and says what happened if the reference didn't change.
+    drop(1);
+    log.checkpoint(None, "veyra checkpoint", true).unwrap();
+    let ops = log.operations().unwrap();
+    assert_eq!(ops[ops.len() - 2].summary, "outside Veyra: stash entries changed");
+    let keep = fx.repo.commit_info(fx.repo.ref_target(crate::KEEP_REF).unwrap().unwrap()).unwrap();
+    assert!(all.entries().iter().all(|entry| keep.parents.contains(&entry.commit)));
 }
 
 #[test]

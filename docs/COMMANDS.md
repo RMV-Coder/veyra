@@ -157,7 +157,7 @@ If the stash list can't be written either, Veyra names the commit that has them,
 | `veyra undo commit` | ✅ | The same, but checks that the last operation really is a commit (≈ `git reset --soft HEAD~1`) |
 | `veyra redo [--force]` | ✅ | Re-applies the last undone operation |
 | `veyra op log [-n N] [--all] [--json]` | ✅ | The operation journal, newest first, with `← undo` / `← redo` markers |
-| `veyra op show <id>` | ✅ | Refs, HEAD, index and file changes of one operation. `U` marks a file that it left in conflict. |
+| `veyra op show <id>` | ✅ | Refs, HEAD, stash entry, index and file changes of one operation. `U` marks a file that it left in conflict. |
 | `veyra op restore <id> [--before]` | ✅ | Makes the whole repository match that moment |
 | `veyra op prune --older-than 30d` | ✅ | Retention (the newest 20 are always kept) |
 | `veyra checkpoint [-m msg]` | ✅ | Snapshots tracked and untracked, non-ignored files. No commit, index untouched, never pushed. |
@@ -165,7 +165,7 @@ If the stash list can't be written either, Veyra names the commit that has them,
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
-| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
+| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. `veyra undo` brings back entries that were dropped. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
 | `veyra clean -f [-d] [-n] [paths]` | ✅ | Without paths, removes the untracked files in the current directory, and with `-d` also the untracked directories there. With paths, removes everything untracked that they select, with or without `-d`. Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
 
 ### What undo can restore
@@ -190,6 +190,11 @@ untracked or ignored file that had LF line endings comes back with CRLF, as with
 They also restore what was in progress: a merge, rebase, cherry-pick, revert, `am` or bisection that had stopped can be
 continued or aborted again, with Veyra or Git, and what a command started is no longer in progress after `undo`. If something
 else is in progress by then, they refuse. With `--force`, they replace it, which can be undone, too.
+
+And they restore the list of stash entries, also after `git stash drop` or `git stash clear`. Entries that were added since
+stay. `undo` of `git stash` puts the changes back into the files, or keeps the entry if they don't fit there. The list is
+the same in all worktrees, and `undo` doesn't take back an entry that Git made in another one. In records from before 1.3.38,
+there is only the newest entry.
 
 `worktree remove` deletes a whole directory, as Git does. `undo` brings it back, with the ignored files in it, but not:
 

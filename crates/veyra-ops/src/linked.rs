@@ -35,8 +35,8 @@ pub struct LinkedWorktree {
 pub struct LinkedDirectory {
     /// What the file `.git` said.
     pub git_file: String,
-    /// The state there, but without the refs, which all worktrees share. The snapshot has the ignored files, too, and
-    /// `lost` has what couldn't be saved (directories with a slash).
+    /// The state there, but without the refs and stash entries, which all worktrees share. The snapshot has the ignored
+    /// files, too, and `lost` has what couldn't be saved (directories with a slash).
     pub view: View,
 }
 
@@ -76,6 +76,7 @@ impl LinkedWorktree {
                 || committed.is_none_or(|tree| tree != view.index_tree);
             view.worktree = Some(linked.write_flat(&files)?.to_string());
             view.refs.clear();
+            view.stash_log = None;
             view.ignored = None;
             view.skipped.clear();
             view.excluded.clear();
