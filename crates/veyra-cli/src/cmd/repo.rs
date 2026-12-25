@@ -371,8 +371,8 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
     Ok(())
 }
 
-/// A path argument as it can be typed: shells have their own ideas about what `!`, `(` or `*` mean.
-fn quoted(path: &str) -> String {
+/// An argument as it can be typed: shells have their own ideas about what `!`, `(` or `*` mean.
+pub(super) fn quoted(path: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "./_-\\:".contains(c);
     if path.chars().all(plain) { path.to_owned() } else { format!("'{path}'") }
 }

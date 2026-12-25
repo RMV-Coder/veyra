@@ -55,6 +55,13 @@ and what is not supported yet.
   the config or Veyra's journal; the exit codes must agree, and so must the listed sections and
   paths. `push --dry-run` / `-n` (plain, `-u`, `--tags`, `--delete`, `--force`) is checked the
   same way against `git push --dry-run`, including the remote's refs.
+* **Pushes that don't say where to.** The suite gives Git and Veyra a branch whose upstream has another name or the same
+  one, is on another remote, or is a pull request, several upstreams, a detached HEAD and a branch without commits, with the
+  values of `push.default`, `remote.<name>.push`, `remote.pushDefault` and `branch.<name>.pushRemote`. It compares the
+  success of `push` (plain, with a remote, `-u`, `--force`, `--delete` without a name), the refs of two remotes, the
+  remote-tracking refs and the upstreams. What is refused may change nothing, not even Veyra's journal. Deliberate
+  differences: a branch without an upstream goes to the branch of the same name, while Git refuses; and what pushes several
+  branches at once (`push.default=matching`, and `*`, `:` or `^…` in `remote.<name>.push`) is refused.
 * **Paths with wildcard characters.** The suite gives Git and Veyra the same arguments for a
   directory called `[id]` next to `i`, `a` and `b` (the file, the directory, `./`, `..`, real
   wildcards such as `src/[ab]/page.tsx`, from inside the directory, and patterns that match
@@ -208,6 +215,7 @@ hooks that call `git`.
 | Object verification | ✅ | `veyra doctor --full` rehashes every object, checks pack checksums and connectivity (like `git fsck --full`) |
 | Transports: HTTPS, SSH, local paths, `file://` | ✅ | Fetch and clone via gitoxide; push via Veyra's receive-pack client |
 | Git protocol v2 for fetch | ✅ | Push uses v0/v1, like Git |
+| What `push` pushes: `remote.<name>.push`, `push.default`, `remote.pushDefault`, `branch.<name>.pushRemote` | ✅ | As in Git, except that what stands for several branches (`matching`, `*`, `:`, `^…`) is refused. `push.followTags`, `push.autoSetupRemote` and `remote.<name>.mirror` have no effect |
 
 ## State Veyra adds
 

@@ -608,6 +608,12 @@ pub fn parse_refspec(repo: &Repo, spec: &str) -> Result<(Option<String>, String,
         let dst = dst.filter(|d| !d.is_empty()).context("empty refspec")?;
         return Ok((None, full_remote_name(repo, dst, dst)?, force));
     }
+    if dst == Some("") {
+        let plus = if force { "+" } else { "" };
+        bail!(
+            "invalid refspec '{plus}{src}:': nothing after the colon\n  hint: to push to the same name, leave the colon out"
+        );
+    }
     let src_full = if src == "HEAD" {
         match repo.head_state()? {
             crate::HeadState::Branch { name, .. } => name.to_str_lossy().into_owned(),
@@ -657,6 +663,23 @@ mod tests {
     fn pkt_lines_have_a_hex_length_prefix() {
         assert_eq!(pkt_line(b"a\n"), b"0006a\n");
         assert_eq!(pkt_line(b""), b"0004");
+    }
+
+    #[test]
+    fn a_refspec_needs_something_after_the_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        for spec in ["main:", "+main:", "HEAD:", "refs/heads/main:"] {
+            let err = parse_refspec(&repo, spec).unwrap_err().to_string();
+            assert!(err.contains(&format!("invalid refspec '{spec}'")), "{spec}: {err}");
+        }
+        for spec in ["", ":", "+", "+:"] {
+            assert_eq!(parse_refspec(&repo, spec).unwrap_err().to_string(), "empty refspec", "{spec}");
+        }
+        assert_eq!(parse_refspec(&repo, ":main").unwrap(), (None, "refs/heads/main".into(), false));
+        let main = Some("refs/heads/main".to_owned());
+        assert_eq!(parse_refspec(&repo, "HEAD").unwrap(), (main.clone(), "refs/heads/main".into(), false));
+        assert_eq!(parse_refspec(&repo, "+HEAD:x").unwrap(), (main, "refs/heads/x".into(), true));
     }
 
     #[test]

@@ -5,6 +5,24 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
 ## 1.3.38
 
+- **Fixed: `push` without a branch name could move or delete the wrong branch on the remote, `main` included.** This is in
+  every version up to 1.3.37, and what a push does to a remote can't be undone. A branch made with
+  `switch -c feature origin/main` has `main` as its upstream. On such a branch, `push`, `push origin`, `push -u` and
+  `sync --push` pushed to `main`, and `push --force` overwrote it. `push --delete` with the name forgotten deleted the
+  upstream of the current branch: on `main`, that was `main`. And the settings `push.default` and `remote.<name>.push` (as
+  used with Gerrit) were ignored, also `push.default=nothing`. Now, as in Git:
+  - If the upstream has another name than the branch, `push` and `sync --push` refuse, before anything is sent, fetched or
+    changed. They name the commands to choose from: `veyra push origin HEAD` for the branch of the same name, and
+    `veyra push origin HEAD:main`.
+  - `push --delete` needs a name, and isn't allowed with `--tags`. `push origin feature:`, with nothing after the colon, is
+    refused before anything is sent.
+  - `remote.<name>.push` and `push.default` decide what is pushed. Veyra refuses what it can't do, which is to push several
+    branches at once (`*`, `:` and `matching`).
+
+  Nothing changes for a push that names its branch, such as `push origin feature` or `push origin HEAD:main`. Without these
+  settings, nothing changes either for a branch that has no upstream, or one with the same name.
+  If this happened to you: the push printed `<old>..<new>  feature -> main`, and `veyra push --force-with-lease origin <old>:main`
+  brings `main` back. After a deletion, `veyra push origin main` pushes your own `main` again.
 - **Fixed: changes that `--autostash` had put aside could be lost (data loss).** This is in 1.3.37 and earlier. If a rebase
   or merge that Git had begun with `--autostash` (or `rebase.autoStash`, `merge.autoStash`) stopped on a conflict, and
   Veyra ended it, the uncommitted changes from before it were gone from the files and in no stash entry, and nothing said

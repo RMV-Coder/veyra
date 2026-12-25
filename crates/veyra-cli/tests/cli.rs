@@ -1072,6 +1072,292 @@ fn push_tags_and_delete_branches() {
     git_in(&env, &bare, &["fsck", "--strict", "--no-dangling"]);
 }
 
+/// The remotes of [`feature_from_main`]. They are next to the repository, so that a copy has its own.
+const REMOTES: [&str; 2] = ["fork", "origin"];
+
+/// On `feature`, which `git switch -c feature origin/main` made, so that `main` is its upstream, with a commit of its own.
+/// `theirs` has another one. A push that gets as far as the hook leaves a file.
+fn feature_from_main() -> Env {
+    let env = Env::new();
+    // The repositories get copied, and Git's maintenance goes on in the background, with files that come and go.
+    for (key, value) in [
+        ("maintenance.auto", "false"),
+        ("gc.auto", "0"),
+        ("receive.autogc", "false"),
+        ("receive.denyDeleteCurrent", "ignore"),
+    ] {
+        env.git(&["config", "--global", key, value]);
+    }
+    base_commit(&env);
+    for remote in REMOTES {
+        let path = format!("../{remote}");
+        env.git(&["init", "-q", "--bare", "--template=", &path]);
+        env.git(&["remote", "add", remote, &path]);
+        env.git(&["push", "-q", "-u", remote, "main"]);
+    }
+    env.steps(&["switch -qc theirs", "b.txt=theirs", "add b.txt", "commit -qm theirs"]);
+    env.steps(&["switch -qc feature origin/main", "a.txt=work", "commit -qam work"]);
+    install_hook(&env, "pre-push", "echo ran > hook-ran");
+    env
+}
+
+/// What became of a push.
+struct Pushed {
+    ok: bool,
+    said: String,
+    /// The refs on both remotes, what is known of them here, and the upstreams.
+    published: String,
+    /// Something changed, there or here (also in the journal), or the hook ran.
+    changed: bool,
+}
+
+/// `command` by Git or by Veyra, in a copy of `env` and its remotes, after the steps `before`, with `settings` (`key=value`)
+/// on top of the config.
+fn push_in_copy(env: &Env, veyra: bool, before: &[&str], settings: &[&str], command: &str) -> Pushed {
+    let copy = env.copy();
+    for remote in REMOTES {
+        copy_dir(&env.repo.with_file_name(remote), &copy.repo.with_file_name(remote));
+    }
+    copy.steps(before);
+    let published = || {
+        let mut out = String::new();
+        for (place, refs) in [
+            ("origin", copy.repo.with_file_name("origin").join("refs")),
+            ("fork", copy.repo.with_file_name("fork").join("refs")),
+            ("here", copy.repo.join(".git/refs/remotes")),
+        ] {
+            exact_files(&refs).iter().for_each(|(name, id)| out += &format!("{place} {name} {id}"));
+        }
+        let upstreams = copy.git(&["config", "--local", "--get-regexp", r"^branch\."]);
+        let mut upstreams: Vec<_> = upstreams.lines().collect();
+        upstreams.sort();
+        out + &upstreams.join("\n")
+    };
+    let state = || (published(), if veyra { repo_state(&copy) } else { format!("{:?}", exact_files(&copy.repo)) });
+    let start = state();
+    let mut cmd = tool(&copy, veyra, &command.split(' ').collect::<Vec<_>>());
+    cmd.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    for (i, setting) in settings.iter().enumerate() {
+        let (key, value) = setting.split_once('=').unwrap();
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
+    }
+    let out = cmd.output().unwrap();
+    let end = state();
+    Pushed {
+        ok: out.status.success(),
+        said: format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)),
+        changed: end != start,
+        published: end.0,
+    }
+}
+
+/// `None` if a push does the same as in Git: on the remotes, to what is known of them here, and to the upstreams.
+fn push_differs_from_git(env: &Env, before: &[&str], settings: &[&str], command: &str) -> Option<String> {
+    let [git, veyra] = [false, true].map(|veyra| push_in_copy(env, veyra, before, settings, command));
+    let show = |p: &Pushed| format!("{} {}\n{}", p.ok, p.said, p.published);
+    ((git.ok, &git.published) != (veyra.ok, &veyra.published))
+        .then(|| format!("{before:?} {settings:?} {command}\nveyra: {}\ngit: {}", show(&veyra), show(&git)))
+}
+
+/// What happens before a push that is refused, the settings, the command, and what it says or proposes.
+type Refusal<'a> = (&'a [&'a str], &'a [&'a str], &'a str, &'a [&'a str]);
+
+/// A push that doesn't say what it pushes is refused if that isn't clear. It moved `main` before, or deleted it.
+#[test]
+fn push_refuses_to_guess_like_git() {
+    require_git!();
+    const BOTH: &[&str] = &["'feature'", "'main'", "`veyra push origin HEAD`", "`veyra push origin HEAD:main`"];
+    const NAME_IT: &[&str] = &["`veyra push origin --delete <branch>`"];
+    let env = feature_from_main();
+    let cases: &[Refusal] = &[
+        (&[], &[], "push", BOTH),
+        (&[], &[], "push origin", BOTH),
+        (&[], &[], "push -u", BOTH),
+        (&[], &[], "push --force", BOTH),
+        (&[], &[], "push --force-with-lease", BOTH),
+        (&[], &[], "push --dry-run", BOTH),
+        (&[], &[], "push --json", BOTH),
+        (&[], &["push.default=simple"], "push", BOTH),
+        (&[], &["branch.feature.pushRemote=fork"], "push origin", BOTH),
+        // A branch that was renamed keeps its upstream.
+        (&["switch -q main", "branch -qm trunk"], &[], "push", &["'trunk'", "'main'", "`veyra push origin HEAD:main`"]),
+        // What `gh pr checkout` makes of a pull request.
+        (
+            &["config branch.feature.merge refs/pull/12/head"],
+            &[],
+            "push",
+            &["'refs/pull/12/head'", "`veyra push origin HEAD`", "`veyra push origin HEAD:refs/pull/12/head`"],
+        ),
+        (&["config branch.feature.merge refs/heads/a&b"], &[], "push", &["'a&b'", "`veyra push origin 'HEAD:a&b'`"]),
+        // Several upstreams.
+        (&[], &["branch.feature.merge=refs/heads/x"], "push", &["'x'", "`veyra push origin HEAD:x`", BOTH[1], BOTH[3]]),
+        (&[], &["branch.feature.merge=refs/heads/feature"], "push", BOTH),
+        (&[], &["branch.feature.merge=refs/heads/x", "push.default=upstream"], "push", BOTH),
+        // The upstream is on another remote than the one that is pushed to.
+        (
+            &[],
+            &["push.default=upstream"],
+            "push fork",
+            &["push.default is 'upstream'", "'origin'", "`veyra push fork HEAD`"],
+        ),
+        (&[], &["push.default=tracking", "remote.pushDefault=fork"], "push", &["`veyra push fork HEAD`"]),
+        (&[], &["push.default=nothing"], "push", &["push.default is 'nothing'", "`veyra push origin HEAD`"]),
+        (&["switch -q main"], &["push.default=nothing"], "push fork", &["`veyra push fork HEAD`"]),
+        // Git only knows the values in lower case.
+        (&[], &["push.default=CURRENT"], "push", &["push.default is 'CURRENT'", "`veyra config push.default simple`"]),
+        (&["switch -q main"], &["push.default="], "push", &["push.default is ''"]),
+        (&[], &["remote.origin.push=nosuch"], "push", &["remote.origin.push is 'nosuch'"]),
+        (&[], &["remote.origin.push=refs/heads/nosuch"], "push", &["remote.origin.push is 'refs/heads/nosuch'"]),
+        (&[], &["remote.origin.push=feature:"], "push", &["remote.origin.push is 'feature:'"]),
+        (&["switch -q --detach"], &[], "push", &["detached", "`veyra push origin HEAD:refs/heads/"]),
+        (&["switch -q --orphan new"], &[], "push", &["'new' has no commits"]),
+        // `--delete` without a name.
+        (&[], &[], "push --delete", NAME_IT),
+        (&[], &[], "push origin --delete", NAME_IT),
+        (&["switch -q main"], &[], "push -d", NAME_IT),
+        (&["switch -q main"], &[], "push origin -d", NAME_IT),
+        (&["switch -q main"], &["push.default=current"], "push -n -d fork", &["`veyra push fork --delete <branch>`"]),
+        (&["switch -q main"], &["remote.origin.push=HEAD"], "push --delete", NAME_IT),
+        (&[], &[], "push --delete main", &["`veyra push origin --delete main`"]),
+        (&["switch -q main", "tag v1"], &[], "push --delete --tags", &["--delete", "--tags"]),
+        (&["tag v1"], &[], "push --delete --tags origin main", &["--delete", "--tags"]),
+        // Nothing after the colon.
+        (&[], &[], "push origin feature:", &["'feature:'"]),
+        (&[], &[], "push origin +feature:", &["'+feature:'"]),
+        (&[], &[], "push origin HEAD:", &["'HEAD:'"]),
+        (&["switch -q --detach"], &[], "push origin HEAD:", &["'HEAD:'"]),
+        (&[], &[], "push origin feature main:", &["'main:'"]),
+    ];
+    assert_all(cases, |(before, settings, command, says)| {
+        let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, before, settings, command));
+        let missing: Vec<_> = says.iter().filter(|s| !veyra.said.contains(**s)).collect();
+        (git.ok || git.changed || veyra.ok || veyra.changed || !missing.is_empty()).then(|| {
+            format!(
+                "{before:?} {settings:?} {command}: git {} (changed: {}), veyra {} (changed: {}), doesn't say {missing:?}:\n{}\n{}",
+                git.ok, git.changed, veyra.ok, veyra.changed, veyra.said, veyra.published
+            )
+        })
+    });
+}
+
+/// What a refused push proposes works as it is, and does the same in Git.
+#[test]
+fn commands_that_a_refused_push_proposes_work() {
+    require_git!();
+    let env = feature_from_main();
+    let cases: &[Refusal] = &[
+        (&[], &[], "push", &["push origin HEAD", "push origin HEAD:main"]),
+        (
+            &["config branch.feature.merge refs/pull/12/head"],
+            &[],
+            "push",
+            &["push origin HEAD", "push origin HEAD:refs/pull/12/head"],
+        ),
+        (&[], &["push.default=nothing"], "push fork", &["push fork HEAD"]),
+        (&[], &["push.default=upstream"], "push fork", &["push fork HEAD"]),
+        (&[], &["push.default=matching"], "push", &["push origin HEAD"]),
+        (&[], &["remote.origin.push=refs/heads/*"], "push", &["push origin HEAD"]),
+    ];
+    assert_all(cases, |(before, settings, command, commands)| {
+        let refused = push_in_copy(&env, true, before, settings, command);
+        let proposed: Vec<_> = refused.said.split('`').filter_map(|c| c.strip_prefix("veyra ")).collect();
+        let pushes: Vec<_> = proposed.into_iter().filter(|c| c.starts_with("push ")).collect();
+        if refused.ok || pushes != *commands {
+            return Some(format!("{before:?} {settings:?} {command} proposes {pushes:?}:\n{}", refused.said));
+        }
+        commands.iter().find_map(|command| {
+            let pushed = push_in_copy(&env, true, before, settings, command);
+            if !pushed.ok || !pushed.changed {
+                return Some(format!("{before:?} {settings:?} {command}:\n{}", pushed.said));
+            }
+            push_differs_from_git(&env, before, settings, command)
+        })
+    });
+}
+
+/// Where a push goes that doesn't say it: `remote.<name>.push`, `push.default`, the upstream and the push remote decide, as in
+/// Git. What is named on the command line goes where it is told to.
+#[test]
+fn push_goes_where_git_sends_it() {
+    require_git!();
+    const GERRIT: &[&str] = &["remote.origin.push=HEAD:refs/for/main"];
+    let env = feature_from_main();
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (&[], &["push.default=current"], "push"),
+        (&[], &["push.default=current"], "push -u"),
+        (&[], &["push.default=current"], "push fork"),
+        (&[], &["push.default=upstream"], "push"),
+        (&[], &["push.default=tracking"], "push -u"),
+        (&["config branch.feature.merge refs/pull/12/head"], &["push.default=upstream"], "push"),
+        // With `simple`, to the branch of the same name on another remote than the upstream's.
+        (&[], &[], "push fork"),
+        (&[], &[], "push -u fork"),
+        (&[], &["remote.pushDefault=fork"], "push"),
+        (&[], &["branch.feature.pushRemote=fork"], "push"),
+        // The upstream has the same name.
+        (&["config branch.feature.merge refs/heads/feature"], &[], "push"),
+        (&["switch -q main", "merge -q --ff-only feature"], &["push.default=simple"], "push"),
+        (&[], GERRIT, "push"),
+        (&[], GERRIT, "push -u origin"),
+        (&[], GERRIT, "push fork"),
+        (&["switch -q --detach"], GERRIT, "push"),
+        (&["tag v1"], GERRIT, "push --tags"),
+        (&[], &["remote.origin.push=HEAD:refs/for/main", "push.default=nothing"], "push"),
+        (&[], &["remote.origin.push=HEAD:refs/heads/x"], "push -u"),
+        (&[], &["remote.origin.push=HEAD"], "push"),
+        (&[], &["remote.origin.push=theirs", "remote.origin.push=HEAD:refs/for/main"], "push"),
+        (&["push -q origin theirs:x"], &["remote.origin.push=+HEAD:x"], "push"),
+        (&["push -q origin theirs:x"], &["remote.origin.push=HEAD:x"], "push"),
+        // A branch that looks like a refspec that forces another one, and one that has the name of a tag.
+        (&["branch -qf main feature", "switch -qc +main"], &["push.default=current"], "push"),
+        (&["tag feature main"], &["push.default=current"], "push"),
+        // Named on the command line.
+        (&[], &[], "push origin HEAD"),
+        (&[], &[], "push -u origin HEAD"),
+        (&[], &[], "push origin HEAD:main"),
+        (&[], &["push.default=nothing"], "push origin feature"),
+        (&[], &[], "push origin feature:refs/heads/x theirs"),
+        (&["tag v1"], &[], "push --tags origin feature"),
+        (&["push -q origin theirs:x"], &[], "push origin --delete x"),
+        (&["push -q origin theirs:x"], &[], "push origin :x feature"),
+    ];
+    assert_all(cases, |(before, settings, command)| push_differs_from_git(&env, before, settings, command));
+}
+
+/// Where a push that doesn't say what it pushes does something else than Git's on purpose.
+#[test]
+fn push_that_names_nothing_differs_from_git_as_documented() {
+    require_git!();
+    let env = feature_from_main();
+    // Git pushes several branches, or all but some. Veyra can't, and never pushes something else instead.
+    for settings in [
+        &["push.default=matching"][..],
+        &["remote.origin.push=refs/heads/*:refs/heads/*"],
+        &["remote.origin.push=+refs/heads/*:refs/x/*"],
+        &["remote.origin.push=:"],
+        &["remote.origin.push=+:"],
+        &["remote.origin.push=^refs/heads/main", "remote.origin.push=refs/heads/*"],
+    ] {
+        let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, &[], settings, "push"));
+        assert!(git.ok, "{settings:?}: {}", git.said);
+        assert!(!veyra.ok && !veyra.changed, "{settings:?}: {}\n{}", veyra.said, veyra.published);
+        let (key, value) = settings[0].split_once('=').unwrap();
+        for part in [format!("{key} is '{value}'").as_str(), "`veyra push origin HEAD`"] {
+            assert!(veyra.said.contains(part), "{settings:?} doesn't say {part}: {}", veyra.said);
+        }
+    }
+    // Git wants an upstream first. Veyra pushes to the branch of the same name, and to nothing else.
+    let work = env.git(&["rev-parse", "feature"]);
+    for settings in [&[][..], &["push.default=upstream"]] {
+        let before = ["branch --unset-upstream"];
+        let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, &before, settings, "push"));
+        assert!(!git.ok && !git.changed, "{settings:?}: {}", git.said);
+        assert!(veyra.ok, "{settings:?}: {}", veyra.said);
+        let there: Vec<_> = veyra.published.lines().filter(|l| l.contains(work.trim())).collect();
+        assert_eq!(there.join("\n") + "\n", format!("origin heads/feature {work}here origin/feature {work}"));
+    }
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();
@@ -1781,6 +2067,56 @@ fn sync_fast_forwards_or_rebases_onto_the_upstream() {
     env.ok(&["sync", "--push"]);
     assert_eq!(env.git(&["log", "--format=%s"]), "our commit\ntheir second\ntheir commit\nc1\n");
     assert_eq!(git_in(&env, &bare, &["log", "-1", "--format=%s", "main"]).trim(), "our commit");
+}
+
+/// `sync --push` refuses what `push` refuses, and before it fetches or moves anything.
+#[test]
+fn sync_push_refuses_before_it_fetches() {
+    require_git!();
+    let env = feature_from_main();
+    // A new commit on both sides.
+    let other = env.home.join("other");
+    git_in(&env, &env.home, &["clone", "-q", "../origin", other.to_str().unwrap()]);
+    std::fs::write(other.join("c.txt"), "c\n").unwrap();
+    git_in(&env, &other, &["add", "c.txt"]);
+    git_in(&env, &other, &["commit", "-qm", "their commit"]);
+    git_in(&env, &other, &["push", "-q", "origin", "main"]);
+
+    for (settings, says) in [
+        (&[][..], &["`veyra push origin HEAD`", "`veyra push origin HEAD:main`", "`veyra sync`"][..]),
+        (&["push.default=nothing"], &["push.default is 'nothing'", "`veyra sync`"]),
+        (&["push.default=matching"], &["push.default is 'matching'"]),
+        (&["remote.origin.push=refs/heads/*"], &["remote.origin.push"]),
+        (&["remote.origin.push=nosuch"], &["remote.origin.push"]),
+        (&["remote.pushDefault=nosuch"], &["no such remote 'nosuch'"]),
+    ] {
+        let veyra = push_in_copy(&env, true, &[], settings, "sync --push");
+        assert!(!veyra.ok && !veyra.changed, "{settings:?}: {}\n{}", veyra.said, veyra.published);
+        for part in says {
+            assert!(veyra.said.contains(part), "{settings:?} doesn't say {part}: {}", veyra.said);
+        }
+    }
+
+    // A rebase that stops with a conflict isn't pushed, although its detached HEAD could be with this setting.
+    env.steps(&["switch -qc clash theirs", "a.txt=clash", "commit -qam clash", "switch -q feature"]);
+    let gerrit = ["remote.origin.push=HEAD:refs/for/main"];
+    let stopped = push_in_copy(&env, true, &["push -q -f origin clash:main"], &gerrit, "sync --push");
+    assert!(!stopped.ok && stopped.said.contains("CONFLICT"), "{}", stopped.said);
+    assert!(!stopped.published.contains("for/main"), "{}", stopped.published);
+
+    // Where it is clear, it goes there, like `pull --rebase` and `push` in Git.
+    let heads = |remote: &str| {
+        let format = "--format=%(refname:short) %(contents:subject)";
+        env.git(&["-C", &format!("../{remote}"), "for-each-ref", format])
+    };
+    env.git(&["config", "remote.pushDefault", "fork"]);
+    env.ok(&["sync", "--push"]);
+    assert_eq!(env.git(&["log", "--format=%s"]), "work\ntheir commit\nc1\n");
+    assert_eq!((heads("origin"), heads("fork")), ("main their commit\n".into(), "feature work\nmain c1\n".into()));
+    env.git(&["config", "--unset", "remote.pushDefault"]);
+    env.git(&["config", "push.default", "upstream"]);
+    env.ok(&["sync", "--push"]);
+    assert_eq!((heads("origin"), heads("fork")), ("main work\n".into(), "feature work\nmain c1\n".into()));
 }
 
 #[test]

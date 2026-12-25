@@ -247,9 +247,9 @@ git gc --prune=now
 | `git remote [-v]`, `add`, `remove` | `veyra remote …` | ✅ | |
 | `git fetch [remote]` | `veyra fetch [--depth N] [--unshallow]` | ✅ | In a partial clone, fetches keep the filter |
 | `git pull [--ff-only]` | `veyra pull` | ✅ | Fetch + fast-forward or merge |
-| `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u`, `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease`, `--dry-run` / `-n` (sends nothing, sets no upstream, leaves no journal entry), `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). |
+| `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u`, `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease`, `--dry-run` / `-n` (sends nothing, sets no upstream, leaves no journal entry), `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). Without a refspec, `remote.<name>.push` says what is pushed (`*`, `:` and `^…` in it are refused), or else `push.default` says where the current branch goes, as in Git (`matching` is refused). By default (`simple`), that is the branch of the same name. If the upstream has another name, `push` refuses and names the commands to choose from. A branch without an upstream is pushed, too, while Git refuses. |
 | `git ls-remote [-b \| --branches \| --heads] [-t \| --tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
-| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved. Refuses with uncommitted changes. Pushes only with `--push`. |
+| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved. Refuses with uncommitted changes. Pushes only with `--push`, to where `veyra push` does. If that refuses, `sync --push` refuses before it fetches. |
 
 ## Tags and releases
 

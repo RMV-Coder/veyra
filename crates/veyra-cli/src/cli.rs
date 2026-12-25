@@ -1403,11 +1403,12 @@ pub struct ConfigArgs {
     pub list: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct PushArgs {
     /// Remote name (default: the branch's push remote, then `origin`).
     pub remote: Option<String>,
-    /// Refspecs: `main`, `main:release`, `+main`, `:old` (delete). Default: the current branch.
+    /// Refspecs: `main`, `main:release`, `+main`, `:old` (delete). Default: the current branch, to the same name, unless
+    /// `remote.<name>.push` or `push.default` says otherwise. If its upstream has another name, say which one is meant.
     pub refspecs: Vec<String>,
     /// Allow non-fast-forward updates (prefer --force-with-lease).
     #[arg(short, long)]
@@ -1422,7 +1423,7 @@ pub struct PushArgs {
     #[arg(long)]
     pub tags: bool,
     /// Delete the named remote refs.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "tags")]
     pub delete: bool,
     /// Show what would be pushed without sending anything.
     #[arg(short = 'n', long)]

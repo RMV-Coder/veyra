@@ -1,10 +1,13 @@
 //! remote, fetch, pull, push.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
+use veyra_core::Repo;
 use veyra_core::merge::MergeOutcome;
+use veyra_core::push::PushSpec;
 
 use super::journal;
+use super::repo::quoted;
 use crate::cli::{PushArgs, RemoteArgs, RemoteCommand};
 use crate::{Ctx, ui};
 
@@ -32,7 +35,7 @@ pub fn remote(ctx: &Ctx, args: RemoteArgs) -> Result<()> {
     Ok(())
 }
 
-fn list(ctx: &Ctx, repo: &veyra_core::Repo, verbose: bool) -> Result<()> {
+fn list(ctx: &Ctx, repo: &Repo, verbose: bool) -> Result<()> {
     let remotes = repo.remotes()?;
     if ctx.json {
         ui::json(&json!(
@@ -136,55 +139,132 @@ pub fn pull(ctx: &Ctx, remote: Option<String>, branch: Option<String>, ff_only: 
     Ok(())
 }
 
-pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
-    use veyra_core::push::{PushOptions, PushSpec, RefStatus, parse_refspec};
+/// A refspec as what to send: with the object that it means now.
+fn push_spec(repo: &Repo, refspec: &str, force: bool) -> Result<PushSpec> {
+    let (src, dst, plus) = veyra_core::push::parse_refspec(repo, refspec)?;
+    Ok(PushSpec {
+        src: src.as_deref().map(|s| repo.rev_parse(s)).transpose()?,
+        src_label: src.as_deref().map(|s| veyra_core::refs::shorten(s).to_owned()).unwrap_or_default(),
+        dst,
+        force: plus || force,
+    })
+}
 
-    let repo = ctx.repo()?;
-    if args.force {
-        ctx.confirm_destructive("push --force")?;
+/// What a push to `remote` sends if the command line doesn't say it: what `remote.<name>.push` says, else the current
+/// `branch`, to where `push.default` says. What a push does on a remote can't be undone. So if it isn't clear what is meant,
+/// this refuses, as Git does: a branch made from `origin/main` has `main` as its upstream, but may not belong there.
+fn default_specs(repo: &Repo, remote: &str, branch: Option<&str>, force: bool) -> Result<Vec<PushSpec>> {
+    let propose = |refspec: &str, to: &str| {
+        format!("\n  hint: `veyra push {} {}` pushes to '{to}'", quoted(remote), quoted(refspec))
+    };
+    let by_name = match branch {
+        Some(branch) => propose("HEAD", branch),
+        None => propose("HEAD:refs/heads/topic", "topic"),
+    };
+
+    let setting = format!("remote.{remote}.push");
+    let configured = repo.config_strings(&setting);
+    if !configured.is_empty() {
+        let spec = |refspec: &String| -> Result<PushSpec> {
+            // (`:` is every branch that both sides have, and `^` leaves some out.)
+            if refspec.contains('*') || refspec.starts_with('^') || matches!(refspec.as_str(), ":" | "+:") {
+                bail!("{setting} is '{refspec}', which Veyra doesn't support, so say what to push{by_name}");
+            }
+            push_spec(repo, refspec, force).map_err(|err| anyhow!("{setting} is '{refspec}': {err:#}"))
+        };
+        return configured.iter().map(spec).collect();
     }
-    let current = repo.head_state()?.branch_short().map(str::to_owned);
 
+    let Some(branch) = branch else {
+        bail!("HEAD is detached, so say what to push{by_name}");
+    };
+    let Some(tip) = repo.head_commit_id()? else {
+        bail!("'{branch}' has no commits yet, so there is nothing to push");
+    };
+    let same_name = format!("refs/heads/{branch}");
+    let short = |full: &str| full.strip_prefix("refs/heads/").unwrap_or(full).to_owned();
+    let upstream_remote = repo.config_get(&format!("branch.{branch}.remote")).unwrap_or_default();
+    let mut upstreams = repo.config_strings(&format!("branch.{branch}.merge"));
+    if upstream_remote.is_empty() {
+        upstreams.clear();
+    }
+    let default = repo.config_get("push.default").unwrap_or_else(|| "simple".into());
+    let to = match default.as_str() {
+        "current" => same_name,
+        // Git wants an upstream first. But this can't be another branch than the one that is meant.
+        "simple" | "upstream" | "tracking" if upstreams.is_empty() => same_name,
+        "simple" if upstream_remote != remote || (upstreams.len() == 1 && short(&upstreams[0]) == branch) => same_name,
+        "upstream" | "tracking" if upstream_remote != remote => bail!(
+            "push.default is '{default}', but the upstream of '{branch}' is on '{upstream_remote}', so say where to push\
+             {by_name}"
+        ),
+        "upstream" | "tracking" if upstreams.len() == 1 => upstreams.remove(0),
+        "simple" | "upstream" | "tracking" => {
+            let names: Vec<String> = upstreams.iter().map(|u| short(u)).collect();
+            let others = names.iter().filter(|name| *name != branch);
+            let others: String = others.map(|name| propose(&format!("HEAD:{name}"), name)).collect();
+            let (what, settings) = match names.len() {
+                1 => (
+                    "an upstream with another name",
+                    "\n  hint: `veyra config push.default current` always pushes to the same name, `upstream` to the upstream",
+                ),
+                _ => ("several upstreams", ""),
+            };
+            bail!(
+                "'{branch}' has {what} ('{}' on '{remote}'), so say where to push\
+                 {by_name} (-u makes that the upstream){others}{settings}",
+                names.join("', '")
+            )
+        }
+        "nothing" => bail!("push.default is 'nothing', so say what to push{by_name}"),
+        "matching" => bail!("push.default is 'matching', which Veyra doesn't support, so say what to push{by_name}"),
+        _ => bail!(
+            "push.default is '{default}', which isn't valid\n  \
+             hint: `veyra config push.default simple`, or `current`, `upstream` or `nothing` (in lower case)"
+        ),
+    };
+    let dst = if to.starts_with("refs/") { to } else { format!("refs/heads/{to}") };
+    Ok(vec![PushSpec { src: Some(tip), src_label: branch.to_owned(), dst, force }])
+}
+
+/// The remote that `push` goes to with these arguments on this `branch`, and what it sends there.
+fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(String, Vec<PushSpec>)> {
+    let remotes = repo.remotes()?;
+    let is_remote = |name: &str| remotes.iter().any(|r| r.name == name);
     // Which remote: explicit, then branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote, origin.
-    let remote_name = match &args.remote {
-        Some(r) => r.clone(),
-        None => current
-            .as_ref()
+    let default_remote = || {
+        branch
             .and_then(|b| repo.config_get(&format!("branch.{b}.pushRemote")))
             .or_else(|| repo.config_get("remote.pushDefault"))
-            .or_else(|| current.as_ref().and_then(|b| repo.config_get(&format!("branch.{b}.remote"))))
-            .unwrap_or_else(|| "origin".into()),
+            .or_else(|| branch.and_then(|b| repo.config_get(&format!("branch.{b}.remote"))))
+            .unwrap_or_else(|| "origin".into())
     };
-    if !repo.remotes()?.iter().any(|r| r.name == remote_name) {
-        bail!("no such remote '{remote_name}'\n  hint: veyra remote add {remote_name} <url>");
+    if args.delete && args.refspecs.is_empty() {
+        let (remote, name) = match args.remote.as_deref() {
+            // The one name that is given may be the one to delete.
+            Some(name) if !is_remote(name) => (default_remote(), quoted(name)),
+            Some(remote) => (remote.to_owned(), "<branch>".into()),
+            None => (default_remote(), "<branch>".into()),
+        };
+        bail!(
+            "--delete needs the name of what to delete on the remote\n  hint: `veyra push {} --delete {name}`",
+            quoted(&remote)
+        );
+    }
+    let remote = args.remote.clone().unwrap_or_else(default_remote);
+    if !is_remote(&remote) {
+        bail!("no such remote '{remote}'\n  hint: veyra remote add {remote} <url>");
     }
 
     // Which refs.
-    let mut refspecs = args.refspecs.clone();
-    if refspecs.is_empty() && !args.tags {
-        let branch = current
-            .clone()
-            .context("HEAD is detached; say what to push, e.g. `veyra push origin HEAD:refs/heads/topic`")?;
-        let upstream = repo
-            .config_get(&format!("branch.{branch}.merge"))
-            .filter(|_| repo.config_get(&format!("branch.{branch}.remote")).as_deref() == Some(remote_name.as_str()))
-            .map(|m| m.trim_start_matches("refs/heads/").to_owned());
-        refspecs.push(match upstream {
-            Some(up) if up != branch => format!("{branch}:{up}"),
-            _ => branch,
-        });
+    if args.refspecs.is_empty() && !args.tags {
+        let specs = default_specs(repo, &remote, branch, args.force)?;
+        return Ok((remote, specs));
     }
     let mut specs = Vec::new();
-    for raw in &refspecs {
+    for raw in &args.refspecs {
         let raw = if args.delete { format!(":{}", raw.trim_start_matches(':')) } else { raw.clone() };
-        let (src, dst, plus) = parse_refspec(&repo, &raw)?;
-        let id = src.as_deref().map(|s| repo.rev_parse(s)).transpose()?;
-        specs.push(PushSpec {
-            src: id,
-            src_label: src.as_deref().map(|s| veyra_core::refs::shorten(s).to_owned()).unwrap_or_default(),
-            dst,
-            force: plus || args.force,
-        });
+        specs.push(push_spec(repo, &raw, args.force)?);
     }
     if args.tags {
         for (name, id) in repo.tags()? {
@@ -193,6 +273,18 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
                 specs.push(PushSpec { src: Some(id), src_label: name, dst: full, force: false });
             }
         }
+    }
+    Ok((remote, specs))
+}
+
+pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
+    use veyra_core::push::{PushOptions, RefStatus};
+
+    let repo = ctx.repo()?;
+    let current = repo.head_state()?.branch_short().map(str::to_owned);
+    let (remote_name, specs) = what_to_push(&repo, current.as_deref(), &args)?;
+    if args.force {
+        ctx.confirm_destructive("push --force")?;
     }
 
     let options = PushOptions { force_with_lease: args.force_with_lease, dry_run: args.dry_run };
@@ -311,6 +403,10 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
     let remote = repo
         .config_get(&format!("branch.{branch}.remote"))
         .with_context(|| format!("'{branch}' has no upstream\n  hint: `veyra push -u` sets one"))?;
+    let publish = PushArgs::default();
+    if push_after && let Err(err) = what_to_push(&repo, Some(&branch), &publish) {
+        bail!("{err:#}\n  hint: nothing was fetched or changed; `veyra sync` does that without pushing");
+    }
     let merge = repo.config_get(&format!("branch.{branch}.merge")).unwrap_or_else(|| format!("refs/heads/{branch}"));
     let upstream_branch = merge.trim_start_matches("refs/heads/").to_owned();
     fetch(ctx, Some(remote.clone()))?;
@@ -343,20 +439,7 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
         }
     }
     if push_after {
-        push(
-            ctx,
-            PushArgs {
-                remote: None,
-                refspecs: vec![],
-                force: false,
-                force_with_lease: false,
-                set_upstream: false,
-                tags: false,
-                delete: false,
-                dry_run: false,
-                no_verify: false,
-            },
-        )?;
+        push(ctx, publish)?;
     }
     Ok(())
 }
