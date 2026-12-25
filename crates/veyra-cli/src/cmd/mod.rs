@@ -244,6 +244,15 @@ pub(crate) fn warn_not_restored(paths: &[String]) {
     }
 }
 
+pub(crate) fn warn_kept(paths: &[String]) {
+    if !paths.is_empty() {
+        ui::warn(&format!(
+            "these files weren't recorded, but may have been there then (ignored files, for example), so they were kept:{}",
+            list(paths)
+        ));
+    }
+}
+
 fn list(paths: &[String]) -> String {
     veyra_core::saving::list(&paths.iter().map(|p| p.as_str().into()).collect::<Vec<_>>())
 }

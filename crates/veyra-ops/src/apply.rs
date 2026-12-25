@@ -14,7 +14,7 @@ use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::saving::{Loss, Spellings, WHY_NOT, list};
 use veyra_core::worktree::{AttributeSource, PathArg, Pathspec, is_attributes_file};
-use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat, progress};
+use veyra_core::{ByteSlice, FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat, progress};
 
 use crate::linked::{LinkedWorktree, Steps};
 use crate::log::{OpLog, Operation, Transaction};
@@ -27,6 +27,8 @@ pub struct ApplyReport {
     pub head_changed: bool,
     pub index_paths: usize,
     pub worktree_paths: Vec<String>,
+    /// Files that `to` lacks, but which may have been there, so they weren't deleted.
+    pub kept: Vec<String>,
     /// What is in progress changed.
     pub in_progress: Option<ProgressChange>,
     /// The linked worktrees that were removed or are back.
@@ -162,13 +164,24 @@ fn progress_after(repo: &Repo, from: &View, to: &View, current: &View, force: bo
 
 /// How to move between views.
 #[derive(Clone, Copy)]
-struct How {
+struct How<'v> {
     force: bool,
     dry_run: bool,
     /// What to do about files that can't be saved.
     loss: Loss,
     /// `from` is the current state.
     from_now: bool,
+    /// The views of an external operation don't say what was in the working tree. This one does, if there is one.
+    nearest: Option<Nearest<'v>>,
+}
+
+/// The view next to an external operation that has a snapshot.
+#[derive(Clone, Copy)]
+struct Nearest<'v> {
+    view: &'v View,
+    /// It is from before the operation. The user may have made files since, so it doesn't show all that was there when
+    /// Git was called. (The one after it is from the moment when it was recorded.)
+    is_before: bool,
 }
 
 /// Snapshots lack ignored, excluded and very large files. Where `from` and `to` differ, and for the `others`, put what
@@ -199,6 +212,51 @@ fn look_closer(
     Ok(())
 }
 
+/// Take the files that may have been there at the time of `then` out of those that are to be deleted, and return them. Then
+/// they were ignored, for example, or just not staged. Without knowing what was there, that is all of them.
+fn keep_what_was_there(
+    repo: &Repo,
+    then: Option<&View>,
+    writes: &mut Vec<(BString, Option<FlatEntry>)>,
+) -> Result<Vec<BString>> {
+    if writes.iter().all(|(_, entry)| entry.is_some()) {
+        return Ok(Vec::new());
+    }
+    let ignored = then.map(|then| then.ignored_names(repo)).transpose()?.flatten();
+    let files = then.and_then(|then| then.worktree.as_deref()).map(|tree| flat_of(repo, tree)).transpose()?;
+    let not_saved = then.map(View::not_in_snapshot).unwrap_or_default();
+    let is_same_in_any_case = repo.git().filesystem_options()?.ignore_case;
+    let plain = |path: &BString| -> BString {
+        if is_same_in_any_case { path.to_str_lossy().to_lowercase().into() } else { path.clone() }
+    };
+    let there: Option<BTreeSet<BString>> =
+        files.zip(ignored).map(|(files, ignored)| files.keys().chain(&not_saved).chain(&ignored).map(plain).collect());
+    let was_there = |path: &BString| {
+        let Some(there) = &there else { return true };
+        let path = plain(path);
+        let in_directory = flat::ancestors(&path).any(|mut dir| {
+            dir.push(b'/');
+            there.contains(&dir)
+        });
+        in_directory || there.contains(&path)
+    };
+    let kept = writes.extract_if(.., |(path, entry)| entry.is_none() && was_there(path));
+    Ok(kept.map(|(path, _)| path).collect())
+}
+
+/// The files that Git checked out if HEAD moved from `old` to `new`: those of the commit, unless that was only made since.
+/// Then they are the user's.
+fn checked_out_files(repo: &Repo, new: &View, old: &View) -> Result<FlatTree> {
+    let Some(commit) = new.head_commit() else { return Ok(FlatTree::new()) };
+    let tips: BTreeSet<ObjectId> =
+        old.refs.values().filter_map(|hex| parse_id(hex).ok()).chain(old.head_commit()).collect();
+    let is_known = tips.contains(&commit)
+        || tips
+            .iter()
+            .any(|tip| repo.peel_to_commit(*tip).is_ok_and(|tip| repo.is_ancestor(commit, tip).unwrap_or(false)));
+    if is_known { repo.flat_from_tree(repo.commit_tree_id(commit)?) } else { Ok(FlatTree::new()) }
+}
+
 /// The files in `writes` that can't be written because there is a file where a directory has to be, with that file.
 fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<BTreeMap<BString, BString>> {
     let workdir = repo.workdir()?;
@@ -226,8 +284,8 @@ fn files_above(repo: &Repo, writes: &[(BString, Option<FlatEntry>)]) -> Result<B
 }
 
 /// Apply `from → to` onto the current state captured in `tx.before`.
-fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, how: How) -> Result<ApplyReport> {
-    let How { force, dry_run, loss, from_now } = how;
+fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, how: How<'_>) -> Result<ApplyReport> {
+    let How { force, dry_run, loss, from_now, nearest } = how;
     let current = &tx.before.view;
     let mut report = ApplyReport::default();
 
@@ -291,6 +349,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     let mut current_wt = tx.before.worktree_flat.as_deref().cloned().unwrap_or_default();
     let mut in_conflict: Vec<BString> = Vec::new();
     let mut worktree_writes: Vec<(BString, Option<FlatEntry>)> = Vec::new();
+    let mut kept: Vec<BString> = Vec::new();
     let worktree_to = to.worktree.as_deref().map(|t| flat_of(repo, t)).transpose()?;
     match (&from.worktree, &worktree_to) {
         (Some(f), Some(t)) => {
@@ -313,9 +372,18 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             let change = flat::three_way(&f, &t, &current_wt, force);
             in_conflict.extend(change.conflicts.iter().cloned());
             worktree_writes = change.applied.into_iter().map(|c| (c.path, c.new)).collect();
-            if !force {
-                in_conflict.extend(files_above(repo, &worktree_writes)?.into_values());
+            // The views of an operation agree about the files that it only made visible, or staged (see `complete`). But if
+            // `from` is the current state, a file that `to` lacks may have been there all the same. Before Veyra 1.3.35,
+            // they didn't agree.
+            if from_now {
+                kept = keep_what_was_there(repo, Some(to), &mut worktree_writes)?;
+            } else if to.ignored.is_none() {
+                let mut others = worktree_writes.extract_if(.., |(p, _)| !index_from.contains_key(p)).collect();
+                kept = keep_what_was_there(repo, Some(to), &mut others)?;
+                worktree_writes.extend(others);
             }
+            let above = files_above(repo, &worktree_writes)?;
+            in_conflict.extend(above.into_values().filter(|file| !force || kept.contains(file)));
             // These have other content now than they had then: what was staged.
             let unsaved = to.not_in_snapshot();
             let staged = worktree_writes.iter().filter(|(p, _)| !from_now && unsaved.contains(p));
@@ -336,6 +404,18 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
                 look_closer(tx, index_from, index_to, &BTreeSet::new(), &mut current_wt)?;
                 let change = flat::three_way(index_from, index_to, &current_wt, false);
                 worktree_writes = change.applied.into_iter().map(|c| (c.path, c.new)).collect();
+                // What is new in the index may be a file that was only staged then.
+                let mut made = Vec::new();
+                if nearest.is_none_or(|nearest| nearest.is_before)
+                    && worktree_writes.iter().any(|(_, entry)| entry.is_none())
+                {
+                    let checked_out = checked_out_files(repo, from, to)?;
+                    let is_new = |p: &BString| checked_out.get(p).is_none_or(|e| index_from.get(p) != Some(e));
+                    made.extend(worktree_writes.extract_if(.., |(p, entry)| entry.is_none() && is_new(p)));
+                }
+                kept = keep_what_was_there(repo, nearest.map(|nearest| nearest.view), &mut worktree_writes)?;
+                kept.extend(made.into_iter().map(|(path, _)| path));
+                kept.sort();
                 let blocked = files_above(repo, &worktree_writes)?;
                 worktree_writes.retain(|(p, _)| !blocked.contains_key(p));
             }
@@ -346,6 +426,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
         worktree_writes.retain(|(p, _)| !tx.before.marked.contains_key(p));
     }
     report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
+    report.kept = kept.iter().map(|p| p.to_string()).collect();
 
     // --- what is in progress ------------------------------------------------------------
     let progress_now = current.progress(repo)?.unwrap_or_default();
@@ -440,6 +521,23 @@ pub fn passed_over<'a>(repo: &Repo, ops: &'a [Operation], target: &str) -> Vec<&
     newer.filter(|op| is_elsewhere(op) && op.is_noop(repo)).collect()
 }
 
+/// The snapshot from just before or after `target`: an external operation has none, but those next to it do.
+fn nearest_snapshot<'o>(ops: &'o [Operation], target: &Operation, is_before: bool) -> Option<Nearest<'o>> {
+    let at = ops.iter().position(|op| op.id == target.id)?;
+    let view = if is_before { &ops[at.checked_sub(1)?].after } else { &ops.get(at + 1)?.before };
+    view.worktree.is_some().then_some(Nearest { view, is_before })
+}
+
+/// What [`OpLog::restore_checkpoint`] did.
+#[derive(Debug, Default)]
+pub struct RestoredFiles {
+    pub changed: Vec<String>,
+    /// The checkpoint lacks these because they were excluded or too large.
+    pub not_saved: Vec<String>,
+    /// It lacks these, too, but they may have been there, so they weren't deleted.
+    pub kept: Vec<String>,
+}
+
 impl OpLog<'_> {
     /// Apply `from → to`, with the changes of linked worktrees.
     fn apply<'o>(
@@ -448,7 +546,7 @@ impl OpLog<'_> {
         to: &View,
         linked: impl Iterator<Item = (Option<&'o LinkedWorktree>, Option<&'o LinkedWorktree>)>,
         tx: &Transaction<'_, '_>,
-        how: How,
+        how: How<'_>,
     ) -> Result<ApplyReport> {
         let ref_then = |name: &str| {
             let is_changed = from.refs.get(name) != to.refs.get(name);
@@ -503,7 +601,8 @@ impl OpLog<'_> {
             }
         }
         let loss = if force { Loss::Allow } else { Loss::Refuse };
-        let how = How { force, dry_run, loss, from_now: false };
+        let nearest = nearest_snapshot(&ops, &target, true);
+        let how = How { force, dry_run, loss, from_now: false, nearest };
         let linked = target.linked.iter().rev().map(|c| (c.after.as_ref(), c.before.as_ref()));
         let report = self.apply(&target.after, &target.before, linked, &tx, how)?;
         if dry_run {
@@ -522,7 +621,8 @@ impl OpLog<'_> {
             bail!("nothing to redo");
         };
         let loss = if force { Loss::Allow } else { Loss::Refuse };
-        let how = How { force, dry_run: false, loss, from_now: false };
+        let nearest = nearest_snapshot(&ops, &target, false);
+        let how = How { force, dry_run: false, loss, from_now: false, nearest };
         let linked = target.linked.iter().map(|c| (c.before.as_ref(), c.after.as_ref()));
         let report = self.apply(&target.before, &target.after, linked, &tx, how)?;
         tx.set_target(&target.id);
@@ -543,7 +643,7 @@ impl OpLog<'_> {
             (desired.skipped, desired.excluded) = Default::default();
         }
         let current = tx.before.view.clone();
-        let how = How { force: true, dry_run: false, loss: Loss::Refuse, from_now: true };
+        let how = How { force: true, dry_run: false, loss: Loss::Refuse, from_now: true, nearest: None };
         let report = apply_views(self.repo, &current, &desired, &tx, how)?;
         let label = if before { "before" } else { "after" };
         let op = tx.commit(&format!("restore to {label} {}: {}", target.short_id(), target.summary))?;
@@ -551,15 +651,14 @@ impl OpLog<'_> {
     }
 
     /// Restore worktree files from a checkpoint (all files, or those under `paths`).
-    /// The index and HEAD are not touched. Returns the files that were changed, and those that the checkpoint lacks
-    /// because they were excluded or too large.
+    /// The index and HEAD are not touched.
     pub fn restore_checkpoint(
         &self,
         id: &str,
         paths: &Pathspec,
         before: bool,
         command: &str,
-    ) -> Result<(Operation, Operation, Vec<String>, Vec<String>)> {
+    ) -> Result<(Operation, Operation, RestoredFiles)> {
         let target = self.find(id)?;
         let view = if before || target.after.worktree.is_none() { &target.before } else { &target.after };
         let Some(tree) = &view.worktree else {
@@ -610,6 +709,17 @@ impl OpLog<'_> {
                 want.remove(path);
             }
         }
+        let mut deletions = cur.keys().filter(|p| !want.contains_key(*p)).map(|p| (p.clone(), None)).collect();
+        let kept = keep_what_was_there(repo, Some(view), &mut deletions)?;
+        cur.retain(|path, _| !kept.contains(path));
+        let writes: Vec<_> = flat::diff(&cur, &want).into_iter().map(|c| (c.path, c.new)).collect();
+        if let Some(file) = files_above(repo, &writes)?.into_values().find(|file| kept.contains(file)) {
+            bail!(
+                "{file} is in the way of a directory in checkpoint {}, and may have been there then, too\n  \
+                 hint: move it away; nothing was changed",
+                target.short_id()
+            );
+        }
         let changes = flat::diff(&cur, &want);
         let written = changes.iter().filter(|c| c.new.is_some()).map(|c| &c.path);
         repo.keep_left_out(paths, written, &FlatTree::new())?;
@@ -617,7 +727,12 @@ impl OpLog<'_> {
         let attributes = attributes_then(repo, &wanted, &flat_of(repo, &view.index_tree)?, &current)?;
         repo.apply_worktree(&cur, &want, &attributes)?;
         let op = tx.commit(&format!("restore {} file(s) from checkpoint {}", changed.len(), target.short_id()))?;
-        Ok((target, op, changed, not_saved.iter().map(|p| p.to_string()).collect()))
+        let names = |paths: Vec<BString>| paths.iter().map(|p| p.to_string()).collect();
+        Ok((
+            target,
+            op,
+            RestoredFiles { changed, not_saved: names(not_saved.into_iter().collect()), kept: names(kept) },
+        ))
     }
 
     /// Abort an in-progress merge by undoing the operation that started it.
@@ -640,7 +755,7 @@ impl OpLog<'_> {
         match started {
             Some(op) => {
                 let mut tx = self.begin("merge-abort", command, true)?;
-                let how = How { force: true, dry_run: false, loss: Loss::Tracked, from_now: false };
+                let how = How { force: true, dry_run: false, loss: Loss::Tracked, from_now: false, nearest: None };
                 apply_views(repo, &op.after, &op.before, &tx, how)?;
                 tx.set_target(&op.id);
                 tx.commit(&format!("abort merge started by {}", op.short_id()))

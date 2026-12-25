@@ -428,6 +428,7 @@ impl Kept {
             ("index", EntryKind::Tree, Some(view.index_tree.clone())),
             ("index-raw", EntryKind::Blob, view.index_blob.clone()),
             ("index-flags", EntryKind::Blob, flags_blob(view)),
+            ("ignored", EntryKind::Blob, view.ignored.clone().filter(|hex| !hex.is_empty())),
             ("in-progress", EntryKind::Tree, view.in_progress.clone().filter(|hex| !hex.is_empty())),
         ] {
             if let Some(hex) = hex {
@@ -606,6 +607,7 @@ impl Transaction<'_, '_> {
             v.worktree = self.before.view.worktree.clone();
             v.skipped = self.before.view.skipped.clone();
             v.excluded = self.before.view.excluded.clone();
+            v.ignored = self.before.view.ignored.clone();
             v
         };
         self.record(summary, after)

@@ -167,6 +167,9 @@ Before a command changes files, Veyra takes a checkpoint of the tracked and untr
 `undo` and `redo` check files that aren't in checkpoints, too, and refuse if you changed them since; `--force` saves them
 first if possible. What `undo` can't restore, it leaves as it is and names.
 
+`undo`, `redo`, `op restore` and `checkpoint restore` delete a file only if the operation log proves that it wasn't there at
+that time. Others stay, also if they were ignored then and aren't now, or were staged since, and are named.
+
 Contents are saved the way Git stores files, and written the way Git checks them out. So with `core.autocrlf=true`, an
 untracked or ignored file that had LF line endings comes back with CRLF, as with `git stash -u`.
 

@@ -10878,3 +10878,206 @@ fn older_records_of_what_stopped_can_be_undone() {
         assert_eq!(env.operations().iter().filter(|kind| *kind == "external").count(), 0, "{command}");
     }
 }
+
+/// Files that nobody asked Veyra to touch: ignored, or not tracked. They must survive whatever is undone.
+const BYSTANDERS: [&str; 5] = ["nm/x/f", "nm/top", "ignored", "d/e/v.vec", "untracked"];
+
+const IGNORE_RULES: &str = "ignored\nnm/\n*.vec\n";
+
+/// The bystanders are ignored (except the last one) by rules in the place `source`, and there is a journal.
+fn bystanders_env(source: &str) -> Env {
+    let env = Env::new();
+    env.steps(&["config gc.auto 0", "config maintenance.auto false", "t=t", "add t", "commit -qm base"]);
+    env.set_ignore_rules(source, IGNORE_RULES);
+    if source == ".gitignore" {
+        env.steps(&["add .gitignore", "commit -qm rules"]);
+    }
+    for file in BYSTANDERS {
+        let path = env.repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{file}\n")).unwrap();
+    }
+    env.steps(&["t=two"]);
+    env.ok(&["commit", "-am", "two"]);
+    env
+}
+
+impl Env {
+    fn set_ignore_rules(&self, source: &str, rules: &str) {
+        let file = match source {
+            ".gitignore" => self.repo.join(".gitignore"),
+            "info/exclude" => self.repo.join(".git/info/exclude"),
+            _ => {
+                // (Another file each time, so that the configuration changes.)
+                let file = self.home.join(format!("rules-{}", rules.len()));
+                self.git(&["config", "core.excludesFile", &file.to_str().unwrap().replace('\\', "/")]);
+                file
+            }
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, rules).unwrap();
+    }
+
+    fn assert_bystanders(&self, when: &str) {
+        for file in BYSTANDERS {
+            let content =
+                std::fs::read_to_string(self.repo.join(file)).unwrap_or_else(|err| panic!("{when}: {file} {err}"));
+            assert_eq!(content, format!("{file}\n"), "{when}");
+        }
+    }
+
+    /// Undo everything, redo everything, and undo it all again.
+    fn undo_and_redo_all(&self, when: &str) {
+        for round in ["undo", "redo", "undo"] {
+            for n in 1.. {
+                let done = self.veyra(&[round]).output().unwrap();
+                // (Between a `stash` and its `pop`, they were gone.)
+                if !done.status.success() || !when.contains("v stash") {
+                    self.assert_bystanders(&format!("{when}, {round} {n}"));
+                }
+                if !done.status.success() {
+                    let said = String::from_utf8_lossy(&done.stderr).into_owned();
+                    assert!(n > 1 && said.contains(&format!("nothing to {round}")), "{when}, {round} {n}: {said}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// `undo`, `redo`, `op restore` and `checkpoint restore` don't delete a file because it isn't ignored any more, or because
+/// it is staged now, wherever the rules are and whoever changed them.
+#[test]
+fn undo_never_deletes_what_was_there_before() {
+    require_git!();
+    // `~` changes the rules, `v` is for Veyra.
+    let cases: [&[&str]; 9] = [
+        &["~", "add .", "switch -qc work"],
+        &["~", "add .", "switch -qc work", "commit -qm all", "v branch later"],
+        &["~", "switch -qc work", "add .", "v commit -m all"],
+        &["~", "v add .", "switch -qc work", "v commit -m all"],
+        &["~", "v switch -c work", "add .", "commit -qm all", "switch -q main"],
+        &["~", "add .", "switch -q --detach", "rm -rq --cached .", "add t"],
+        &["add -f .", "switch -qc work", "rm -rq --cached nm", "switch -qc more", "~"],
+        &["v checkpoint", "~", "v checkpoint", "add nm", "switch -qc work", "v checkpoint"],
+        &["~", "add .", "v stash", "v stash pop", "switch -qc work"],
+    ];
+    std::thread::scope(|scope| {
+        for source in [".gitignore", "info/exclude", "core.excludesFile"] {
+            scope.spawn(move || {
+                let template = bystanders_env(source);
+                let first = template.newest_operation();
+                for case in cases {
+                    let env = template.copy();
+                    for step in case {
+                        match *step {
+                            "~" => env.set_ignore_rules(source, "only\n"),
+                            _ => env.go(&[step]),
+                        }
+                    }
+                    let when = format!("{source} {case:?}");
+                    // (A stash, or a commit without them, is meant to take away what is tracked.)
+                    env.ok(&["op", "log"]);
+                    let there = BYSTANDERS.iter().all(|file| env.repo.join(file).exists());
+                    if !there {
+                        assert!(case.contains(&"switch -q main"), "{when}");
+                        continue;
+                    }
+                    let copy = env.copy();
+                    env.undo_and_redo_all(&when);
+                    for args in [["checkpoint", "restore", &first], ["op", "restore", &first]] {
+                        let env = copy.copy();
+                        env.ok(&args);
+                        env.assert_bystanders(&format!("{when}, {args:?}"));
+                        env.ok(&["undo"]);
+                        env.assert_bystanders(&format!("{when}, {args:?}, undo"));
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// What is known not to have been there goes away again, as before. What may have been stays, and `undo` says so.
+#[test]
+fn undo_of_a_switch_by_git_removes_only_what_it_added() {
+    require_git!();
+    let env = bystanders_env(".gitignore");
+    env.steps(&["switch -qc other", "new=other", "add new", "nm/theirs=other", "add -f nm/theirs", "commit -qm o"]);
+    env.steps(&["switch -q main"]);
+    env.ok(&["branch", "later"]);
+    assert!(!env.repo.join("new").exists());
+    env.git(&["switch", "-q", "other"]);
+    let out = env.veyra(&["undo"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    assert!(!env.repo.join("new").exists(), "this can't have been there");
+    // `nm` was ignored, so nobody knows what was in it.
+    assert!(env.repo.join("nm/theirs").exists());
+    assert!(said.contains("may have been there") && said.contains("nm/theirs") && !said.contains("nm/top"), "{said}");
+    env.assert_bystanders("undo");
+    env.ok(&["redo"]);
+    assert!(env.repo.join("new").exists());
+    env.assert_bystanders("redo");
+    let json: serde_json::Value = serde_json::from_str(&env.ok(&["undo", "--json"])).unwrap();
+    assert_eq!(json["kept"], serde_json::json!(["nm/theirs"]), "{json}");
+}
+
+/// A file that the user made since the last Veyra command isn't one that Git checked out.
+#[test]
+fn undo_keeps_a_new_file_that_was_staged_or_committed_with_git() {
+    require_git!();
+    let template = bystanders_env(".gitignore");
+    for case in [
+        &["switch -qc work", "add new"][..],
+        &["add new", "switch -qc work", "commit -qm new"],
+        &["switch -qc work", "add new", "commit -qm new", "switch -q --detach"],
+    ] {
+        let env = template.copy();
+        env.steps(&["new=made by hand"]);
+        env.steps(case);
+        let out = env.veyra(&["undo"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success() && said.contains("may have been there") && said.contains("new"),
+            "{case:?}: {said}"
+        );
+        assert_eq!(env.git(&["branch", "--show-current"]).trim(), "main", "{case:?}");
+        assert_eq!(std::fs::read_to_string(env.repo.join("new")).unwrap(), "made by hand\n", "{case:?}");
+        env.undo_and_redo_all(&format!("{case:?}"));
+        assert!(env.repo.join("new").exists(), "{case:?}");
+    }
+}
+
+/// Earlier versions didn't record what was ignored, so with their records nothing is certain.
+#[test]
+fn with_older_records_undo_keeps_what_may_have_been_there() {
+    require_git!();
+    for (steps, undo) in [
+        (&["add .", "switch -qc work"][..], &["undo"][..]),
+        (&["v checkpoint"], &["checkpoint", "restore"]),
+        (&["v checkpoint"], &["op", "restore"]),
+    ] {
+        let env = bystanders_env(".gitignore");
+        let first = env.newest_operation();
+        env.set_ignore_rules(".gitignore", "only\n");
+        env.go(steps);
+        env.ok(&["checkpoint"]);
+        let journal = env.repo.join(".git/veyra/oplog.jsonl");
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let mut older = String::new();
+        for line in text.lines() {
+            let mut op: serde_json::Value = serde_json::from_str(line).unwrap();
+            for view in ["before", "after"] {
+                op[view].as_object_mut().unwrap().remove("ignored");
+            }
+            older.push_str(&format!("{op}\n"));
+        }
+        std::fs::write(&journal, older).unwrap();
+        let args = if undo == ["undo"] { undo.to_vec() } else { [undo, &[first.as_str()]].concat() };
+        let out = env.veyra(&args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success() && said.contains("may have been there"), "{args:?}: {said}");
+        env.assert_bystanders(&format!("{args:?}"));
+    }
+}

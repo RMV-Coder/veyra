@@ -67,6 +67,11 @@ pub struct View {
     /// Veyra 1.3.35, like the next one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<String>,
+    /// Id of a blob with the files and directories (with a slash) that were there, but that the snapshot lacks because
+    /// they are ignored, or repositories of their own. Each ends with a NUL. Empty if there are none, and absent from
+    /// records made before Veyra 1.3.37.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<String>,
     /// Files that the operation overwrote or deleted without saving them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<String>,
@@ -179,9 +184,19 @@ impl View {
         self.skipped.iter().chain(&self.excluded).chain(&self.lost).map(|p| p.as_str().into()).collect()
     }
 
+    /// The files and directories that the snapshot lacks because they are ignored, if that is known.
+    pub(crate) fn ignored_names(&self, repo: &Repo) -> Result<Option<Vec<BString>>> {
+        match self.ignored.as_deref() {
+            None => Ok(None),
+            Some("") => Ok(Some(Vec::new())),
+            Some(hex) => Ok(Some(decode_names(&repo.read_blob(parse_id(hex)?)?))),
+        }
+    }
+
     /// Forget the snapshot of the worktree.
     pub(crate) fn without_worktree(mut self) -> View {
         self.worktree = None;
+        self.ignored = None;
         self.skipped.clear();
         self.excluded.clear();
         self.lost.clear();
@@ -223,6 +238,14 @@ pub struct Captured {
 }
 
 /// Capture the repository's current state. With `snapshot`, the worktree is snapshotted too.
+fn encode_names(names: &[BString]) -> Vec<u8> {
+    names.iter().flat_map(|name| name.iter().copied().chain([0])).collect()
+}
+
+fn decode_names(bytes: &[u8]) -> Vec<BString> {
+    bytes.split(|b| *b == 0).filter(|name| !name.is_empty()).map(BString::from).collect()
+}
+
 pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captured> {
     let head = match repo.head_state()? {
         HeadState::Branch { name, .. } => HeadView::Symbolic(name.to_str_lossy().into_owned()),
@@ -244,11 +267,13 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     let in_progress = if progress.is_empty() { String::new() } else { repo.write_flat(&progress)?.to_string() };
 
     let names = |paths: &[BString]| paths.iter().map(|p| p.to_str_lossy().into_owned()).collect();
-    let (worktree, worktree_flat, skipped, excluded, changes, marked) = match snapshot {
+    let (worktree, ignored, worktree_flat, skipped, excluded, changes, marked) = match snapshot {
         Some(opts) if repo.git().workdir().is_some() => {
             let snap = repo.snapshot(opts)?;
+            let ignored = encode_names(&snap.ignored);
             (
                 Some(snap.tree.to_string()),
+                Some(if ignored.is_empty() { String::new() } else { repo.write_blob(&ignored)?.to_string() }),
                 Some(Arc::new(snap.flat)),
                 snap.skipped,
                 snap.excluded,
@@ -256,7 +281,7 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
                 snap.marked,
             )
         }
-        _ => (None, None, Vec::new(), Vec::new(), 0, MarkedChanges::new()),
+        _ => (None, None, None, Vec::new(), Vec::new(), 0, MarkedChanges::new()),
     };
     Ok(Captured {
         view: View {
@@ -272,6 +297,7 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
             worktree,
             skipped: names(&skipped),
             excluded: names(&excluded),
+            ignored,
             lost: Vec::new(),
         },
         worktree_flat,

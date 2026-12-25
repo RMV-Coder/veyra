@@ -32,6 +32,8 @@ pub struct WorktreeChanges {
     pub untracked: Vec<BString>,
     /// Paths with unresolved merge conflicts in the index.
     pub conflicted: Vec<BString>,
+    /// What else is there: ignored files and directories, and other repositories. Directories end with a slash.
+    pub ignored: Vec<BString>,
 }
 
 impl WorktreeChanges {
@@ -77,6 +79,8 @@ pub struct Snapshot {
     pub skipped: Vec<BString>,
     /// Those that were left out because they match [`SnapshotOptions::exclude`].
     pub excluded: Vec<BString>,
+    /// See [`WorktreeChanges::ignored`].
+    pub ignored: Vec<BString>,
     /// Number of paths that differ from the index, not counting `marked`.
     pub changed_vs_index: usize,
     /// The files that differ from the index without the status showing it.
@@ -949,6 +953,8 @@ impl Repo {
             .git
             .status(gix::progress::Discard)?
             .untracked_files(gix::status::UntrackedFiles::Files)
+            // (Without looking into the directories that are ignored.)
+            .dirwalk_options(|options| options.emit_ignored(Some(gix::dir::walk::EmissionMode::Matching)))
             .index_worktree_rewrites(None)
             .index_worktree_submodules(gix::status::Submodule::Given {
                 ignore: gix::submodule::config::Ignore::All,
@@ -973,7 +979,15 @@ impl Repo {
                     EntryStatus::NeedsUpdate(stat) => refreshed.push((entry_index, stat)),
                 },
                 Item::DirectoryContents { entry, .. } => {
-                    if entry.status == gix::dir::entry::Status::Untracked
+                    use gix::dir::entry::Kind;
+                    let is_directory = matches!(entry.disk_kind, Some(Kind::Directory | Kind::Repository));
+                    if matches!(entry.status, gix::dir::entry::Status::Ignored(_)) || is_directory {
+                        let mut path = entry.rela_path;
+                        if is_directory && !path.ends_with(b"/") {
+                            path.push(b'/');
+                        }
+                        out.ignored.push(path);
+                    } else if entry.status == gix::dir::entry::Status::Untracked
                         && matches!(entry.disk_kind, Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink))
                     {
                         if entry.disk_kind == Some(gix::dir::entry::Kind::Symlink) {
@@ -1020,6 +1034,7 @@ impl Repo {
         out.deleted.sort();
         out.deleted.dedup();
         out.untracked.sort();
+        out.ignored.sort();
         Ok(out)
     }
 
@@ -1220,7 +1235,7 @@ impl Repo {
             batch.finish()?;
         }
         let tree = ObjectId::null(self.object_hash());
-        Ok(Snapshot { tree, flat, skipped, excluded, changed_vs_index: changed, marked })
+        Ok(Snapshot { tree, flat, skipped, excluded, ignored: changes.ignored, changed_vs_index: changed, marked })
     }
 
     /// What `commit -a` would record, without touching the index: the index's entries with every

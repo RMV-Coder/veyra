@@ -5,6 +5,15 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
 ## 1.3.37
 
+- **Fixed: `undo` could delete ignored and untracked files (data loss).** This is in 1.3.36 and earlier. If ignored or
+  untracked files were staged with plain Git (after a change to `.gitignore`, for example) and a branch was then switched
+  or created with plain Git, `undo` of that deleted these files from the disk. `checkpoint restore` and `op restore` deleted
+  files that were ignored when the checkpoint was taken, and aren't any more. The same happened with rules in
+  `.git/info/exclude` and `core.excludesFile`. Now `undo`, `redo` and both `restore` commands only delete a file if the
+  operation log proves that it wasn't there, and otherwise keep it and name it. For that, checkpoints now also list the
+  ignored files and directories. Records from earlier versions don't, so with those, more files are kept.
+  If this happened to you: `veyra redo`, or `veyra undo` after a `restore`, brings the files back, as the state before was
+  checkpointed.
 - **Fixed: `undo` and `redo` didn't restore what was in progress.** After `undo` of a rebase that had stopped, the branch
   and files were as before, but the rebase was still in progress for Git and Veyra. After `undo` of `rebase --continue`,
   `--skip` or `--abort`, the rebase could not be continued properly. And `redo` of a stopped `merge --no-ff` forgot the
