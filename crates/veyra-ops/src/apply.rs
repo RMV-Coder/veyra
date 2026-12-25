@@ -527,12 +527,21 @@ pub fn targets<'a>(repo: &Repo, ops: &'a [Operation]) -> (Option<&'a Operation>,
 }
 
 /// The commands after `target` that changed something that isn't in the log, such as the configuration. If `undo` undoes
-/// what is before them, the user should know. (But only once: those before another `undo` were named by that.)
+/// what is before them, the user should know. (But only once: an earlier `undo` that passed over them named them.)
 pub fn passed_over<'a>(repo: &Repo, ops: &'a [Operation], target: &str) -> Vec<&'a Operation> {
-    let newer = ops.iter().rev().take_while(|op| op.id != target && !matches!(op.kind.as_str(), "undo" | "redo"));
     let is_elsewhere =
         |op: &Operation| matches!(op.kind.as_str(), "config" | "remote" | "rerere" | "submodule" | "worktree");
-    newer.filter(|op| is_elsewhere(op) && op.is_noop(repo)).collect()
+    let position = |id: &str| ops.iter().position(|op| op.id == id);
+    let undone: Vec<(usize, usize)> = (ops.iter().enumerate())
+        .filter(|(_, op)| op.kind == "undo")
+        .filter_map(|(at, op)| Some((at, position(op.target.as_deref()?)?)))
+        .collect();
+    let newer = ops.iter().enumerate().skip(position(target).map_or(ops.len(), |at| at + 1));
+    newer
+        .filter(|(at, op)| is_elsewhere(op) && !undone.iter().any(|(undo, target)| target < at && at < undo))
+        .filter(|(_, op)| op.is_noop(repo))
+        .map(|(_, op)| op)
+        .collect()
 }
 
 /// The snapshot from just before or after `target`: an external operation has none, but those next to it do.

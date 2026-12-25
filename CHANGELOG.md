@@ -11,7 +11,9 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   files that were ignored when the checkpoint was taken, and aren't any more. The same happened with rules in
   `.git/info/exclude` and `core.excludesFile`. Now `undo`, `redo` and both `restore` commands only delete a file if the
   operation log proves that it wasn't there, and otherwise keep it and name it. For that, checkpoints now also list the
-  ignored files and directories. Records from earlier versions don't, so with those, more files are kept.
+  ignored files and directories. Records from earlier versions don't, so with those, more files are kept. Files that you
+  made yourself and then staged with Git stay, too, and `undo` and `redo` don't change files that Git had left alone, as
+  `git reset` does.
   If this happened to you: `veyra redo`, or `veyra undo` after a `restore`, brings the files back, as the state before was
   checkpointed.
 - **Fixed: `undo` and `redo` didn't restore what was in progress.** After `undo` of a rebase that had stopped, the branch

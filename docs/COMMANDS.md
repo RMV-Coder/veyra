@@ -182,7 +182,8 @@ else is in progress by then, they refuse. With `--force`, they replace it, which
 * files that match `veyra.checkpointExclude` or are over 512 MiB;
 * directories with only ignored files (`node_modules`, `target`), if there are more than 5000 files in them, or more than
   10 times `veyra.checkpointMaxFileSize` (200 MiB). The small ones are saved first;
-* repositories in it, such as submodules and clones, and empty directories.
+* repositories in it, such as submodules and clones, empty directories, and with `core.symlinks` off, links and
+  junctions. (What they point to is never touched. With it on, a junction comes back as a symbolic link.)
 
 It names these before it deletes them. `undo` refuses if there is something at that place now, or if the branch is gone,
 has moved or is checked out elsewhere. `undo` of `worktree add` removes the worktree, unless something changed in it.

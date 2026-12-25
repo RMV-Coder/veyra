@@ -10768,6 +10768,7 @@ fn undo_of_worktree_add_removes_it_again() {
     env.ok(&["worktree", "add", dir.to_str().unwrap(), "-b", "w"]);
     let status = || git_in(&env, &dir, &["status", "--branch", "--porcelain=v2"]);
     let added = status();
+    let addition = env.newest_operation();
     for _ in 0..2 {
         env.ok(&["undo"]);
         assert!(!dir.exists() && !env.repo.join(".git/worktrees/wt").exists());
@@ -10777,7 +10778,6 @@ fn undo_of_worktree_add_removes_it_again() {
         assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "base\n");
     }
     // (Even an ignored file is something. What Git does there may be the newest operation, so say which one is meant.)
-    let addition = env.newest_operation();
     let undo = ["undo", "--op", addition.as_str()];
     for file in ["new", "new.log", "a"] {
         let old = std::fs::read(dir.join(file)).ok();
@@ -11071,25 +11071,35 @@ fn undo_and_redo_leave_files_alone_that_git_left_alone() {
     }
 }
 
-/// Removing a worktree doesn't go through a junction in it, and says that `undo` can't bring it back.
+/// Neither removing a worktree with a junction in it, nor `undo` and `redo` of that, touch what the junction points to.
+/// `undo` brings it back as a symbolic link. If the repository has none, removing the worktree says that it can't.
 #[cfg(windows)]
 #[test]
 fn worktree_remove_leaves_what_a_junction_points_to() {
     require_git!();
-    let linked = Linked::new();
-    let target = linked.env.home.join("target");
-    std::fs::create_dir_all(target.join("d")).unwrap();
-    std::fs::write(target.join("d/f"), "precious\n").unwrap();
-    let link = linked.dir.join("link");
-    let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
-    assert!(made.status.success() && link.join("d/f").exists());
-    let said = linked.remove(&["--force"]);
-    assert!(said.contains("without these") && said.contains("link"), "{said}");
-    assert!(!linked.dir.exists());
-    for command in ["undo", "redo", "undo"] {
-        linked.env.ok(&[command]);
-        assert!(link.symlink_metadata().is_err(), "{command}");
-        assert_eq!(std::fs::read_to_string(target.join("d/f")).unwrap(), "precious\n", "{command}");
+    for has_links in [true, false] {
+        let linked = Linked::new();
+        linked.env.git(&["config", "core.symlinks", &has_links.to_string()]);
+        let target = linked.env.home.join("target");
+        std::fs::create_dir_all(target.join("d")).unwrap();
+        std::fs::write(target.join("d/f"), "precious\n").unwrap();
+        let is_whole = || std::fs::read_to_string(target.join("d/f")).is_ok_and(|text| text == "precious\n");
+        // (Can this user make symbolic links at all?)
+        let probe = std::os::windows::fs::symlink_dir(&target, linked.env.home.join("probe"));
+        if has_links && probe.is_err() {
+            continue;
+        }
+        let link = linked.dir.join("link");
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(made.status.success() && link.join("d/f").exists());
+        let said = linked.remove(&["--force"]);
+        assert_eq!(said.contains("without these") && said.contains("link"), !has_links, "{said}");
+        assert!(!linked.dir.exists() && is_whole());
+        for command in ["undo", "redo", "undo"] {
+            linked.env.ok(&[command]);
+            assert!(is_whole(), "{command}");
+            assert_eq!(link.join("d/f").exists(), has_links && command == "undo", "{command}");
+        }
     }
 }
 
