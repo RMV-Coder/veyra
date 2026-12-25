@@ -47,7 +47,8 @@ impl PickKind {
         }
     }
 
-    fn state_file(self) -> &'static str {
+    /// The file that names the commit while this is in progress.
+    pub fn state_file(self) -> &'static str {
         match self {
             PickKind::CherryPick => "CHERRY_PICK_HEAD",
             PickKind::Revert => "REVERT_HEAD",

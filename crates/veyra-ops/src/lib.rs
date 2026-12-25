@@ -7,10 +7,12 @@
 
 mod apply;
 mod complete;
+mod linked;
 mod log;
 mod view;
 
-pub use apply::{ApplyConflict, ApplyReport, targets};
+pub use apply::{ApplyConflict, ApplyReport, ProgressChange, passed_over, targets};
+pub use linked::{LinkedChange, LinkedDirectory, LinkedWorktree};
 pub use log::{KEEP_REF, OpLog, Operation, Settings, Transaction, new_op_id, parse_log};
 pub use view::{Captured, HeadView, View, capture, parse_id};
 

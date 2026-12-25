@@ -170,6 +170,23 @@ first if possible. What `undo` can't restore, it leaves as it is and names.
 Contents are saved the way Git stores files, and written the way Git checks them out. So with `core.autocrlf=true`, an
 untracked or ignored file that had LF line endings comes back with CRLF, as with `git stash -u`.
 
+They also restore what was in progress: a merge, rebase, cherry-pick, revert, `am` or bisection that had stopped can be
+continued or aborted again, with Veyra or Git, and what a command started is no longer in progress after `undo`. If something
+else is in progress by then, they refuse. With `--force`, they replace it, which can be undone, too.
+
+`worktree remove` deletes a whole directory, as Git does. `undo` brings it back, with the ignored files in it, but not:
+
+* files that match `veyra.checkpointExclude` or are over 512 MiB;
+* directories with only ignored files (`node_modules`, `target`), if there are more than 5000 files in them, or more than
+  10 times `veyra.checkpointMaxFileSize` (200 MiB). The small ones are saved first;
+* repositories in it, such as submodules and clones, and empty directories.
+
+It names these before it deletes them. `undo` refuses if there is something at that place now, or if the branch is gone,
+has moved or is checked out elsewhere. `undo` of `worktree add` removes the worktree, unless something changed in it.
+
+`undo` can't take back what isn't in the operation log: configuration (`config`, `remote`, `submodule init`, upstream
+branches), recorded resolutions, and what `push` did to a remote. It says so when it passes over such a command.
+
 `mv` of a directory also moves the ignored files in it, and doesn't save them. `undo` moves the tracked files back and leaves
 the ignored ones where they are.
 
@@ -197,7 +214,7 @@ git gc --prune=now
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git worktree add/list/remove/prune` | `veyra worktree add <path> [branch] [-b new] [-d \| --detach]` / `list` / `remove [--force]` / `prune` | ✅ | Via gitoxide. Each linked worktree has its **own** operation log and keep ref, so `veyra undo` there only touches that worktree. |
+| `git worktree add/list/remove/prune` | `veyra worktree add <path> [branch] [-b new] [-d \| --detach]` / `list` / `remove [--force]` / `prune` | ✅ | Via gitoxide. Each linked worktree has its **own** operation log and keep ref, so `veyra undo` there only touches that worktree. `add`, `remove` and `prune` are recorded where they run, and can be undone there (see [What undo can restore](#what-undo-can-restore)). |
 | `git submodule status/init/update/add/foreach` | `veyra submodule [status]` / `init` / `update [--init] [--recursive]` / `add <url> [path]` / `foreach <cmd>` | ✅ | Submodules are cloned into their path (Git's embedded layout). Relative URLs resolve against `origin`. |
 
 ## Remotes

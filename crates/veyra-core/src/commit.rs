@@ -266,6 +266,16 @@ impl Repo {
             (false, Some(_)) => format!("commit: {summary}"),
         };
         self.update_head_target(id, head_commit, &reflog)?;
+        // Like in Git, that uses up the message prepared by what stopped, such as a rebase, and its conflicts are over.
+        self.rerere_record()?;
+        for file in ["MERGE_MSG", "SQUASH_MSG", "AUTO_MERGE"] {
+            match std::fs::remove_file(self.git_dir().join(file)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(err).with_context(|| format!("could not remove {file}"));
+                }
+                _ => {}
+            }
+        }
         Ok(id)
     }
 

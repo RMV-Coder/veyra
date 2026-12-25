@@ -2,14 +2,17 @@
 //! `<common-dir>/worktrees/<id>/{HEAD,commondir,gitdir,index}` plus a `.git` file in the
 //! worktree pointing back. Each linked worktree has its own Veyra journal (see `veyra_dir`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
-use gix::bstr::ByteSlice;
+use gix::bstr::{BString, ByteSlice};
 
-use crate::{HeadState, Repo};
+use crate::saving::{MAX_SAVED_FILE, Spellings};
+use crate::worktree::SnapshotOptions;
+use crate::{FlatTree, HeadState, IndexMarks, Repo};
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -35,6 +38,38 @@ pub enum NewWorktreeHead {
     NewBranch { name: String, start: ObjectId },
     /// Detach at a commit.
     Detached(ObjectId),
+}
+
+/// Ignored directories with more files than this aren't saved when a worktree is removed. Neither are they if they
+/// have more than [`MAX_SAVED_SIZE`] times `veyra.checkpointMaxFileSize` bytes, all together.
+const MAX_SAVED_FILES: usize = 5000;
+const MAX_SAVED_SIZE: u64 = 10;
+
+/// Where a linked worktree is.
+#[derive(Debug, Clone)]
+pub struct LinkedPlace {
+    pub path: PathBuf,
+    /// Its name in `.git/worktrees`.
+    pub id: String,
+    /// `.git/worktrees/<id>`.
+    pub git_dir: PathBuf,
+}
+
+/// The files of a worktree that a snapshot of it lacks.
+#[derive(Debug, Default)]
+pub struct NotInSnapshot {
+    /// These can be saved.
+    pub files: Vec<BString>,
+    /// These can't, or are too many. The names of directories end with a slash.
+    pub lost: Vec<BString>,
+}
+
+/// An ignored directory.
+#[derive(Default)]
+struct Directory {
+    files: Vec<BString>,
+    size: u64,
+    lost: Vec<BString>,
 }
 
 fn info_for(repo: &gix::Repository, path: PathBuf, id: Option<String>, locked: bool) -> WorktreeInfo {
@@ -104,9 +139,146 @@ impl Repo {
         Ok(repo.workdir().map(Path::to_path_buf).unwrap_or_else(|| dest.to_owned()))
     }
 
+    /// The repository of the main worktree.
+    pub fn main_repo(&self) -> Result<Repo> {
+        Ok(Repo::from_gix(self.main_gix()?))
+    }
+
+    /// The linked worktree that `target` names: a path, or the end of one if it is unique.
+    pub fn linked_worktree(&self, target: &Path) -> Result<LinkedPlace> {
+        let main = self.main_gix()?;
+        let found = main.prepare_remove_worktree(target).map_err(|e| anyhow!("{e}"))?;
+        let git_dir = found.repository().map_err(|e| anyhow!("{e}"))?.git_dir().to_owned();
+        let id = git_dir.file_name().context("a worktree without a name")?.to_string_lossy().into_owned();
+        Ok(LinkedPlace { path: found.base().to_owned(), id, git_dir })
+    }
+
+    /// The linked worktrees whose directories are gone, and which aren't locked.
+    pub fn prunable_worktrees(&self) -> Result<Vec<LinkedPlace>> {
+        let main = self.main_gix()?;
+        let mut out = Vec::new();
+        for proxy in main.worktrees()?.into_iter().filter(|p| p.is_prunable() && !p.is_locked()) {
+            let id = proxy.id()?.to_str_lossy().into_owned();
+            let path = proxy.base().unwrap_or_default();
+            out.push(LinkedPlace { path, id, git_dir: proxy.git_dir().to_owned() });
+        }
+        Ok(out)
+    }
+
+    /// Save what Git (and Veyra) keep about a linked worktree in `.git/worktrees/<id>`.
+    pub fn save_worktree_notes(&self, git_dir: &Path) -> Result<FlatTree> {
+        self.save_files_below(git_dir)
+    }
+
+    /// Where the notes about the linked worktree `id` are, or would be.
+    pub fn worktree_notes_dir(&self, id: &str) -> PathBuf {
+        self.common_dir().join("worktrees").join(id)
+    }
+
+    /// Make a linked worktree again from its notes. With `files`, also the directory, with the file `.git` that says
+    /// `git_file`, and with these files, which are written with the attributes in `attributes`. There must be nothing at
+    /// either place. If this fails, there is nothing afterwards.
+    pub fn worktree_add_again(
+        &self,
+        path: &Path,
+        id: &str,
+        notes: &FlatTree,
+        directory: Option<(&str, &FlatTree, &FlatTree)>,
+    ) -> Result<()> {
+        let dir = self.worktree_notes_dir(id);
+        if dir.exists() {
+            bail!("{} exists", dir.display());
+        }
+        let result = (|| -> Result<()> {
+            for (name, entry) in notes {
+                let file = dir.join(crate::repo::fs_path(name.as_ref())?);
+                std::fs::create_dir_all(file.parent().context("a file without a directory")?)?;
+                let mut content = self.read_blob(entry.id)?;
+                if name.starts_with(b"logs/") {
+                    content = self.reflog_of_what_is_there(&content);
+                }
+                std::fs::write(&file, content).with_context(|| format!("could not write {}", file.display()))?;
+            }
+            let Some((git_file, files, attributes)) = directory else { return Ok(()) };
+            std::fs::create_dir_all(path).with_context(|| format!("could not create {}", path.display()))?;
+            std::fs::write(path.join(".git"), git_file)?;
+            let linked = Repo::open(path)?;
+            let changes: Vec<_> = files.iter().map(|(p, e)| (p.clone(), Some(*e))).collect();
+            let attributes = crate::worktree::AttributeSource::Target(attributes);
+            let mut stats = linked.write_worktree_with(&changes, attributes, None)?;
+            // The index is the one from then, but the files are new.
+            let staged = linked.flat_index()?;
+            stats.retain(|file, _| files.get(file) == staged.get(file));
+            linked.update_index_entries(&IndexMarks::default(), &stats)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            if directory.is_some() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+        result
+    }
+
+    /// The lines of a reflog about commits that still exist.
+    fn reflog_of_what_is_there(&self, log: &[u8]) -> Vec<u8> {
+        let is_there = |hex: Option<&[u8]>| {
+            hex.and_then(|hex| ObjectId::from_hex(hex).ok()).is_some_and(|id| id.is_null() || self.git.has_object(id))
+        };
+        let mut out = Vec::new();
+        for line in log.lines_with_terminator() {
+            let mut words = line.split(|b| *b == b' ');
+            if is_there(words.next()) && is_there(words.next()) {
+                out.extend_from_slice(line);
+            }
+        }
+        out
+    }
+
+    /// The files in this worktree that aren't in `snapshot`, or that are `unsaved` (not in it as they are). An ignored
+    /// directory counts as lost as a whole if saving it would take too long.
+    pub fn files_not_in(
+        &self,
+        snapshot: &FlatTree,
+        unsaved: &BTreeSet<BString>,
+        options: &SnapshotOptions,
+    ) -> Result<NotInSnapshot> {
+        let walk = Walk {
+            workdir: self.workdir()?.to_owned(),
+            has_links: self.git.filesystem_options()?.symlink,
+            snapshot,
+            names: Spellings::of(self, snapshot)?,
+            unsaved,
+            options,
+        };
+        let mut out = NotInSnapshot::default();
+        let mut directories = Vec::new();
+        walk.known(&BString::default(), &mut out, &mut directories)?;
+        // Small ones first, so that one large directory doesn't keep the others from being saved.
+        directories.sort_by_key(|(_, d): &(BString, Directory)| d.size);
+        let (mut files, mut size) = (MAX_SAVED_FILES, walk.max_size());
+        for (name, directory) in directories {
+            if directory.files.len() > files || directory.size > size {
+                out.lost.push(name);
+                continue;
+            }
+            files -= directory.files.len();
+            size -= directory.size;
+            out.files.extend(directory.files);
+            out.lost.extend(directory.lost);
+        }
+        out.lost.sort();
+        Ok(out)
+    }
+
     /// Remove a linked worktree (refusing if it has changes, unless `force`).
     pub fn worktree_remove(&self, target: &Path, force: bool) -> Result<()> {
         let main = self.main_gix()?;
+        if cfg!(windows)
+            && let Ok(found) = main.prepare_remove_worktree(target)
+        {
+            check_not_in_use(found.base())?;
+        }
         let force =
             if force { gix::worktree::remove::Force::DiscardChanges } else { gix::worktree::remove::Force::Never };
         main.remove_worktree(target, force, gix::progress::Discard)
@@ -114,18 +286,140 @@ impl Repo {
         Ok(())
     }
 
-    /// Remove bookkeeping of worktrees whose directories no longer exist. Returns their ids.
-    pub fn worktree_prune(&self) -> Result<Vec<String>> {
-        let main = self.main_gix()?;
-        let mut pruned = Vec::new();
-        for proxy in main.worktrees()? {
-            if proxy.is_prunable() && !proxy.is_locked() {
-                let id = proxy.id().map(|i| i.to_str_lossy().into_owned()).unwrap_or_default();
-                let dir = proxy.git_dir().to_owned();
-                std::fs::remove_dir_all(&dir).with_context(|| format!("could not remove {}", dir.display()))?;
-                pruned.push(id);
+    /// Remove bookkeeping of worktrees whose directories no longer exist.
+    pub fn worktree_prune(&self, places: &[LinkedPlace]) -> Result<()> {
+        for LinkedPlace { git_dir, .. } in places {
+            std::fs::remove_dir_all(git_dir).with_context(|| format!("could not remove {}", git_dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Windows doesn't delete a directory that a program is working in. Find out before half of the files are gone: such a
+/// directory can't be renamed, either.
+fn check_not_in_use(path: &Path) -> Result<()> {
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let Some(name) = path.file_name() else { return Ok(()) };
+    let other = path.with_file_name(format!(".{}.veyra-removing", name.to_string_lossy()));
+    if other.exists() {
+        return Ok(());
+    }
+    // (Virus scanners and the like only hold files for a moment.)
+    let rename = |from: &Path, to: &Path, attempts: u32| {
+        let mut result = std::fs::rename(from, to);
+        for _ in 1..attempts {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            result = std::fs::rename(from, to);
+        }
+        result
+    };
+    rename(path, &other, 20).map_err(|e| {
+        anyhow!(
+            "{} is in use, so it can't be removed: {e}\n  hint: close the programs and shells that are working in it",
+            path.display()
+        )
+    })?;
+    rename(&other, path, 200).with_context(|| format!("the worktree is now at {}", other.display()))
+}
+
+/// Looks for the files that a snapshot lacks.
+struct Walk<'a> {
+    workdir: PathBuf,
+    has_links: bool,
+    snapshot: &'a FlatTree,
+    names: Spellings<'a>,
+    unsaved: &'a BTreeSet<BString>,
+    options: &'a SnapshotOptions,
+}
+
+impl Walk<'_> {
+    fn max_size(&self) -> u64 {
+        self.options.max_file_size.saturating_mul(MAX_SAVED_SIZE)
+    }
+
+    /// The entries of a directory: paths from the top, and whether they are directories.
+    fn entries(&self, dir: &BString) -> Result<Vec<(BString, std::fs::Metadata)>> {
+        let full = self.workdir.join(crate::repo::fs_path(dir.as_ref())?);
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&full).with_context(|| format!("could not read {}", full.display()))? {
+            let entry = entry?;
+            let mut path = dir.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&gix::path::os_string_into_bstring(entry.file_name())?);
+            if path != ".git" {
+                out.push((path, entry.path().symlink_metadata()?));
             }
         }
-        Ok(pruned)
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
+
+    /// Can the file be saved?
+    fn is_saveable(&self, path: &BString, md: &std::fs::Metadata) -> bool {
+        !self.options.excludes(path.as_ref()) && md.len() <= MAX_SAVED_FILE && (self.has_links || !md.is_symlink())
+    }
+
+    fn is_repository(&self, dir: &BString) -> Result<bool> {
+        Ok(self.workdir.join(crate::repo::fs_path(dir.as_ref())?).join(".git").symlink_metadata().is_ok())
+    }
+
+    /// A directory with files that are in the snapshot, or the top.
+    fn known(&self, dir: &BString, out: &mut NotInSnapshot, directories: &mut Vec<(BString, Directory)>) -> Result<()> {
+        for (path, md) in self.entries(dir)? {
+            if !md.is_dir() {
+                let is_known = self.names.find(&path).is_some_and(|p| !self.unsaved.contains(p));
+                if !is_known {
+                    if self.is_saveable(&path, &md) { out.files.push(path) } else { out.lost.push(path) }
+                }
+                continue;
+            }
+            let below = with_slash(&path);
+            if self.is_repository(&path)? {
+                out.lost.push(below);
+            } else if self.snapshot.range(below.clone()..).next().is_some_and(|(p, _)| p.starts_with(&below)) {
+                self.known(&path, out, directories)?;
+            } else {
+                let mut directory = Directory::default();
+                self.unknown(&path, &mut directory)?;
+                directories.push((below, directory));
+            }
+        }
+        Ok(())
+    }
+
+    /// A directory without such files.
+    fn unknown(&self, dir: &BString, out: &mut Directory) -> Result<()> {
+        for (path, md) in self.entries(dir)? {
+            // (Then it isn't saved, so the rest makes no difference.)
+            if out.files.len() > MAX_SAVED_FILES || out.size > self.max_size() {
+                return Ok(());
+            }
+            if md.is_dir() {
+                if self.is_repository(&path)? {
+                    out.lost.push(with_slash(&path));
+                } else {
+                    self.unknown(&path, out)?;
+                }
+            } else if self.is_saveable(&path, &md) {
+                out.size += md.len();
+                out.files.push(path);
+            } else {
+                out.lost.push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn with_slash(path: &BString) -> BString {
+    let mut path = path.clone();
+    path.push(b'/');
+    path
 }

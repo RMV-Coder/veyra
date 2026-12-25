@@ -200,7 +200,10 @@ pub fn bisect(ctx: &Ctx, command: BisectCommand) -> Result<()> {
     let repo = ctx.repo()?;
     match command {
         BisectCommand::Start { bad, good } => {
-            repo.bisect_start()?;
+            journal(ctx, &repo, "bisect", false, || {
+                repo.bisect_start()?;
+                Ok(((), "bisect start".to_owned()))
+            })?;
             anstream::println!("Bisection started.");
             let mut step = None;
             if let Some(b) = bad {

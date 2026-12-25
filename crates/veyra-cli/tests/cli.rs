@@ -10168,3 +10168,713 @@ fn an_empty_path_is_refused_by_every_command() {
         }
     }
 }
+
+/// What Git and Veyra note about what is in progress, below the Git directory.
+const NOTES: &[&str] = &[
+    "MERGE_HEAD",
+    "MERGE_MODE",
+    "MERGE_MSG",
+    "MERGE_RR",
+    "MERGE_AUTOSTASH",
+    "AUTO_MERGE",
+    "SQUASH_MSG",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+    "ORIG_HEAD",
+    "BISECT_START",
+    "BISECT_TERMS",
+    "BISECT_NAMES",
+    "BISECT_LOG",
+    "BISECT_EXPECTED_REV",
+    "BISECT_ANCESTORS_OK",
+    "sequencer",
+    "rebase-merge",
+    "rebase-apply",
+];
+
+/// `work` (checked out) and `other` start at `base`. Rebasing `work` onto `other` stops at `w1` (in `a`) and at `w3`
+/// (in `b`), but not at `w2`. The commits of `side` are fine on their own, the last two conflict with `work`.
+fn progress_env() -> Env {
+    let env = Env::new();
+    env.steps(&["config gc.auto 0", "config maintenance.auto false", "config rerere.enabled true"]);
+    env.steps(&["a=base", "b=base", "k=base", ".gitignore=ignored", "add .", "commit -qm base", "branch base"]);
+    env.steps(&["switch -qc other", "a=other", "add a", "commit -qm o1", "b=other", "add b", "commit -qm o2"]);
+    env.steps(&["switch -qc side base", "s=side", "add s", "commit -qm s1", "a=side", "add a", "commit -qm s2"]);
+    env.steps(&["b=side", "add b", "commit -qm s3"]);
+    env.steps(&["switch -qc work base", "a=work", "add a", "commit -qm w1", "n=new", "add n", "commit -qm w2"]);
+    env.steps(&["b=work", "add b", "commit -qm w3", "u=untracked"]);
+    awk_editor(&env, "edit-first", r#"NR == 1 { sub(/^pick/, "edit") } { print }"#);
+    env
+}
+
+impl Env {
+    /// All that `undo` and `redo` have to bring back. Without `files`, not what is in the working tree.
+    fn everything(&self, files: bool) -> String {
+        fn read(path: &std::path::Path, name: String, out: &mut String) {
+            if path.is_dir() {
+                let mut names: Vec<_> = std::fs::read_dir(path).unwrap().map(|e| e.unwrap().file_name()).collect();
+                names.sort();
+                out.push_str(&format!("{name}/\n"));
+                for file in names {
+                    read(&path.join(&file), format!("{name}/{}", file.to_string_lossy()), out);
+                }
+            } else if let Ok(content) = std::fs::read(path) {
+                out.push_str(&format!("{name}: {:?}\n", String::from_utf8_lossy(&content)));
+            }
+        }
+        let git = |args: &[&str]| String::from_utf8(git_cmd(self, args).output().unwrap().stdout).unwrap();
+        let mut out = format!(
+            "HEAD {}{}{}{}",
+            std::fs::read_to_string(self.repo.join(".git/HEAD")).unwrap(),
+            git(&["for-each-ref", "--exclude=refs/veyra"]),
+            git(&["ls-files", "-s"]),
+            git(&["stash", "list"]),
+        );
+        for note in NOTES {
+            read(&self.repo.join(".git").join(note), (*note).to_owned(), &mut out);
+        }
+        if files {
+            out.push_str(&format!("{}\n{:?}\n", git_status(self), exact_files(&self.repo)));
+        }
+        out
+    }
+
+    /// Like [`Env::steps`], with `v …` for Veyra, both of which may fail, and with `fix`, which resolves conflicts.
+    fn go(&self, steps: &[&str]) {
+        for step in steps {
+            let (tool, args) = step.split_once(' ').unwrap_or((step, ""));
+            let args: Vec<&str> = args.split(' ').collect();
+            match tool {
+                "v" | "g" => {
+                    let mut cmd = if tool == "v" { self.veyra(&args) } else { git_cmd(self, &args) };
+                    cmd.env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", self.edit_first());
+                    cmd.output().unwrap();
+                }
+                "fix" => {
+                    for file in self.git(&["diff", "--name-only", "--diff-filter=U"]).lines() {
+                        self.write(file, "resolved\n");
+                    }
+                    self.ok(&["add", "-u"]);
+                }
+                _ => self.steps(&[step]),
+            }
+        }
+    }
+
+    /// Its id in the journal.
+    fn newest_operation(&self) -> String {
+        let log: serde_json::Value = serde_json::from_str(&self.ok(&["op", "log", "--json"])).unwrap();
+        log[0]["id"].as_str().unwrap().to_owned()
+    }
+
+    /// A sequence editor that stops at the first commit, for editing it. (Copies of a repository share it.)
+    fn edit_first(&self) -> String {
+        format!("sh {}", self.home.join("edit-first.sh").to_string_lossy().replace('\\', "/"))
+    }
+}
+
+/// Everything that one command changes about what is in progress is taken back by `undo`, and done again by `redo`.
+#[test]
+fn undo_and_redo_restore_what_is_in_progress() {
+    require_git!();
+    let template = progress_env();
+    // What comes before, and the command.
+    let cases: &[(&[&str], &str)] = &[
+        // It stops.
+        (&[], "v rebase other"),
+        // … again, at a later commit.
+        (&["v rebase other", "fix"], "v rebase --continue"),
+        // … and ends.
+        (&["v rebase other", "fix", "v rebase --continue", "fix"], "v rebase --continue"),
+        (&["v rebase other"], "v rebase --skip"),
+        (&["v rebase other", "v rebase --skip"], "v rebase --skip"),
+        (&["v rebase other"], "v rebase --abort"),
+        (&["v rebase other", "fix", "v rebase --continue"], "v rebase --abort"),
+        (&["v rebase other"], "v add a"),
+        (&["v rebase other", "fix"], "v commit -m by-hand"),
+        (&["v rebase other"], "v reset --hard"),
+        (&["g checkout -q --detach"], "v rebase other"),
+        // Git started it.
+        (&["g rebase other", "fix"], "v rebase --continue"),
+        (&["g rebase other"], "v rebase --skip"),
+        (&["g rebase other"], "v rebase --abort"),
+        (&["g rebase --apply other", "fix"], "v commit -m by-hand"),
+        (&["k=edited", "g rebase --autostash other"], "v rebase --abort"),
+        // Interactive.
+        (&[], "v rebase -i base"),
+        (&["v rebase -i base", "a=amended", "v add a"], "v commit --amend -m amended"),
+        (&["v rebase -i base", "a=amended", "v add a"], "v rebase --continue"),
+        (&["v rebase -i base"], "v rebase --abort"),
+        (&["g rebase -i base"], "v rebase --continue"),
+        (&[], "v rebase -i other"),
+        (&["v rebase -i other", "fix"], "v rebase --continue"),
+        // Merges.
+        (&[], "v merge other"),
+        (&[], "v merge --no-ff other"),
+        (&["v merge --no-ff other", "fix"], "v commit -m merged"),
+        (&["v merge --no-ff other", "fix"], "v merge --continue"),
+        (&["v merge --no-ff other"], "v merge --abort"),
+        (&["g merge --no-ff other"], "v merge --abort"),
+        (&["g merge --no-ff other", "fix"], "v commit -m merged"),
+        (&["g merge --no-ff other"], "v reset --hard"),
+        (&["k=edited", "g merge --autostash other", "fix"], "v commit -m merged"),
+        (&["g merge -q --squash side~2"], "v commit -m squashed"),
+        // One commit.
+        (&[], "v cherry-pick other"),
+        (&["v cherry-pick other", "fix"], "v cherry-pick --continue"),
+        (&["v cherry-pick other", "fix"], "v commit -m picked"),
+        (&["v cherry-pick other"], "v cherry-pick --skip"),
+        (&["v cherry-pick other"], "v cherry-pick --abort"),
+        (&["b=later", "add b", "commit -qm w4"], "v revert HEAD~1"),
+        (&["b=later", "add b", "commit -qm w4", "v revert HEAD~1", "fix"], "v revert --continue"),
+        (&["b=later", "add b", "commit -qm w4", "v revert HEAD~1"], "v revert --abort"),
+        // Several.
+        (&["g cherry-pick side~2 side~1 side"], "v cherry-pick --abort"),
+        (&["g cherry-pick side~2 side~1 side"], "v cherry-pick --skip"),
+        (&["g cherry-pick side~2 side~1 side", "fix"], "v commit -m picked"),
+        (&["v cherry-pick side~2 side~1 side"], "v cherry-pick --abort"),
+        (&["v cherry-pick side~2 side~1 side", "fix", "v cherry-pick --continue"], "v cherry-pick --abort"),
+        (&["v cherry-pick side~2 side~1 side", "fix", "v cherry-pick --continue", "fix"], "v cherry-pick --continue"),
+        (&["v cherry-pick side~2 side~1 side", "v cherry-pick --skip"], "v cherry-pick --skip"),
+        // Bisection.
+        (&[], "v bisect start"),
+        (&["v bisect start"], "v bisect bad HEAD"),
+        (&["v bisect start HEAD"], "v bisect good base"),
+        (&["v bisect start HEAD base"], "v bisect skip"),
+        (&["v bisect start HEAD base"], "v bisect reset"),
+        (&["g bisect start HEAD base"], "v bisect good"),
+        (&["g bisect start HEAD base"], "v bisect reset"),
+        // Neither.
+        (&["a=stashed", "g stash -q", "a=other", "add a", "commit -qm x"], "v stash pop"),
+        (&["g bisect start HEAD base", "g checkout -q work"], "v merge other"),
+    ];
+    let failures = std::sync::Mutex::new(Vec::new());
+    let check = |(before, command): &(&[&str], &str)| {
+        let env = template.copy();
+        env.go(before);
+        let start = env.everything(true);
+        let differs = |what: &str, is: &str, was: &str| {
+            let lines = |a: &str, b: &str| {
+                a.lines().filter(|l| !b.lines().any(|o| o == *l)).map(|l| format!("\n    {l}")).collect::<String>()
+            };
+            let text = format!("{before:?}, {command}: {what}\n  is:{}\n  was:{}", lines(is, was), lines(was, is));
+            failures.lock().unwrap().push(text);
+        };
+        let earlier = env.operations().len();
+        env.go(&[command]);
+        let end = env.everything(true);
+        if start == end {
+            return differs("changed nothing", "", "");
+        }
+        // One for every commit. (What Git did before the command is recorded, too.)
+        let log = env.operations();
+        let steps = log[..log.len() - earlier].iter().filter(|kind| *kind != "external").count();
+        for round in 1..3 {
+            (0..steps).for_each(|_| env.go(&["v undo"]));
+            let is = env.everything(true);
+            if is != start {
+                return differs(&format!("undo {round}"), &is, &start);
+            }
+            (0..steps).for_each(|_| env.go(&["v redo"]));
+            let is = env.everything(true);
+            if is != end {
+                return differs(&format!("redo {round}"), &is, &end);
+            }
+        }
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+    };
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(check));
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{} of {}:\n{}", failures.len(), cases.len(), failures.join("\n"));
+}
+
+/// What `undo` and `redo` bring back isn't only the same files: Git and Veyra can go on with it.
+#[test]
+fn what_undo_and_redo_restore_can_be_continued_and_aborted() {
+    require_git!();
+    let template = progress_env();
+    let subjects = |env: &Env| env.git(&["log", "--format=%s", "-6"]).replace('\n', " ");
+    // What comes before, and what is in progress then.
+    let cases: &[(&[&str], &str)] = &[
+        (&["v rebase other", "v undo", "v redo"], "rebase"),
+        (&["v rebase other", "fix", "v rebase --continue", "v undo"], "rebase"),
+        (&["v rebase other", "fix", "v rebase --continue", "v undo", "v redo"], "rebase"),
+        (&["v rebase other", "v rebase --abort", "v undo"], "rebase"),
+        (&["v rebase other", "fix", "v rebase --continue", "fix", "v rebase --continue", "v undo"], "rebase"),
+        (&["v rebase other", "v rebase --skip", "v undo"], "rebase"),
+        (&["g rebase other", "v checkpoint", "g rebase --abort", "v undo"], "rebase"),
+        (&["v merge --no-ff other", "v undo", "v redo"], "merge"),
+        (&["v merge --no-ff other", "v merge --abort", "v undo"], "merge"),
+        (&["v cherry-pick side~2 side~1 side", "v undo", "v redo"], "cherry-pick"),
+        (&["v cherry-pick side~2 side~1 side", "v cherry-pick --abort", "v undo"], "cherry-pick"),
+    ];
+    let check = |(steps, what): &(&[&str], &str)| {
+        for tool in ["v", "g"] {
+            let env = template.copy();
+            env.go(steps);
+            let said = env.git(&["status"]);
+            let phrase = match *what {
+                "rebase" => "You are currently rebasing branch 'work'",
+                "merge" => "All conflicts fixed but you are still merging",
+                _ => "currently cherry-picking",
+            };
+            let phrase = if *what == "merge" && !said.contains(phrase) { "You have unmerged paths" } else { phrase };
+            assert!(said.contains(phrase), "{steps:?}: {said}");
+            for _ in 0..4 {
+                env.go(&["fix", &format!("{tool} {what} --continue")]);
+            }
+            let expected = match *what {
+                "rebase" => "w3 w2 w1 o2 o1 base ",
+                "merge" => "Merge branch 'other' into work",
+                _ => "s3 s2 s1 w3 w2 w1 ",
+            };
+            assert!(subjects(&env).starts_with(expected), "{steps:?} with {tool}: {}", subjects(&env));
+            assert_eq!(git_status(&env), "?? u\n", "{steps:?}");
+            let said = env.git(&["status"]);
+            assert!(!said.contains("currently") && said.contains("On branch work"), "{steps:?} with {tool}: {said}");
+
+            let env = template.copy();
+            let work = env.git(&["rev-parse", "work"]);
+            env.go(steps);
+            env.go(&[&format!("{tool} {what} --abort")]);
+            assert_eq!(env.git(&["rev-parse", "HEAD"]), work, "{steps:?} aborted with {tool}");
+            let said = env.git(&["status"]);
+            assert!(!said.contains("currently") && said.contains("On branch work"), "{steps:?} with {tool}: {said}");
+            assert_eq!(git_status(&env), "?? u\n", "{steps:?} aborted with {tool}");
+        }
+    };
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(check));
+        }
+    });
+}
+
+/// After undoing a rebase that stopped, nothing is in progress.
+#[test]
+fn undo_of_a_stopped_rebase_ends_it() {
+    require_git!();
+    let env = progress_env();
+    let status = env.git(&["status"]);
+    env.veyra(&["rebase", "other"]).assert().failure();
+    let said = env.ok(&["undo"]);
+    assert!(said.contains("state    no longer in progress: a rebase"), "{said}");
+    assert_eq!(env.git(&["status"]), status);
+    assert!(!env.repo.join(".git/rebase-merge").exists());
+    assert!(!git_quiet(&env, &["rebase", "--continue"]).status.success());
+    // Another one can start.
+    let said = env.ok(&["redo"]);
+    assert!(said.contains("state    rebase in progress again"), "{said}");
+    env.ok(&["undo"]);
+    env.veyra(&["rebase", "other"]).assert().failure().stdout(predicate::str::contains("CONFLICT"));
+}
+
+/// Undo doesn't put one thing in progress in the place of another that began since.
+#[test]
+fn undo_refuses_to_end_what_began_since() {
+    require_git!();
+    let env = progress_env();
+    env.go(&["v rebase other", "v rebase --abort"]);
+    let id = env.newest_operation();
+    env.go(&["g bisect start HEAD base", "g checkout -q work", "v checkpoint"]);
+    env.go(&["v cherry-pick other"]);
+    let before = env.everything(true);
+    let said = env.veyra(&["undo", "--op", &id]).assert().failure().get_output().stderr.clone();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    assert!(said.contains("what is in progress (now a cherry-pick and a bisection)"), "{said}");
+    assert_eq!(env.everything(true), before);
+    env.ok(&["undo", "--force", "--op", &id]);
+    assert!(env.git(&["status"]).contains("You are currently rebasing"));
+    assert!(!env.repo.join(".git/CHERRY_PICK_HEAD").exists());
+    // (With everything that --force replaced.)
+    env.ok(&["op", "restore", "--before", &env.newest_operation()]);
+    assert_eq!(env.everything(true), before);
+}
+
+/// A commit made while a rebase is stopped uses up the message that was prepared for it, like Git's.
+#[test]
+fn a_commit_during_a_rebase_leaves_no_message_behind() {
+    require_git!();
+    let template = progress_env();
+    for (start, stop) in [("v", "rebase other"), ("g", "rebase other"), ("v", "rebase -i base")] {
+        let notes = |tool: &str| {
+            let env = template.copy();
+            env.go(&[&format!("{start} {stop}"), "a=resolved", "add a", &format!("{tool} commit -m by-hand")]);
+            let git = env.repo.join(".git");
+            let there: Vec<_> = ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "MERGE_HEAD", "AUTO_MERGE", "MERGE_RR"]
+                .into_iter()
+                .filter(|f| std::fs::read(git.join(f)).is_ok_and(|content| !content.is_empty()))
+                .collect();
+            env.go(&[&format!("{tool} rebase --continue")]);
+            (there, env.git(&["log", "-3", "--format=%s"]), git.join("rebase-merge").exists())
+        };
+        assert_eq!(notes("v"), notes("g"), "{start} {stop}");
+    }
+}
+
+/// A repository with a linked worktree `wt` on branch `w`, which has a commit and ignored files of its own.
+struct Linked {
+    env: Env,
+    dir: PathBuf,
+}
+
+impl Linked {
+    fn new() -> Linked {
+        let env = Env::new();
+        env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+        env.steps(&[".gitignore=*.log\ncache/\ndeps/", "a=base", "add .", "commit -qm base"]);
+        let dir = env.home.join("wt");
+        env.ok(&["worktree", "add", dir.to_str().unwrap(), "-b", "w"]);
+        let linked = Linked { env, dir };
+        linked.write("b", "b\n");
+        linked.git(&["add", "b"]);
+        linked.git(&["commit", "-qm", "w1"]);
+        linked.write("debug.log", "one\r\ntwo\n");
+        linked.write("cache/deep/x", "cached\n");
+        linked
+    }
+
+    fn write(&self, file: &str, content: &str) {
+        let file = self.dir.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        git_in(&self.env, &self.dir, args)
+    }
+
+    fn veyra(&self, args: &[&str]) -> std::process::Output {
+        let mut cmd = Command::cargo_bin("veyra").unwrap();
+        self.env.apply(&mut cmd);
+        cmd.current_dir(&self.dir).args(args).output().unwrap()
+    }
+
+    /// The command `worktree remove`, with what it said.
+    fn remove(&self, args: &[&str]) -> String {
+        let out = self.env.veyra(&["worktree", "remove", self.dir.to_str().unwrap()]).args(args).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        assert!(out.status.success(), "{said}");
+        assert!(!self.dir.exists(), "{said}");
+        said
+    }
+
+    /// Everything in the worktree and about it.
+    fn everything(&self) -> String {
+        let mut files = Vec::new();
+        fn read(dir: &std::path::Path, files: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read(&path, files);
+                } else if path.file_name().unwrap() != ".git" {
+                    let content = std::fs::read(&path).unwrap();
+                    files.push(format!("{}: {:?}", path.display(), String::from_utf8_lossy(&content)));
+                }
+            }
+        }
+        read(&self.dir, &mut files);
+        files.sort();
+        let mut out = files.join("\n");
+        for args in [
+            &["status", "--porcelain=v2", "--branch"][..],
+            &["status"],
+            &["ls-files", "-s"],
+            &["reflog", "--format=%H %gs"],
+            &["worktree", "list", "--porcelain"],
+        ] {
+            out.push_str(&format!("\n{}", self.git(args)));
+        }
+        out + &self.env.git(&["for-each-ref", "--exclude=refs/veyra"])
+    }
+}
+
+/// `undo` after `worktree remove` brings the worktree back, and not an older state of something else.
+#[test]
+fn undo_of_worktree_remove_brings_the_worktree_back() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    assert!(linked.veyra(&["commit", "--allow-empty", "-m", "w2"]).status.success());
+    let before = linked.everything();
+    let said = linked.remove(&[]);
+    assert!(!said.contains("without these"), "{said}");
+    assert_eq!(env.git(&["rev-parse", "--verify", "w"]), env.git(&["rev-parse", "refs/heads/w"]));
+    // Nothing that is needed goes away.
+    env.git(&["gc", "-q", "--prune=now"]);
+
+    for _ in 0..2 {
+        let said = env.ok(&["undo"]);
+        assert!(said.contains("remove worktree") && said.contains("worktree"), "{said}");
+        assert_eq!(linked.everything(), before);
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+        env.ok(&["redo"]);
+        assert!(!linked.dir.exists());
+        assert!(!env.git(&["worktree", "list"]).contains("wt"));
+        assert!(!env.repo.join(".git/worktrees/wt").exists());
+        assert!(env.git(&["branch", "--list", "w"]).contains('w'), "the branch stays");
+    }
+    env.ok(&["undo"]);
+    // It works like before, and knows what was done there.
+    let out = linked.veyra(&["undo"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(linked.git(&["log", "-1", "--format=%s"]).contains("w1"));
+}
+
+/// With `--force`, `worktree remove` also deletes what isn't committed, and `undo` brings that back, too.
+#[test]
+fn undo_of_worktree_remove_restores_what_was_not_committed() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    env.steps(&["b=main", "a=main", "add .", "commit -qm m1"]);
+    // A merge that stopped, with something resolved and more.
+    linked.write("a", "w\n");
+    linked.git(&["commit", "-qam", "w2"]);
+    git_cmd(env, &["-C", linked.dir.to_str().unwrap(), "merge", "--no-ff", "main"]).output().unwrap();
+    linked.write("a", "resolved\n");
+    linked.git(&["add", "a"]);
+    linked.write("staged", "staged\n");
+    linked.git(&["add", "staged"]);
+    linked.write("staged", "and edited\n");
+    linked.write("dir/untracked", "untracked\n");
+    let before = linked.everything();
+    assert!(before.contains("You have unmerged paths"), "{before}");
+    let refused = env.veyra(&["worktree", "remove", linked.dir.to_str().unwrap()]).assert().failure();
+    assert!(String::from_utf8_lossy(&refused.get_output().stderr).contains("--force"));
+    assert_eq!(linked.everything(), before);
+
+    linked.remove(&["--force"]);
+    env.git(&["gc", "-q", "--prune=now"]);
+    env.ok(&["undo"]);
+    assert_eq!(linked.everything(), before);
+    linked.write("b", "resolved\n");
+    linked.git(&["add", "b"]);
+    linked.git(&["-c", "core.editor=true", "merge", "--continue"]);
+    assert_eq!(linked.git(&["log", "-1", "--format=%s"]).trim(), "Merge branch 'main' into w");
+
+    // Git can abort it, too, without looking at the files first.
+    let linked = Linked::new();
+    let env = &linked.env;
+    env.steps(&["b=main", "k=main", "add .", "commit -qm m1"]);
+    git_cmd(env, &["-C", linked.dir.to_str().unwrap(), "merge", "main"]).output().unwrap();
+    linked.remove(&["--force"]);
+    env.ok(&["undo"]);
+    linked.git(&["merge", "--abort"]);
+    assert_eq!(linked.git(&["status", "--porcelain"]), "");
+}
+
+/// Commits that only the HEAD of the removed worktree led to are kept.
+#[test]
+fn undo_of_worktree_remove_restores_a_detached_head() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    linked.git(&["checkout", "-q", "--detach"]);
+    linked.write("b", "detached\n");
+    linked.git(&["commit", "-qam", "nowhere else"]);
+    let head = linked.git(&["rev-parse", "HEAD"]);
+    linked.remove(&[]);
+    env.git(&["reflog", "expire", "--expire=now", "--all"]);
+    env.git(&["gc", "-q", "--prune=now"]);
+    env.ok(&["undo"]);
+    assert_eq!(linked.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(linked.git(&["status", "--porcelain"]), "");
+    env.git(&["fsck", "--strict", "--no-dangling"]);
+}
+
+/// What can't be restored is named before it is deleted.
+#[test]
+fn worktree_remove_names_what_undo_cannot_restore() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    env.steps(&["config veyra.checkpointExclude secret.log", "config veyra.checkpointMaxFileSize 1000"]);
+    linked.write("secret.log", "secret\n");
+    for i in 0..12 {
+        linked.write(&format!("deps/{i}/file"), &"x".repeat(1000));
+    }
+    linked.git(&["init", "-q", "cache/clone"]);
+    let said = linked.remove(&[]);
+    let warned = said.split("Removed worktree").next().unwrap();
+    for lost in ["\n    secret.log", "\n    deps/", "\n    cache/clone/"] {
+        assert!(warned.contains(lost), "{lost}: {said}");
+    }
+    assert!(!warned.contains("debug.log"), "{said}");
+    // (Its content isn't in the repository. `hash-object` without -w only says what the object would be.)
+    env.write("probe", "secret\n");
+    let secret = env.git(&["hash-object", "probe"]);
+    assert!(!git_quiet(env, &["cat-file", "-e", secret.trim()]).status.success());
+    std::fs::remove_file(env.repo.join("probe")).unwrap();
+
+    let out = env.veyra(&["undo"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() && said.contains("secret.log") && said.contains("deps/"), "{said}");
+    assert!(linked.dir.join("debug.log").exists() && linked.dir.join("cache/deep/x").exists());
+    assert!(!linked.dir.join("secret.log").exists() && !linked.dir.join("deps").exists());
+    assert_eq!(linked.git(&["status", "--porcelain"]), "");
+}
+
+/// If the worktree can't be restored as it was, nothing is changed.
+#[test]
+fn undo_of_worktree_remove_overwrites_nothing() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    linked.remove(&[]);
+    let removal = env.newest_operation();
+    let refused = |hint: &str| {
+        for args in [&["undo", "--op", &removal][..], &["undo", "--force", "--op", &removal]] {
+            let out = env.veyra(args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success() && said.contains(hint), "{said}");
+            assert!(!env.repo.join(".git/worktrees/wt/HEAD").exists());
+        }
+    };
+    // Something else is there now.
+    linked.write("mine", "mine\n");
+    refused("isn't empty");
+    assert_eq!(std::fs::read_dir(&linked.dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(&linked.dir).unwrap();
+    // The branch is checked out elsewhere.
+    env.git(&["switch", "-q", "w"]);
+    refused("checked out");
+    env.git(&["switch", "-q", "main"]);
+    // The branch is gone.
+    let tip = env.git(&["rev-parse", "w"]);
+    env.git(&["branch", "-D", "w"]);
+    let id = env.git(&["rev-parse", "main"]);
+    assert_ne!(id, tip);
+    refused("w (now deleted)");
+    assert!(!linked.dir.exists());
+    // It can come back after the branch.
+    env.git(&["branch", "w", tip.trim()]);
+    env.ok(&["undo", "--op", &removal]);
+    assert_eq!(linked.git(&["status", "--porcelain"]), "");
+}
+
+/// `undo` of `worktree add` removes the worktree with its branch, unless something happened there.
+#[test]
+fn undo_of_worktree_add_removes_it_again() {
+    require_git!();
+    let env = Env::new();
+    env.steps(&[".gitignore=*.log", "a=base", "add .", "commit -qm base"]);
+    let dir = env.home.join("wt");
+    env.ok(&["worktree", "add", dir.to_str().unwrap(), "-b", "w"]);
+    let status = || git_in(&env, &dir, &["status", "--branch", "--porcelain=v2"]);
+    let added = status();
+    for _ in 0..2 {
+        env.ok(&["undo"]);
+        assert!(!dir.exists() && !env.repo.join(".git/worktrees/wt").exists());
+        assert_eq!(env.git(&["branch", "--list", "w"]), "");
+        env.ok(&["redo"]);
+        assert_eq!(status(), added);
+        assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "base\n");
+    }
+    // (Even an ignored file is something. What Git does there may be the newest operation, so say which one is meant.)
+    let addition = env.newest_operation();
+    let undo = ["undo", "--op", addition.as_str()];
+    for file in ["new", "new.log", "a"] {
+        let old = std::fs::read(dir.join(file)).ok();
+        std::fs::write(dir.join(file), "mine\n").unwrap();
+        let out = env.veyra(&undo).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && said.contains("worktree remove"), "{said}");
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "mine\n");
+        assert!(env.git(&["branch", "--list", "w"]).contains('w'));
+        match old {
+            Some(old) => std::fs::write(dir.join(file), old).unwrap(),
+            None => std::fs::remove_file(dir.join(file)).unwrap(),
+        }
+    }
+    git_in(&env, &dir, &["commit", "-q", "--allow-empty", "-m", "w1"]);
+    env.veyra(&undo).assert().failure();
+    assert!(dir.join("a").exists());
+    git_in(&env, &dir, &["reset", "-q", "--hard", "HEAD~1"]);
+    // Removed in the meantime, only the branch is left to undo.
+    env.git(&["worktree", "remove", dir.to_str().unwrap()]);
+    env.ok(&undo);
+    assert_eq!(env.git(&["branch", "--list", "w"]), "");
+}
+
+/// `worktree prune` forgets worktrees whose directories are gone, and `undo` remembers them again.
+#[test]
+fn undo_of_worktree_prune_restores_what_was_noted() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    let away = env.home.join("away");
+    let before = linked.everything();
+    std::fs::rename(&linked.dir, &away).unwrap();
+    let listed = env.git(&["worktree", "list", "--porcelain"]);
+    env.ok(&["worktree", "prune"]);
+    assert!(!env.repo.join(".git/worktrees/wt").exists());
+    env.ok(&["undo"]);
+    assert_eq!(env.git(&["worktree", "list", "--porcelain"]), listed);
+    std::fs::rename(&away, &linked.dir).unwrap();
+    assert_eq!(linked.everything(), before);
+    let ops = env.operations();
+    assert!(env.ok(&["worktree", "prune"]).contains("Nothing to prune"));
+    assert_eq!(env.operations(), ops, "that is no operation");
+}
+
+/// The newest command may be one that `undo` can't take back. Then it says so when it goes further back.
+#[test]
+fn undo_says_what_it_passed_over() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a", "a\n", "one");
+    env.steps(&["a=two", "add a"]);
+    env.ok(&["commit", "-m", "two"]);
+    env.ok(&["remote", "add", "far", "https://example.invalid/x.git"]);
+    let out = env.veyra(&["undo"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() && said.contains("add remote far"), "{said}");
+    env.ok(&["redo"]);
+    env.steps(&["a=three", "add a"]);
+    env.ok(&["commit", "-m", "three"]);
+    env.ok(&["config", "x.y", "z"]);
+    env.git(&["branch", "newest"]);
+    for passes_over in [false, true] {
+        let out = env.veyra(&["undo"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!said.contains("add remote far"), "only what is newer matters: {said}");
+        assert_eq!(said.contains("config x.y"), passes_over, "{said}");
+    }
+}
+
+/// Records from before Veyra 1.3.37 say less about what is in progress. They are still undone and redone, as before.
+#[test]
+fn older_records_of_what_stopped_can_be_undone() {
+    require_git!();
+    let template = progress_env();
+    for (command, head) in [("v merge --no-ff other", "MERGE_HEAD"), ("v cherry-pick other", "CHERRY_PICK_HEAD")] {
+        let env = template.copy();
+        let start = env.stopped_state();
+        env.go(&[command]);
+        let journal = env.repo.join(".git/veyra/oplog.jsonl");
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let mut older = String::new();
+        for line in text.lines() {
+            let mut op: serde_json::Value = serde_json::from_str(line).unwrap();
+            for view in ["before", "after"] {
+                op[view].as_object_mut().unwrap().remove("in_progress").expect("this is what is new");
+            }
+            older.push_str(&format!("{op}\n"));
+        }
+        std::fs::write(&journal, older).unwrap();
+        let stopped = env.stopped_state();
+        env.ok(&["undo"]);
+        assert_eq!(env.stopped_state(), start, "{command}");
+        assert!(!env.repo.join(".git").join(head).exists(), "{command}");
+        env.ok(&["redo"]);
+        assert_eq!(env.stopped_state(), stopped, "{command}");
+        assert!(env.repo.join(".git").join(head).exists(), "{command}");
+        assert_eq!(env.operations().iter().filter(|kind| *kind == "external").count(), 0, "{command}");
+    }
+}

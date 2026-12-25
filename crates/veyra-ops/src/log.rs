@@ -12,6 +12,7 @@ use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{ObjectId, Repo};
 
 use crate::complete::complete;
+use crate::linked::LinkedChange;
 use crate::view::{self, Captured, View, parse_id};
 
 /// The ref that keeps the main worktree's journal objects alive through `git gc`
@@ -37,6 +38,9 @@ pub struct Operation {
     /// Paths that differed between index and worktree when `before` was captured.
     #[serde(default)]
     pub worktree_changes: usize,
+    /// What it did to linked worktrees. Absent from records made before Veyra 1.3.37.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<LinkedChange>,
 }
 
 /// Parse the journal's JSON-lines text. A torn final line (a crash mid-append) is ignored rather
@@ -64,7 +68,8 @@ impl Operation {
 
     /// An operation that changed nothing restorable (checkpoints, no-op commands).
     pub fn is_noop(&self, repo: &Repo) -> bool {
-        self.before.worktree == self.after.worktree
+        self.linked.is_empty()
+            && self.before.worktree == self.after.worktree
             && self.before.same_marks(&self.after)
             && self.before.same_except_marks(&self.after, repo)
     }
@@ -213,6 +218,7 @@ impl<'r> OpLog<'r> {
             before,
             touches_worktree,
             target: None,
+            linked: Vec::new(),
         })
     }
 
@@ -229,7 +235,7 @@ impl<'r> OpLog<'r> {
         // edits, so the external op carries no worktree snapshots (see apply.rs).
         let before = last.after.clone().without_worktree();
         let after = current.view.clone().without_worktree();
-        let summary = describe_external(&before, &after);
+        let summary = describe_external(self.repo, &before, &after);
         let op = Operation {
             id: new_op_id(),
             time: veyra_core::time::now_seconds(),
@@ -240,6 +246,7 @@ impl<'r> OpLog<'r> {
             after,
             target: None,
             worktree_changes: 0,
+            linked: Vec::new(),
         };
         self.append(&op)
     }
@@ -327,29 +334,14 @@ impl<'r> OpLog<'r> {
             None => (repo.empty_tree_id(), Vec::new()),
         };
         let mut editor = repo.git().edit_tree(base_tree)?;
-        let prefix = format!("ops/{}/{}", &op.id[..2], op.id);
-        let mut add = |name: &str, kind: EntryKind, hex: &Option<String>| -> Result<()> {
-            if let Some(hex) = hex {
-                editor.upsert(format!("{prefix}/{name}"), kind, parse_id(hex)?)?;
-            }
-            Ok(())
-        };
-        add("before-worktree", EntryKind::Tree, &op.before.worktree)?;
-        add("after-worktree", EntryKind::Tree, &op.after.worktree)?;
-        add("before-index", EntryKind::Tree, &Some(op.before.index_tree.clone()))?;
-        add("after-index", EntryKind::Tree, &Some(op.after.index_tree.clone()))?;
-        add("before-index-raw", EntryKind::Blob, &op.before.index_blob)?;
-        add("after-index-raw", EntryKind::Blob, &op.after.index_blob)?;
-        add("before-index-flags", EntryKind::Blob, &flags_blob(&op.before))?;
-        add("after-index-flags", EntryKind::Blob, &flags_blob(&op.after))?;
+        let kept = Kept::by(repo, op)?;
+        for (path, kind, id) in kept.objects {
+            editor.upsert(path, kind, id)?;
+        }
         let tree = editor.write()?.detach();
 
         let mut known: BTreeSet<ObjectId> = parents.iter().copied().collect();
-        for orphan in orphaned_commits(repo, &op.before, &op.after) {
-            if known.insert(orphan) {
-                parents.push(orphan);
-            }
-        }
+        parents.extend(kept.commits.into_iter().filter(|commit| known.insert(*commit)));
         write_keep_commit(repo, tree, &parents, previous)
     }
 
@@ -381,46 +373,74 @@ impl<'r> OpLog<'r> {
         // Rebuild the keep commit from scratch.
         let repo = self.repo;
         let previous = repo.ref_target(&repo.keep_ref())?;
-        let mut flat = veyra_core::FlatTree::new();
         let mut parents = Vec::new();
         let mut known = BTreeSet::new();
+        let mut editor = repo.git().edit_tree(repo.empty_tree_id())?;
         for op in &kept {
-            let prefix = format!("ops/{}/{}", &op.id[..2], op.id);
-            for (name, kind, hex) in [
-                ("before-index-raw", EntryKind::Blob, &op.before.index_blob),
-                ("after-index-raw", EntryKind::Blob, &op.after.index_blob),
-                ("before-index-flags", EntryKind::Blob, &flags_blob(&op.before)),
-                ("after-index-flags", EntryKind::Blob, &flags_blob(&op.after)),
-            ] {
-                if let Some(hex) = hex {
-                    flat.insert(format!("{prefix}/{name}").into(), veyra_core::FlatEntry::new(kind, parse_id(hex)?));
-                }
+            let kept = Kept::by(repo, op)?;
+            for (path, kind, id) in kept.objects {
+                editor.upsert(path, kind, id)?;
             }
-            for orphan in orphaned_commits(repo, &op.before, &op.after) {
-                if known.insert(orphan) {
-                    parents.push(orphan);
-                }
-            }
-        }
-        // Trees can't be expressed in a FlatTree (it holds leaves), so add them with the editor.
-        let base = repo.write_flat(&flat)?;
-        let mut editor = repo.git().edit_tree(base)?;
-        for op in &kept {
-            let prefix = format!("ops/{}/{}", &op.id[..2], op.id);
-            for (name, hex) in [
-                ("before-worktree", op.before.worktree.clone()),
-                ("after-worktree", op.after.worktree.clone()),
-                ("before-index", Some(op.before.index_tree.clone())),
-                ("after-index", Some(op.after.index_tree.clone())),
-            ] {
-                if let Some(hex) = hex {
-                    editor.upsert(format!("{prefix}/{name}"), EntryKind::Tree, parse_id(&hex)?)?;
-                }
-            }
+            parents.extend(kept.commits.into_iter().filter(|commit| known.insert(*commit)));
         }
         let tree = editor.write()?.detach();
         write_keep_commit(repo, tree, &parents, previous)?;
         Ok(removed.len())
+    }
+}
+
+/// What an operation needs for being undone and redone.
+#[derive(Default)]
+struct Kept {
+    /// Where these go in the tree of the keep commit.
+    objects: Vec<(String, EntryKind, ObjectId)>,
+    /// Its parents.
+    commits: Vec<ObjectId>,
+}
+
+impl Kept {
+    fn by(repo: &Repo, op: &Operation) -> Result<Kept> {
+        let prefix = format!("ops/{}/{}", &op.id[..2], op.id);
+        let mut kept = Kept::default();
+        kept.add(repo, &format!("{prefix}/before"), &op.before)?;
+        kept.add(repo, &format!("{prefix}/after"), &op.after)?;
+        for (i, change) in op.linked.iter().enumerate() {
+            for (when, worktree) in [("before", &change.before), ("after", &change.after)] {
+                let Some(worktree) = worktree else { continue };
+                let name = format!("{prefix}/linked-{i}-{when}");
+                kept.objects.push((format!("{name}-notes"), EntryKind::Tree, parse_id(&worktree.notes)?));
+                kept.commits.extend(worktree.commit.as_deref().map(parse_id).transpose()?);
+                if let Some(directory) = &worktree.directory {
+                    kept.add(repo, &name, &directory.view)?;
+                }
+            }
+        }
+        // (Those that a branch points to are kept by it. If it moves away, they are orphaned.)
+        let on_branches: BTreeSet<ObjectId> = op.after.refs.values().filter_map(|hex| parse_id(hex).ok()).collect();
+        kept.commits.retain(|commit| !on_branches.contains(commit));
+        kept.commits.extend(orphaned_commits(repo, &op.before, &op.after));
+        Ok(kept)
+    }
+
+    fn add(&mut self, repo: &Repo, prefix: &str, view: &View) -> Result<()> {
+        for (name, kind, hex) in [
+            ("worktree", EntryKind::Tree, view.worktree.clone()),
+            ("index", EntryKind::Tree, Some(view.index_tree.clone())),
+            ("index-raw", EntryKind::Blob, view.index_blob.clone()),
+            ("index-flags", EntryKind::Blob, flags_blob(view)),
+            ("in-progress", EntryKind::Tree, view.in_progress.clone().filter(|hex| !hex.is_empty())),
+        ] {
+            if let Some(hex) = hex {
+                self.objects.push((format!("{prefix}-{name}"), kind, parse_id(&hex)?));
+            }
+        }
+        if let Some(progress) = view.progress(repo)?.filter(|p| !p.is_empty()) {
+            let named = repo.named_in_progress(&progress)?;
+            self.commits.extend(named.commits);
+            let trees = named.trees.into_iter().enumerate();
+            self.objects.extend(trees.map(|(i, id)| (format!("{prefix}-merged-{i}"), EntryKind::Tree, id)));
+        }
+        Ok(())
     }
 }
 
@@ -473,7 +493,7 @@ fn orphaned_commits(repo: &Repo, before: &View, after: &View) -> Vec<ObjectId> {
     out
 }
 
-fn describe_external(before: &View, after: &View) -> String {
+fn describe_external(repo: &Repo, before: &View, after: &View) -> String {
     let mut parts = Vec::new();
     if before.head != after.head {
         parts.push(format!("HEAD {} → {}", before.head_label(), after.head_label()));
@@ -493,6 +513,9 @@ fn describe_external(before: &View, after: &View) -> String {
     }
     if before.index_tree != after.index_tree {
         parts.push("index changed".into());
+    }
+    if !before.same_progress(after, repo) {
+        parts.push("what is in progress changed".into());
     }
     if parts.is_empty() {
         "repository changed outside Veyra".into()
@@ -534,12 +557,18 @@ pub struct Transaction<'l, 'r> {
     pub before: Captured,
     touches_worktree: bool,
     target: Option<String>,
+    linked: Vec<LinkedChange>,
 }
 
 impl Transaction<'_, '_> {
     /// Mark this transaction as undoing/redoing `op_id`.
     pub fn set_target(&mut self, op_id: &str) {
         self.target = Some(op_id.to_owned());
+    }
+
+    /// What the command does to linked worktrees.
+    pub(crate) fn set_linked(&mut self, changes: Vec<LinkedChange>) {
+        self.linked = changes;
     }
 
     pub(crate) fn repo(&self) -> &Repo {
@@ -593,6 +622,7 @@ impl Transaction<'_, '_> {
             after,
             target: self.target.clone(),
             worktree_changes: self.before.worktree_changes,
+            linked: self.linked.clone(),
         };
         self.log
             .append(&op)

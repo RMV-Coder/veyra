@@ -3,6 +3,30 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.37
+
+- **Fixed: `undo` and `redo` didn't restore what was in progress.** After `undo` of a rebase that had stopped, the branch
+  and files were as before, but the rebase was still in progress for Git and Veyra. After `undo` of `rebase --continue`,
+  `--skip` or `--abort`, the rebase could not be continued properly. And `redo` of a stopped `merge --no-ff` forgot the
+  `--no-ff`. Now both restore all of Git's files about it, exactly: for merges, rebases (also those started by Git,
+  `rebase -i` and `rebase --apply`), `cherry-pick` and `revert` of one or several commits, `am`, bisections, and changes
+  put aside with `--autostash`. Either tool can go on with what is restored. If something else is in progress by then,
+  `undo` refuses, as for files that changed since.
+- **Fixed: `undo` after `worktree remove` undid an older operation instead,** such as the `worktree add`, and deleted its
+  branch. It now brings the worktree back: at the same place, with its branch or detached commit, index, reflog, operation
+  log, what was in progress there, and also ignored files and (after `--force`) what wasn't committed. Files that match
+  `veyra.checkpointExclude` or are over 512 MiB, other repositories, and ignored directories with many or large files
+  (`node_modules`, `target`) can't be restored. They are named before they are deleted. See
+  [COMMANDS.md](docs/COMMANDS.md#what-undo-can-restore).
+- **Fixed: `undo` of `worktree add` deleted the branch, but left the worktree without it.** It now removes both, and refuses
+  if anything changed there. `worktree prune` can be undone, too.
+- **Fixed: `undo` silently passed over commands that it can't undo,** such as `config`, `remote add`, `submodule init` and
+  `merge resolutions forget`, and undid what was before them. It still does, but says so.
+- **Fixed: a `commit` during a rebase left the message that was prepared for it** in `MERGE_MSG`, where the next command
+  could find it, and `SQUASH_MSG` stayed after a commit following `git merge --squash`.
+- `bisect start` is an operation of its own that can be undone. `cherry-pick --continue` and `--skip` record the end of a
+  sequence with the commit, not as a change made outside Veyra.
+
 ## 1.3.36
 
 - **Fixed: `clean` in a directory deleted files in the whole repository.** `veyra clean -f` and `clean -f -d` without paths

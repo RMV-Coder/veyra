@@ -20,7 +20,8 @@ pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
         return Ok(());
     }
     if args.continue_ || args.skip {
-        // A multi-commit sequence (started by Veyra or Git) keeps the rest in .git/sequencer.
+        // A multi-commit sequence (started by Veyra or Git) keeps the rest in .git/sequencer, after the commit that
+        // stopped. That is over with this step. If another commit stops, the rest is written again.
         let mut rest = repo.sequencer_todo()?;
         let start = repo.sequence_start();
         if args.skip {
@@ -28,12 +29,14 @@ pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
                 let head = repo.head_commit_id()?.context("HEAD is unborn")?;
                 repo.reset(head, veyra_core::checkout::ResetMode::Hard)?;
                 repo.clear_pick_state()?;
+                repo.clear_sequencer()?;
                 Ok(((), format!("{name} --skip")))
             })?;
             anstream::println!("Skipped the stopped commit.");
         } else if repo.pick_in_progress()?.is_some() {
             let id = journal(ctx, &repo, name, false, || {
                 let id = repo.continue_pick(None)?;
+                repo.clear_sequencer()?;
                 Ok((id, format!("{name} --continue: {}", veyra_core::short(&id))))
             })?;
             let info = repo.commit_info(id)?;
@@ -41,11 +44,16 @@ pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
             super::report_auto_resolutions(&repo);
         } else if rest.is_empty() {
             bail!("no {name} in progress");
+        } else {
+            // The commit that stopped was committed by hand.
+            journal(ctx, &repo, name, false, || {
+                repo.clear_sequencer()?;
+                Ok(((), format!("{name} --continue")))
+            })?;
         }
         if !rest.is_empty() {
             rest.remove(0); // the commit that stopped (now committed or skipped)
         }
-        repo.clear_sequencer()?;
         if rest.is_empty() {
             return Ok(());
         }
@@ -78,6 +86,10 @@ fn run_sequence(
         let name = kind.name();
         let outcome = journal(ctx, repo, name, true, || {
             let o = repo.pick(*kind, *commit, options)?;
+            if matches!(o, PickOutcome::Conflicts(_)) && items.len() > 1 {
+                let todo: Vec<_> = items[i..].iter().map(|(k, c, _)| (*k, *c)).collect();
+                repo.save_sequencer(start, &todo)?;
+            }
             let summary = match &o {
                 PickOutcome::Committed(id) => format!("{name} {spec} → {}", veyra_core::short(id)),
                 PickOutcome::Empty => format!("{name} {spec}: nothing to do"),
@@ -95,10 +107,6 @@ fn run_sequence(
             PickOutcome::Empty => anstream::println!("{spec}: the change is already present; nothing to commit"),
             PickOutcome::Applied => anstream::println!("Applied {spec} to the index and working tree (not committed)"),
             PickOutcome::Conflicts(paths) => {
-                if items.len() > 1 {
-                    let todo: Vec<_> = items[i..].iter().map(|(k, c, _)| (*k, *c)).collect();
-                    repo.save_sequencer(start, &todo)?;
-                }
                 for p in &paths {
                     anstream::println!("CONFLICT (content): merge conflict in {p}");
                 }

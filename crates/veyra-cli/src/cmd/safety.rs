@@ -5,7 +5,7 @@ use serde_json::json;
 use veyra_core::diff::NewSide;
 use veyra_core::flat;
 use veyra_core::worktree::{PathReading, Pathspec};
-use veyra_ops::{ApplyReport, OpLog, Operation, targets};
+use veyra_ops::{ApplyReport, OpLog, Operation, passed_over, targets};
 
 use super::{plural, warn_lost, warn_not_restored};
 use crate::cli::{CheckpointArgs, CheckpointCommand, OpCommand};
@@ -22,10 +22,19 @@ fn report_lines(report: &ApplyReport) -> Vec<String> {
     if report.index_paths > 0 {
         out.push(format!("index    {}", plural(report.index_paths, "path")));
     }
-    match report.in_progress {
-        Some("") => out.push("state    no longer in progress: a merge, cherry-pick or revert".into()),
-        Some(what) => out.push(format!("state    {what} in progress again")),
-        None => {}
+    if let Some(change) = &report.in_progress {
+        for what in &change.ended {
+            out.push(format!("state    no longer in progress: a {what}"));
+        }
+        for what in &change.began {
+            out.push(format!("state    {what} in progress again"));
+        }
+        if change.ended.is_empty() && change.began.is_empty() {
+            out.push(format!("state    {} in progress, as it was then", change.now.join(" and ")));
+        }
+    }
+    for w in &report.worktrees {
+        out.push(format!("worktree {w}"));
     }
     for p in report.worktree_paths.iter().take(15) {
         out.push(format!("file     {p}"));
@@ -63,12 +72,22 @@ pub fn undo(ctx: &Ctx, which: Option<String>, force: bool, dry_run: bool, what: 
         }
     }
     let (target, op, report) = log.undo(which.as_deref(), force, dry_run, &ctx.argv)?;
+    if which.is_none() {
+        let mut ops = log.operations()?;
+        ops.retain(|o| op.as_ref().is_none_or(|op| op.id != o.id));
+        for op in passed_over(&repo, &ops, &target.id) {
+            ui::warn(&format!(
+                "undo can't take back `{}`, which came later (it isn't about refs, the index or files)",
+                op.summary
+            ));
+        }
+    }
     if ctx.json {
         ui::json(&json!({
             "undone": target.id, "kind": target.kind, "summary": target.summary,
             "dry_run": dry_run, "operation": op.as_ref().map(|o| o.id.clone()),
             "refs": report.refs_changed, "files": report.worktree_paths, "index_paths": report.index_paths,
-            "not_restored": report.not_restored,
+            "not_restored": report.not_restored, "worktrees": report.worktrees,
         }));
         op.iter().for_each(warn_lost);
         return Ok(());

@@ -35,6 +35,7 @@ pub mod objects;
 pub mod patch;
 pub mod patches;
 pub mod pick;
+pub mod progress;
 pub mod promisor;
 pub mod push;
 mod racy;

@@ -9,6 +9,7 @@ use veyra_core::conflicts::{IndexConflicts, IndexContent};
 use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::marks::{IndexMarks, MarkedChanges};
 use veyra_core::pick::PickKind;
+use veyra_core::progress;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{BString, FlatTree, HeadState, ObjectId, Repo};
 
@@ -50,6 +51,11 @@ pub struct View {
     /// The prepared commit message (`MERGE_MSG`) of what stopped: a merge, cherry-pick, revert or rebase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_message: Option<String>,
+    /// All files that say what is in progress, as a tree (see [`veyra_core::progress`]). Empty if there are none, and
+    /// absent from records made before Veyra 1.3.37, which only have the three fields above. Earlier versions still
+    /// read those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress: Option<String>,
     /// Snapshot of tracked + untracked, non-ignored files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -82,7 +88,28 @@ impl View {
             && self.index_tree == other.index_tree
             && self.merge_head == other.merge_head
             && (self.pick_head == other.pick_head || self.pick_head.is_none() || other.pick_head.is_none())
+            && self.same_progress(other, repo)
             && self.same_conflicts(other, repo)
+    }
+
+    /// Is the same in progress, as far as was recorded? Mere notes, such as the prepared message, don't count.
+    pub(crate) fn same_progress(&self, other: &View, repo: &Repo) -> bool {
+        let essential = |view: &View| Ok::<_, anyhow::Error>(view.progress(repo)?.map(|p| progress::essential(&p)));
+        self.in_progress == other.in_progress
+            || match (essential(self), essential(other)) {
+                (Ok(Some(a)), Ok(Some(b))) => a == b,
+                (Ok(_), Ok(_)) => true,
+                _ => false,
+            }
+    }
+
+    /// The files that say what is in progress, if they were recorded.
+    pub fn progress(&self, repo: &Repo) -> Result<Option<FlatTree>> {
+        match self.in_progress.as_deref() {
+            None => Ok(None),
+            Some("") => Ok(Some(FlatTree::new())),
+            Some(hex) => Ok(Some(repo.flat_from_tree(parse_id(hex)?)?)),
+        }
     }
 
     /// Do the entries of the index have the same marks, as far as was recorded?
@@ -213,6 +240,8 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     let pick_head =
         repo.pick_in_progress().ok().map(|p| p.map(|(kind, id)| format!("{} {id}", kind.name())).unwrap_or_default());
     let merge_message = repo.merge_message();
+    let progress = repo.progress()?;
+    let in_progress = if progress.is_empty() { String::new() } else { repo.write_flat(&progress)?.to_string() };
 
     let names = |paths: &[BString]| paths.iter().map(|p| p.to_str_lossy().into_owned()).collect();
     let (worktree, worktree_flat, skipped, excluded, changes, marked) = match snapshot {
@@ -239,6 +268,7 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
             merge_head,
             pick_head,
             merge_message,
+            in_progress: Some(in_progress),
             worktree,
             skipped: names(&skipped),
             excluded: names(&excluded),

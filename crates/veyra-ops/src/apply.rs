@@ -14,8 +14,9 @@ use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::saving::{Loss, Spellings, WHY_NOT, list};
 use veyra_core::worktree::{AttributeSource, PathArg, Pathspec, is_attributes_file};
-use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat};
+use veyra_core::{FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat, progress};
 
+use crate::linked::{LinkedWorktree, Steps};
 use crate::log::{OpLog, Operation, Transaction};
 use crate::view::{HeadView, View, parse_id};
 
@@ -26,11 +27,33 @@ pub struct ApplyReport {
     pub head_changed: bool,
     pub index_paths: usize,
     pub worktree_paths: Vec<String>,
-    /// What was in progress changed: `Some("merge")`, for example, if it is again, and `Some("")` if nothing is now.
-    pub in_progress: Option<&'static str>,
+    /// What is in progress changed.
+    pub in_progress: Option<ProgressChange>,
+    /// The linked worktrees that were removed or are back.
+    pub worktrees: Vec<String>,
     pub conflicts: Vec<String>,
     /// Files whose content from then wasn't saved: excluded or too large ones.
     pub not_restored: Vec<String>,
+}
+
+/// How what is in progress changed, by names such as `rebase`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressChange {
+    pub ended: Vec<&'static str>,
+    pub now: Vec<&'static str>,
+    /// Those of `now` that weren't in progress just before.
+    pub began: Vec<&'static str>,
+}
+
+impl ProgressChange {
+    fn between(before: &FlatTree, after: &FlatTree) -> Option<ProgressChange> {
+        if progress::essential(before) == progress::essential(after) {
+            return None;
+        }
+        let (old, now) = (progress::names(before), progress::names(after));
+        let not_in = |a: &[&'static str], b: &[&'static str]| a.iter().filter(|n| !b.contains(n)).copied().collect();
+        Some(ProgressChange { ended: not_in(&old, &now), began: not_in(&now, &old), now })
+    }
 }
 
 impl ApplyReport {
@@ -40,6 +63,7 @@ impl ApplyReport {
             && self.index_paths == 0
             && self.worktree_paths.is_empty()
             && self.in_progress.is_none()
+            && self.worktrees.is_empty()
     }
 }
 
@@ -86,7 +110,12 @@ fn flat_of(repo: &Repo, tree_hex: &str) -> Result<FlatTree> {
 /// hold files in their Git form, so writing them out with these same rules is what brings back
 /// the line endings the user had. A `.gitattributes` that is in the worktree now (`current`) but
 /// wasn't then must not take part, so it is masked by an empty one.
-fn attributes_then(repo: &Repo, snapshot: &FlatTree, index: &FlatTree, current: &FlatTree) -> Result<FlatTree> {
+pub(crate) fn attributes_then(
+    repo: &Repo,
+    snapshot: &FlatTree,
+    index: &FlatTree,
+    current: &FlatTree,
+) -> Result<FlatTree> {
     let mut out = FlatTree::new();
     for (path, entry) in snapshot.iter().chain(index) {
         if is_attributes_file(path.as_ref()) {
@@ -99,6 +128,36 @@ fn attributes_then(repo: &Repo, snapshot: &FlatTree, index: &FlatTree, current: 
         }
     }
     Ok(out)
+}
+
+/// What is in progress after `from → to` is applied to `current`, see [`progress::three_way`].
+fn progress_after(repo: &Repo, from: &View, to: &View, current: &View, force: bool) -> Result<Option<FlatTree>> {
+    let now = current.progress(repo)?.unwrap_or_default();
+    if let (Some(from), Some(to)) = (from.progress(repo)?, to.progress(repo)?) {
+        return Ok(progress::three_way(&from, &to, &now, force));
+    }
+    // Earlier versions only recorded some of it, so the rest stays as it is.
+    if from.same_stopped_state(to) {
+        return Ok(Some(now));
+    }
+    let mut out = now;
+    for file in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        out.remove(&BString::from(file));
+    }
+    let mut add = |file: &str, content: &str| -> Result<()> {
+        out.insert(file.into(), FlatEntry::new(EntryKind::Blob, repo.write_blob(content.as_bytes())?));
+        Ok(())
+    };
+    if let Some(hex) = &to.merge_head {
+        add("MERGE_HEAD", &format!("{hex}\n"))?;
+    }
+    if let Some((kind, commit)) = to.pick()? {
+        add(kind.state_file(), &format!("{commit}\n"))?;
+    }
+    if let Some(message) = &to.merge_message {
+        add("MERGE_MSG", message)?;
+    }
+    Ok(Some(out))
 }
 
 /// How to move between views.
@@ -289,10 +348,15 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     report.worktree_paths = worktree_writes.iter().map(|(p, _)| p.to_string()).collect();
 
     // --- what is in progress ------------------------------------------------------------
-    let follow_stopped_state = !from.same_stopped_state(to);
-    if follow_stopped_state && (current.merge_head != to.merge_head || current.pick()? != to.pick()?) {
-        let pick = to.pick()?.map(|(kind, _)| kind.name());
-        report.in_progress = Some(if to.merge_head.is_some() { "merge" } else { pick.unwrap_or_default() });
+    let progress_now = current.progress(repo)?.unwrap_or_default();
+    let progress_then = progress_after(repo, from, to, current, force)?;
+    match &progress_then {
+        Some(then) => report.in_progress = ProgressChange::between(&progress_now, then),
+        None => {
+            let names = progress::names(&progress_now);
+            let names = if names.is_empty() { "nothing".into() } else { format!("a {}", names.join(" and a ")) };
+            report.conflicts.push(format!("what is in progress (now {names})"));
+        }
     }
 
     if !report.conflicts.is_empty() {
@@ -319,7 +383,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     stats.retain(|p, _| written.get(p).copied().flatten() == index_change.result.entries.get(p).copied());
     if let Some(blob) = raw_index {
         repo.restore_index_file(&repo.read_blob(parse_id(&blob)?)?).context("could not restore the index")?;
-        repo.add_index_marks(&marks)?;
+        repo.update_index_entries(&marks, &stats)?;
     } else if !index_change.applied.is_empty() || !stats.is_empty() || marks != current_marks {
         let index = &index_change.result;
         repo.write_index_with_marks(&index.entries, &stats, &marks, &index.conflicts)?;
@@ -333,18 +397,9 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
             HeadView::Detached(hex) => repo.set_head_detached(parse_id(hex)?, "veyra: undo/restore")?,
         }
     }
-    // Merge bookkeeping follows the view.
-    if follow_stopped_state {
-        repo.clear_stopped_state()?;
-        if let Some(hex) = &to.merge_head {
-            std::fs::write(repo.git_dir().join("MERGE_HEAD"), format!("{hex}\n"))?;
-        }
-        if let Some((kind, commit)) = to.pick()? {
-            repo.set_pick_in_progress(kind, commit)?;
-        }
-        if let Some(message) = &to.merge_message {
-            std::fs::write(repo.git_dir().join("MERGE_MSG"), message)?;
-        }
+    // Last, because it is about HEAD, the index and the files as they are now.
+    if let Some(then) = progress_then.filter(|then| *then != progress_now) {
+        repo.set_progress(&then)?;
     }
     Ok(report)
 }
@@ -376,7 +431,41 @@ pub fn targets<'a>(repo: &Repo, ops: &'a [Operation]) -> (Option<&'a Operation>,
     (undo, redo)
 }
 
+/// The commands after `target` that changed something that isn't in the log, such as the configuration. If `undo` undoes
+/// what is before them, the user should know. (But only once: those before another `undo` were named by that.)
+pub fn passed_over<'a>(repo: &Repo, ops: &'a [Operation], target: &str) -> Vec<&'a Operation> {
+    let newer = ops.iter().rev().take_while(|op| op.id != target && !matches!(op.kind.as_str(), "undo" | "redo"));
+    let is_elsewhere =
+        |op: &Operation| matches!(op.kind.as_str(), "config" | "remote" | "rerere" | "submodule" | "worktree");
+    newer.filter(|op| is_elsewhere(op) && op.is_noop(repo)).collect()
+}
+
 impl OpLog<'_> {
+    /// Apply `from → to`, with the changes of linked worktrees.
+    fn apply<'o>(
+        &self,
+        from: &View,
+        to: &View,
+        linked: impl Iterator<Item = (Option<&'o LinkedWorktree>, Option<&'o LinkedWorktree>)>,
+        tx: &Transaction<'_, '_>,
+        how: How,
+    ) -> Result<ApplyReport> {
+        let ref_then = |name: &str| {
+            let is_changed = from.refs.get(name) != to.refs.get(name);
+            if is_changed { to } else { &tx.before.view }.refs.get(name).cloned()
+        };
+        let steps = Steps::plan(self.repo, &self.settings.snapshot, linked, ref_then, how.force)?;
+        if !steps.is_empty() && !how.dry_run {
+            // Nothing is changed if the rest can't be.
+            apply_views(self.repo, from, to, tx, How { dry_run: true, ..how })?;
+            steps.perform(self.repo)?;
+        }
+        let mut report = apply_views(self.repo, from, to, tx, how)?;
+        report.worktrees = steps.describe();
+        report.not_restored.extend(steps.not_restored());
+        Ok(report)
+    }
+
     /// Undo the most recent undoable operation (or `which`, if given).
     pub fn undo(
         &self,
@@ -415,7 +504,8 @@ impl OpLog<'_> {
         }
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let how = How { force, dry_run, loss, from_now: false };
-        let report = apply_views(self.repo, &target.after, &target.before, &tx, how)?;
+        let linked = target.linked.iter().rev().map(|c| (c.after.as_ref(), c.before.as_ref()));
+        let report = self.apply(&target.after, &target.before, linked, &tx, how)?;
         if dry_run {
             return Ok((target, None, report));
         }
@@ -433,7 +523,8 @@ impl OpLog<'_> {
         };
         let loss = if force { Loss::Allow } else { Loss::Refuse };
         let how = How { force, dry_run: false, loss, from_now: false };
-        let report = apply_views(self.repo, &target.before, &target.after, &tx, how)?;
+        let linked = target.linked.iter().map(|c| (c.before.as_ref(), c.after.as_ref()));
+        let report = self.apply(&target.before, &target.after, linked, &tx, how)?;
         tx.set_target(&target.id);
         let op = tx.commit(&format!("redo {}: {}", target.short_id(), target.summary))?;
         Ok((target, op, report))

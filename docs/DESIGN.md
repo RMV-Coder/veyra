@@ -156,6 +156,7 @@ A **view** is a full description of repository state at one moment:
   "merge_head": "<oid>",            // merge in progress (absent → none)
   "pick_head": "cherry-pick <oid>", // cherry-pick or revert in progress ("" → none)
   "merge_message": "Merge …",       // MERGE_MSG, if there is one
+  "in_progress": "<tree oid>",      // all files that say what is in progress ("" → none)
   "worktree": "<tree oid>",         // snapshot of tracked + untracked, non-ignored files
   "skipped": ["big.bin"],           // changed files that it lacks because they are too large (none → absent)
   "excluded": ["a.key"],            // and because of veyra.checkpointExclude (none → absent)
@@ -174,9 +175,25 @@ An **operation** is a pair of views plus metadata:
   "summary": "commit a8f42bc feat: login",
   "before": { ...view... },
   "after":  { ...view... },
-  "target": null                    // for undo/redo: the id of the operation that was undone or redone
+  "target": null,                   // for undo/redo: the id of the operation that was undone or redone
+  "linked": [{                      // linked worktrees that it added or removed (none → absent)
+    "before": {                     // absent if it was added; "after" is absent if it was removed
+      "path": "/work/wt", "id": "wt",
+      "notes": "<tree oid>",        // everything in .git/worktrees/wt
+      "commit": "<oid>",
+      "directory": {                // absent if it was gone already (`worktree prune`)
+        "git_file": "gitdir: …",
+        "view": { ...view... }      // without refs; its snapshot has the ignored files, too
+      }
+    }
+  }]
 }
 ```
+
+**What is in progress** is what Git's files say: `MERGE_HEAD`, `MERGE_MODE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_*`,
+`sequencer/`, `rebase-merge/`, `rebase-apply/` and so on (`progress.rs` in `veyra-core`). `in_progress` has them all, byte for
+byte, so what one tool began can be restored for the other. `merge_head`, `pick_head` and `merge_message` are from before
+1.3.37. They are still written, for older versions, and read in records without `in_progress`.
 
 ### 4.2 Recording
 
@@ -258,6 +275,12 @@ lacks the file because it is ignored, excluded or very large. So a file that the
 `undo` doesn't overwrite it. With `--force`, it is saved first, like for any other command. Files in `X.before.lost`
 are left as they are, and named.
 
+The files about what is in progress only make sense together, so all of them are one key. Some are only notes that go with
+it, such as `MERGE_MSG`, `ORIG_HEAD` and `MERGE_RR`: a change of just those is no conflict and no `external` operation.
+
+Linked worktrees are taken as a whole, too, and are never overwritten, not even with `--force`: one that is to be removed
+must be as it was recorded, and where one is to be added, there must be nothing. That is checked before anything changes.
+
 The marks in `index_flags` go the same way, except that one the user changed since is left as it is
 instead of being a conflict. A change of only the marks by plain `git` isn't recorded as an
 `external` operation, unless files are in conflict. Undoing an external operation leaves the marks of
@@ -283,9 +306,12 @@ and worktree) match that operation's `after` view. Current state is snapshotted 
 `refs/veyra/keep` points at one synthetic commit:
 
 * **Tree:** `ops/<id[0..2]>/<id>/{before,after}-{worktree,index,index-raw,index-flags}` entries, which keep every
-  retained snapshot reachable. The two-level fan-out keeps per-operation rewrites small.
+  retained snapshot reachable, and the same for `in-progress` and for `linked` worktrees. The two-level fan-out keeps
+  per-operation rewrites small.
 * **Parents:** commits that an operation **orphaned**, meaning a ref moved from A to B where A is
   not an ancestor of B, or a ref was deleted. These are exactly the commits a user might want back.
+  Also those that only the files about what is in progress name (an autostash, commits still to be picked), and those
+  that were checked out in a linked worktree.
 
 `veyra op prune --older-than 14d` (and `checkpoint prune`) drops old records and rebuilds the keep
 commit. After that, `git gc` reclaims the space.

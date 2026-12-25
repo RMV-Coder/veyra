@@ -81,13 +81,23 @@ impl Repo {
         self.replace_entries(&self.load_index()?, flat, fresh_stats, marks, conflicts)
     }
 
-    /// Set these marks on the entries that the index has, if they don't have them yet.
-    pub fn add_index_marks(&self, marks: &IndexMarks) -> Result<()> {
+    /// Set these marks on the entries that the index has, if they don't have them yet. `fresh_stats` is for files that
+    /// were just written with the content that is staged. (Without them, `git merge --abort` and the like refuse until
+    /// something like `git status` has looked at the files.)
+    pub fn update_index_entries(&self, marks: &IndexMarks, fresh_stats: &BTreeMap<BString, Stat>) -> Result<()> {
         let mut index = self.load_index()?;
         let base = index.checksum();
         let mut changed = false;
         for (entry, path) in index.entries_mut_with_paths() {
-            let wanted = marks.get(&path.to_owned());
+            let path = path.to_owned();
+            if entry.stage_raw() == 0
+                && let Some(stat) = fresh_stats.get(&path).filter(|stat| **stat != entry.stat)
+            {
+                entry.stat = *stat;
+                entry.flags |= Flags::UPTODATE;
+                changed = true;
+            }
+            let wanted = marks.get(&path);
             if entry.stage_raw() == 0 && wanted.intent_to_add.is_none() && !entry.flags.contains(wanted.flags()) {
                 entry.flags |= wanted.flags();
                 changed = true;

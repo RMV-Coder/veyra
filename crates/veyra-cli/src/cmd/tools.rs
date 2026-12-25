@@ -542,10 +542,17 @@ pub fn config(ctx: &Ctx, args: ConfigArgs) -> Result<()> {
     }
     let key = args.key.context("usage: veyra config [--global] <key> [<value>] | --unset <key> | --list")?;
     if args.unset {
-        if !cfg::unset_in_file(&path_for(scope)?, &key)? {
-            bail!("{key} is not set");
-        }
-        return Ok(());
+        let path = path_for(scope)?;
+        let unset = || match cfg::unset_in_file(&path, &key)? {
+            true => Ok(()),
+            false => bail!("{key} is not set"),
+        };
+        return match &repo {
+            Some(r) if scope == Scope::Local => {
+                journal(ctx, r, "config", false, || unset().map(|()| ((), format!("config --unset {key}"))))
+            }
+            _ => unset(),
+        };
     }
     match args.value {
         Some(value) => {
@@ -1253,10 +1260,8 @@ pub fn worktree(ctx: &Ctx, command: crate::cli::WorktreeCommand) -> Result<()> {
                 NewWorktreeHead::Branch(b) | NewWorktreeHead::NewBranch { name: b, .. } => format!("branch '{b}'"),
                 NewWorktreeHead::Detached(id) => format!("detached HEAD {}", veyra_core::short(id)),
             };
-            let created = journal(ctx, &repo, "worktree", false, || {
-                let p = repo.worktree_add(&dest, head.clone())?;
-                Ok((p, format!("add worktree {} ({label})", dest.display())))
-            })?;
+            let summary = format!("add worktree {} ({label})", dest.display());
+            let created = veyra_ops::OpLog::open(&repo)?.add_worktree(&dest, head, &summary, &ctx.argv)?;
             anstream::println!("Preparing worktree ({label}) at {}", created.display());
         }
         WorktreeCommand::List => {
@@ -1288,14 +1293,21 @@ pub fn worktree(ctx: &Ctx, command: crate::cli::WorktreeCommand) -> Result<()> {
             if force {
                 ctx.confirm_destructive("worktree remove --force")?;
             }
-            journal(ctx, &repo, "worktree", false, || {
-                repo.worktree_remove(&target, force)?;
-                Ok(((), format!("remove worktree {}", target.display())))
+            // The journal of the worktree that goes away goes with it.
+            let is_own = repo.linked_worktree(&target).is_ok_and(|place| place.git_dir == repo.git_dir());
+            let repo = if is_own { repo.main_repo()? } else { repo };
+            veyra_ops::OpLog::open(&repo)?.remove_worktree(&target, force, &ctx.argv, |lost, reason| match reason {
+                Some(reason) => ui::warn(&format!("`veyra undo` can't bring this worktree back: {reason:#}")),
+                None => ui::warn(&format!(
+                    "`veyra undo` brings the worktree back, but without these. They are excluded from checkpoints, \
+                     too large or too many, or repositories of their own:{}",
+                    veyra_core::saving::list(lost)
+                )),
             })?;
             anstream::println!("Removed worktree {}", target.display());
         }
         WorktreeCommand::Prune => {
-            let pruned = repo.worktree_prune()?;
+            let pruned = veyra_ops::OpLog::open(&repo)?.prune_worktrees(&ctx.argv)?;
             for id in &pruned {
                 anstream::println!("Removing worktrees/{id}: gitdir file points to a non-existent location");
             }
@@ -1331,7 +1343,12 @@ pub fn submodule(ctx: &Ctx, command: crate::cli::SubmoduleCommand) -> Result<()>
         }
         SubmoduleCommand::Init { paths } => {
             veyra_core::worktree::refuse_magic(&paths)?;
-            for name in repo.submodule_init(&paths)? {
+            let names = journal(ctx, &repo, "submodule", false, || {
+                let names = repo.submodule_init(&paths)?;
+                let summary = format!("submodule init: {}", plural(names.len(), "submodule"));
+                Ok((names, summary))
+            })?;
+            for name in names {
                 anstream::println!("Submodule '{name}' registered");
             }
         }
@@ -1633,14 +1650,19 @@ pub fn rerere(ctx: &Ctx, command: Option<crate::cli::RerereCommand>) -> Result<(
         }
         C::Forget { path } => {
             veyra_core::worktree::refuse_magic(std::slice::from_ref(&path))?;
-            if repo.rerere_forget(&path)? {
+            let forgot = journal(ctx, &repo, "rerere", false, || {
+                Ok((repo.rerere_forget(&path)?, format!("forget the recorded resolution for {path}")))
+            })?;
+            if forgot {
                 anstream::println!("Forgot the recorded resolution for {path}.");
             } else {
                 bail!("no recorded resolution for '{path}'");
             }
         }
         C::Clear => {
-            let n = repo.rerere_clear()?;
+            let n = journal(ctx, &repo, "rerere", false, || {
+                Ok((repo.rerere_clear()?, "delete the recorded conflicts".to_owned()))
+            })?;
             anstream::println!("Deleted {}.", plural(n, "recorded conflict"));
         }
         C::Enable { auto_stage } => {
