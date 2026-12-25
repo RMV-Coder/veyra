@@ -500,7 +500,7 @@ impl Repo {
         if conflicted {
             // Read before anything is written: an invalid setting stops the pick here.
             let comment = self.comment_string()?;
-            let paths = self.write_conflicted_result(&outcome, merged, &resolved)?;
+            let paths = self.write_conflicted_result(&outcome, &index, merged, &resolved)?;
             self.set_pick_in_progress(kind, commit)?;
             let mut msg = message.clone();
             msg.push_str(&crate::merge::conflict_list(comment.fixed(), &paths));

@@ -10240,17 +10240,20 @@ impl Env {
         out
     }
 
+    /// `v …` for Veyra, or `g …` for Git.
+    fn run(&self, command: &str) -> std::process::Output {
+        let (tool, args) = command.split_once(' ').unwrap();
+        let args: Vec<&str> = args.split(' ').collect();
+        let mut cmd = if tool == "v" { self.veyra(&args) } else { git_cmd(self, &args) };
+        cmd.env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", self.edit_first());
+        cmd.output().unwrap()
+    }
+
     /// Like [`Env::steps`], with `v …` for Veyra, both of which may fail, and with `fix`, which resolves conflicts.
     fn go(&self, steps: &[&str]) {
         for step in steps {
-            let (tool, args) = step.split_once(' ').unwrap_or((step, ""));
-            let args: Vec<&str> = args.split(' ').collect();
-            match tool {
-                "v" | "g" => {
-                    let mut cmd = if tool == "v" { self.veyra(&args) } else { git_cmd(self, &args) };
-                    cmd.env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", self.edit_first());
-                    cmd.output().unwrap();
-                }
+            match step.split_once(' ').map_or(*step, |(tool, _)| tool) {
+                "v" | "g" => _ = self.run(step),
                 "fix" => {
                     for file in self.git(&["diff", "--name-only", "--diff-filter=U"]).lines() {
                         self.write(file, "resolved\n");
@@ -11230,4 +11233,111 @@ fn older_records_of_a_conflict_about_a_deleted_file_can_be_undone() {
         assert_eq!(env.git(&["status", "--porcelain"]), "", "{back:?}");
         assert!(!env.repo.join(".git/MERGE_HEAD").exists(), "{back:?}");
     }
+}
+
+impl Env {
+    /// What an autostash can change, and what is left of it: files, status, stash entries and notes.
+    fn after_autostash(&self) -> String {
+        let notes =
+            ["MERGE_AUTOSTASH", "MERGE_HEAD", "rebase-merge"].map(|n| (n, self.repo.join(".git").join(n).exists()));
+        format!(
+            "{}{}{}\n{:?}\n{notes:?}\n{:?}",
+            git_status(self),
+            self.stashes(),
+            self.git(&["log", "-1", "--format=%s %T %D"]),
+            exact_files(&self.repo),
+            self.git(&["ls-files", "-s"]),
+        )
+    }
+
+    fn stashes(&self) -> String {
+        self.git(&["stash", "list", "--format=%gd %gs"])
+    }
+}
+
+/// `stash apply` and `pop` start from what is staged, as in Git, and give back everything or nothing.
+#[test]
+fn stashes_are_applied_as_in_git() {
+    require_git!();
+    let template = progress_env();
+    let mut not_staged = 0;
+    for (steps, command) in [
+        // The same change is staged, but not in the file.
+        (&["k=edited", "g stash -q", "k=edited", "add k", "k=base"][..], "stash pop"),
+        // Another one is staged.
+        (&["a=edited", "g stash -q", "k=staged", "add k"], "stash pop"),
+        (&["a=edited", "g stash -q", "a=staged", "add a"], "stash pop"),
+        // The untracked file comes back also if the other one conflicts.
+        (&["a=edited", "x=new", "g stash -q -u", "a=other", "add a", "commit -qm x"], "stash pop"),
+        // What was staged comes back staged, also after another commit, but not if it conflicts.
+        (&["k=staged", "add k", "a=edited", "g stash -q", "s=later", "add s", "commit -qm later"], "stash pop --index"),
+        (
+            &["k=staged", "add k", "a=edited", "g stash -q", "k=other", "add k", "commit -qm later"],
+            "stash apply --index",
+        ),
+        // If a file conflicts, the others in the stash come back staged, also those that weren't. That is said.
+        (
+            &["k=staged", "add k", "a=edited", "b=edited", "g stash -q", "a=other", "add a", "commit -qm later"],
+            "stash pop --index",
+        ),
+        (&["x=new", "add x", "rm -q k", "g stash -q"], "stash pop"),
+        // An edit in the way.
+        (&["a=edited", "g stash -q", "a=again"], "stash pop"),
+    ] {
+        let veyra = template.copy();
+        veyra.go(steps);
+        let git = veyra.copy();
+        let (v, g) = (veyra.run(&format!("v {command}")), git.run(&format!("g {command}")));
+        assert_eq!(v.status.success(), g.status.success(), "{steps:?}, {command}: {v:?}");
+        assert_eq!(veyra.after_autostash(), git.after_autostash(), "{steps:?}, {command}");
+        let says_so = |out: &std::process::Output| {
+            String::from_utf8_lossy(&out.stderr).lines().any(|line| line == "Index was not unstashed.")
+        };
+        assert_eq!(says_so(&v), says_so(&g), "{steps:?}, {command}: {v:?}");
+        not_staged += usize::from(says_so(&g));
+    }
+    assert_eq!(not_staged, 1);
+}
+
+/// Where nothing can be written, nothing is dropped.
+#[test]
+fn a_stash_outside_the_sparse_checkout_stays() {
+    require_git!();
+    let env = Env::new();
+    env.steps(&["in/a=base", "out/b=base", "add .", "commit -qm base", "in/a=edited", "out/b=edited", "stash -q"]);
+    env.steps(&["sparse-checkout set in"]);
+    let before = env.everything(true);
+    let out = env.run("v stash pop");
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("out/b") && said.contains("veyra sparse add"), "{said}");
+    assert_eq!(env.everything(true), before);
+    env.ok(&["sparse", "disable"]);
+    env.ok(&["stash", "pop"]);
+    assert_eq!((env.read("in/a").as_deref(), env.read("out/b").as_deref()), (Some("edited\n"), Some("edited\n")));
+}
+
+/// The stash list is written whatever `core.logAllRefUpdates` is, and an entry stays on one line, as in Git.
+#[test]
+fn the_stash_list_is_written_as_by_git() {
+    require_git!();
+    let list = |tool: &str| {
+        let env = Env::new();
+        env.steps(&["a=base", "add .", "commit -qm base", "config core.logAllRefUpdates false"]);
+        for (i, message) in ["one", "two\n  lines ", "three"].iter().enumerate() {
+            env.write("a", &format!("{i}\n"));
+            let args = ["stash", "push", "-m", message];
+            let out = if tool == "v" { env.veyra(&args).output() } else { git_cmd(&env, &args).output() }.unwrap();
+            assert!(out.status.success(), "{tool}: {out:?}");
+            assert_eq!(env.read("a").as_deref(), Some("base\n"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(env.repo.join(".git/logs/refs/stash")).unwrap().lines().count(),
+            3,
+            "{tool}"
+        );
+        // (Git doesn't end the messages of these commits with a newline.)
+        let entries = env.git(&["stash", "list", "--format=%gd %gs%n%B"]);
+        entries.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(list("v"), list("g"));
 }

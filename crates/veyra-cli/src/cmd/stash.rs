@@ -90,7 +90,7 @@ pub fn run(ctx: &Ctx, command: StashCommand) -> Result<()> {
                 let n = repo.stash_clear()?;
                 Ok((n, format!("clear {n} stash entries")))
             })?;
-            anstream::println!("Cleared {}.", plural(n, "stash entry"));
+            anstream::println!("Cleared {n} stash {}.", if n == 1 { "entry" } else { "entries" });
         }
     }
     Ok(())
@@ -100,7 +100,7 @@ fn apply(ctx: &Ctx, repo: &veyra_core::Repo, entry: Option<String>, index: bool,
     let e = repo.stash_entry(entry.as_deref())?;
     let verb = if pop { "pop" } else { "apply" };
     let outcome = journal(ctx, repo, &format!("stash-{verb}"), true, || {
-        let outcome = repo.stash_apply(&e, index)?;
+        let outcome = repo.stash_apply(e.commit, index)?;
         if pop && matches!(outcome, StashApply::Applied { .. }) {
             repo.stash_drop(&e)?;
         }
@@ -117,6 +117,9 @@ fn apply(ctx: &Ctx, repo: &veyra_core::Repo, entry: Option<String>, index: bool,
         StashApply::Conflicts(paths) => {
             for p in &paths {
                 anstream::println!("CONFLICT (content): merge conflict in {p}");
+            }
+            if index {
+                anstream::eprintln!("Index was not unstashed.");
             }
             anstream::println!("The stash entry is kept. Resolve the conflicts, then `veyra stash drop` it when done.");
             return Err(Reported.into());

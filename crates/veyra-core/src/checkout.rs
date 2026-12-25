@@ -76,13 +76,17 @@ impl Repo {
     /// With files in conflict this refuses, unless both trees are the same, so that nothing has to
     /// be moved. `force` gives those files the target's version.
     pub fn checkout_tree(&self, target_tree: ObjectId, force: bool) -> Result<usize> {
-        let head = self.flat_head()?;
+        self.checkout_from(&self.flat_head()?, target_tree, force)
+    }
+
+    /// [`Self::checkout_tree`] from the tree `from` instead of HEAD's: what is staged beyond it is a local change.
+    pub(crate) fn checkout_from(&self, from: &FlatTree, target_tree: ObjectId, force: bool) -> Result<usize> {
         let index_file = self.load_index()?;
         let index = flat::flat_from_index_state(&index_file);
         let target = self.flat_from_tree(target_tree)?;
         let conflicts = IndexConflicts::of(&index_file);
         if !conflicts.is_empty() && !force {
-            if head == target {
+            if *from == target {
                 return Ok(0);
             }
             self.refuse_conflicts("move to another commit")?;
@@ -93,7 +97,7 @@ impl Repo {
         let mut untracked: BTreeSet<BString> = changes.untracked.iter().cloned().collect();
         let marks = self.marks_of(&index_file)?;
         untracked.extend(marks.intents().map(|(p, _)| p.clone()));
-        let moves = flat::diff(&head, &target);
+        let moves = flat::diff(from, &target);
         let moved: BTreeSet<&BString> = moves.iter().map(|c| &c.path).collect();
         let marked = self.changed_marked_files(&index_file, |p| moved.contains(&p.to_owned()))?;
         let sparse = self.sparse()?;

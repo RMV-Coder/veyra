@@ -6,7 +6,7 @@ use gix::bstr::{BString, ByteSlice};
 
 use crate::Repo;
 use crate::commit::CommitRequest;
-use crate::flat::FlatEntry;
+use crate::flat::{FlatEntry, FlatTree};
 use crate::semantic::StructuralPass;
 use crate::worktree::AttributeSource;
 
@@ -273,7 +273,7 @@ impl Repo {
         };
         // Read before anything is written: an invalid setting stops the merge here.
         let comment = self.comment_string()?;
-        let paths = self.write_conflicted_result(tree_merge, merged_tree, &resolved)?;
+        let paths = self.write_conflicted_result(tree_merge, &self.flat_head()?, merged_tree, &resolved)?;
 
         let [merge_head, merge_msg, merge_mode] = merge_files(self);
         std::fs::write(&merge_head, format!("{theirs}\n"))?;
@@ -396,9 +396,12 @@ impl Repo {
     /// to the worktree, and conflict stages 1–3 go to the index, so `git status`, editors and
     /// mergetools understand the state. Files in `resolved` (merged structurally) are written
     /// and staged as resolved instead. Returns the paths that are still conflicted.
+    ///
+    /// `ours` is what was merged into: HEAD, or the index.
     pub(crate) fn write_conflicted_result(
         &self,
         outcome: &gix::merge::tree::Outcome<'_>,
+        ours: &FlatTree,
         merged_tree: ObjectId,
         resolved: &[(BString, FlatEntry)],
     ) -> Result<Vec<BString>> {
@@ -409,7 +412,7 @@ impl Repo {
         let writes = writes.into_iter().map(|c| (c.path, c.new));
         let writes: Vec<_> = writes.chain(resolved.iter().map(|(p, e)| (p.clone(), Some(*e)))).collect();
         self.before_overwriting(&writes, self.sparse()?.as_ref(), crate::saving::Loss::Refuse)?;
-        self.checkout_tree(merged_tree, false)?;
+        self.checkout_from(ours, merged_tree, false)?;
         let mut index = self.load_index()?;
         let mut base_checksum = index.checksum();
         outcome.index_changed_after_applying_conflicts(

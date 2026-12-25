@@ -169,6 +169,22 @@ pub(crate) fn refuse_file_and_directory<'a>(
     Ok(())
 }
 
+/// `tree` with `files`, and without what is in their way: a file where one needs a directory, or the other way round.
+pub(crate) fn with_files<'a>(tree: &FlatTree, files: impl Iterator<Item = (&'a BString, FlatEntry)>) -> FlatTree {
+    let mut out = tree.clone();
+    for (path, entry) in files {
+        let mut prefix = path.clone();
+        prefix.push(b'/');
+        let below = out.range(prefix.clone()..).map(|(p, _)| p.clone()).take_while(|p| p.starts_with(&prefix));
+        let in_the_way: Vec<BString> = below.chain(ancestors(path)).collect();
+        for path in in_the_way {
+            out.remove(&path);
+        }
+        out.insert(path.clone(), entry);
+    }
+    out
+}
+
 /// All proper ancestors of a slash-separated path, nearest first: `a/b/c` → `a/b`, `a`.
 pub fn ancestors(path: &BString) -> impl Iterator<Item = BString> + '_ {
     let bytes = path.as_bytes();

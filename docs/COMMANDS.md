@@ -151,7 +151,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
-| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. |
+| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
 | `veyra clean -f [-d] [-n] [paths]` | ✅ | Without paths, removes the untracked files in the current directory, and with `-d` also the untracked directories there. With paths, removes everything untracked that they select, with or without `-d`. Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
 
 ### What undo can restore

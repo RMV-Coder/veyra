@@ -3,6 +3,18 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.38
+
+- **Fixed: `stash pop` could drop an entry although not all of it was applied (data loss):** if the same change was staged,
+  but not in the file, or if files were outside the sparse checkout. After a conflict, the untracked files in the entry were
+  left out without a word. `stash apply` and `pop` now merge with what is staged, as Git does, so other staged changes stay
+  staged, too; they bring untracked files back also after a conflict, and refuse to apply changes outside the sparse checkout.
+  `--index` works after other commits. If what was staged conflicts, it refuses before anything is changed, and if a file
+  conflicts, it says that the index isn't as it was in the entry.
+- **Fixed: with `core.logAllRefUpdates` off, `stash` reset the files, but its entry wasn't in the list (data loss).** And a
+  message with several lines broke the list. The last entry that an earlier version made with this setting is in the list
+  now.
+
 ## 1.3.37
 
 - **Fixed: `undo` could delete ignored and untracked files (data loss).** This is in 1.3.36 and earlier. If ignored or
