@@ -405,6 +405,20 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
                 let change = flat::three_way(index_from, index_to, &current_wt, false);
                 worktree_writes = change.applied.into_iter().map(|c| (c.path, c.new)).collect();
                 // What is new in the index may be a file that was only staged then.
+                if let Some(Nearest { view, is_before }) = nearest
+                    && let Some(tree) = &view.worktree
+                {
+                    let then = flat_of(repo, tree)?;
+                    let not_saved = view.not_in_snapshot();
+                    worktree_writes.retain(|(path, entry)| match then.get(path) {
+                        _ if entry.is_none() || not_saved.contains(path) => true,
+                        // Git didn't change the file, or the user did it before.
+                        Some(then) if is_before => current_wt.get(path) != Some(then),
+                        // Git left another version there, as `git reset` does.
+                        Some(then) => entry.as_ref() == Some(then),
+                        None => true,
+                    });
+                }
                 let mut made = Vec::new();
                 if nearest.is_none_or(|nearest| nearest.is_before)
                     && worktree_writes.iter().any(|(_, entry)| entry.is_none())

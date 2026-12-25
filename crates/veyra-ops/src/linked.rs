@@ -66,6 +66,7 @@ impl LinkedWorktree {
                 let file = veyra_core::gix::path::from_bstr(file.as_bstr());
                 file.is_ok_and(|file| place.path.join(file).symlink_metadata().is_ok())
             });
+            files.retain(|file, _| more.lost.binary_search(file).is_err());
             files.extend(linked.entries_on_disk(more.files.iter(), true)?);
             let mut view = captured.view;
             let commit = view.head_commit();

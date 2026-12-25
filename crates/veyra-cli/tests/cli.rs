@@ -11049,6 +11049,50 @@ fn undo_keeps_a_new_file_that_was_staged_or_committed_with_git() {
     }
 }
 
+/// What was in a file when Git moved HEAD is what `undo` and `redo` leave there, if Git left it there.
+#[test]
+fn undo_and_redo_leave_files_alone_that_git_left_alone() {
+    require_git!();
+    let template = bystanders_env(".gitignore");
+    // `git reset` doesn't touch the file. Neither does staging it, but it had this content before.
+    for (edit, steps) in [(false, &["switch -qc work", "reset -q HEAD~1"][..]), (true, &["add t", "switch -qc work"])] {
+        let env = template.copy();
+        if edit {
+            env.steps(&["t=edited"]);
+        }
+        env.ok(&["checkpoint"]);
+        let content = std::fs::read_to_string(env.repo.join("t")).unwrap();
+        env.steps(steps);
+        for command in ["undo", "redo", "undo", "redo"] {
+            env.ok(&[command]);
+            assert_eq!(std::fs::read_to_string(env.repo.join("t")).unwrap(), content, "{steps:?}, {command}");
+        }
+        assert_eq!(env.git(&["branch", "--show-current"]).trim(), "work");
+    }
+}
+
+/// Removing a worktree doesn't go through a junction in it, and says that `undo` can't bring it back.
+#[cfg(windows)]
+#[test]
+fn worktree_remove_leaves_what_a_junction_points_to() {
+    require_git!();
+    let linked = Linked::new();
+    let target = linked.env.home.join("target");
+    std::fs::create_dir_all(target.join("d")).unwrap();
+    std::fs::write(target.join("d/f"), "precious\n").unwrap();
+    let link = linked.dir.join("link");
+    let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+    assert!(made.status.success() && link.join("d/f").exists());
+    let said = linked.remove(&["--force"]);
+    assert!(said.contains("without these") && said.contains("link"), "{said}");
+    assert!(!linked.dir.exists());
+    for command in ["undo", "redo", "undo"] {
+        linked.env.ok(&[command]);
+        assert!(link.symlink_metadata().is_err(), "{command}");
+        assert_eq!(std::fs::read_to_string(target.join("d/f")).unwrap(), "precious\n", "{command}");
+    }
+}
+
 /// Earlier versions didn't record what was ignored, so with their records nothing is certain.
 #[test]
 fn with_older_records_undo_keeps_what_may_have_been_there() {

@@ -375,7 +375,8 @@ impl Walk<'_> {
         for (path, md) in self.entries(dir)? {
             if !md.is_dir() {
                 let is_known = self.names.find(&path).is_some_and(|p| !self.unsaved.contains(p));
-                if !is_known {
+                // (A link would come back as a file with the name of its target.)
+                if !is_known || (md.is_symlink() && !self.has_links) {
                     if self.is_saveable(&path, &md) { out.files.push(path) } else { out.lost.push(path) }
                 }
                 continue;
