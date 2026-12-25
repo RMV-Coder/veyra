@@ -11697,11 +11697,23 @@ impl Env {
     }
 }
 
-/// What a command says about an autostash. (Hints are Veyra's own.)
-fn about_stash(out: &std::process::Output) -> Vec<String> {
-    let said = String::from_utf8_lossy(&out.stderr).replace("\"git stash", "\"veyra stash");
-    let lines = said.lines().filter(|line| line.contains("stash") && !line.starts_with("hint:"));
-    lines.filter(|line| !line.starts_with("Created")).map(str::to_owned).collect()
+/// What became of an autostash, by what a command says about it. (Git 2.52 and 2.56 put it in different words.)
+fn about_stash(out: &std::process::Output) -> Vec<&'static str> {
+    let said = String::from_utf8_lossy(&out.stderr);
+    let mut about = Vec::new();
+    for (what, words) in [
+        ("it is in the files", &["Applied autostash"][..]),
+        ("it was given up, so it is an entry", &["Autostash exists"]),
+        (
+            "it conflicts, so it is an entry",
+            &["autostash resulted in conflicts", "not apply autostash", "however applying them"],
+        ),
+    ] {
+        if words.iter().any(|words| said.contains(words)) {
+            about.push(what);
+        }
+    }
+    about
 }
 
 /// Whatever ends a merge or rebase that Git began with `--autostash` brings the changes back, as Git does: into the files,
@@ -11753,10 +11765,10 @@ fn autostashes_come_back_as_in_git() {
         let (v, g) = (veyra.run(&format!("v {by_veyra}")), git.run(&format!("g {by_git}")));
         let said = |out: &std::process::Output| (out.status.success(), about_stash(out));
         let (is, expected) = ((said(&v), veyra.after_autostash()), (said(&g), git.after_autostash()));
-        if is != expected {
-            let text =
-                format!("{what}\n  veyra: {is:?}\n  git:   {expected:?}\n  {}", String::from_utf8_lossy(&v.stderr));
-            failures.lock().unwrap().push(text);
+        let [v, g] = [v, g].map(|out| String::from_utf8_lossy(&out.stderr).into_owned());
+        let way_out = "Your changes are safe in the stash.\nYou can run \"veyra stash pop\" or \"veyra stash drop\"";
+        if is != expected || is.0.1.iter().any(|what| what.ends_with("entry")) != v.contains(way_out) {
+            failures.lock().unwrap().push(format!("{what}\n  veyra: {is:?}\n{v}\n  git:   {expected:?}\n{g}"));
         }
     };
     std::thread::scope(|s| {

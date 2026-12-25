@@ -135,14 +135,15 @@ and what is not supported yet.
   in conflict, while Git refuses; `switch -c` and `checkout -b` go on with the merge on the new branch, while Git
   refuses the first and forgets the merge with the second; `switch --force` works during a merge; and `reset --soft`
   is allowed.
-* **Stashes.** The suite lets Git stop a merge or rebase with `--autostash`, ends it in every way (`--abort`, `--continue`,
-  `--skip`, `commit`, `reset`, `switch --force`), and compares the files, `git status`, the stash list and the messages with
-  Git's: with edits that fit, that conflict, that were staged, and new and deleted files. It does the same for `stash apply`
-  and `pop` with other changes staged, untracked files, conflicts and `--index`, and checks that the list of entries is the
-  same after `undo` and `redo` of everything that changes it, by Veyra or Git, also after `git gc --prune=now`. Deliberate
-  differences: `merge --abort` also takes back edits of files that the merge had changed, while Git refuses (`undo` brings
-  them back); changes outside the sparse checkout aren't applied, while Git writes the files; and if the stash list can't
-  be written, Veyra keeps the note about the autostash, while Git forgets it.
+* **Stashes.** The suite lets Git stop a merge or rebase with `--autostash`, ends it in every way (`--abort`,
+  `--continue`, `--skip`, `commit`, `reset`, `switch --force`), and compares the files, `git status`, the stash list and
+  what is said about the changes with Git's: with edits that fit, that conflict, that were staged, and new and deleted
+  files. It does the same for `stash apply` and `pop` with other changes staged, untracked files, conflicts and
+  `--index`, and checks that the list of entries is the same after `undo` and `redo` of everything that changes it, by
+  Veyra or Git, also after `git gc --prune=now`. Deliberate differences: `merge --abort` also takes back edits of files
+  that the merge had changed, while Git refuses (`undo` brings them back); changes outside the sparse checkout aren't
+  applied, while Git writes the files; and if the stash list can't be written, Veyra keeps the note about the autostash,
+  while Git forgets it.
 * **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
   to a file and a directory outside the repository, by relative and absolute paths and from another
   directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and

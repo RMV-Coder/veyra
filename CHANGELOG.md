@@ -32,10 +32,10 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   or merge that Git had begun with `--autostash` (or `rebase.autoStash`, `merge.autoStash`) stopped on a conflict, and
   Veyra ended it, the uncommitted changes from before it were gone from the files and in no stash entry, and nothing said
   so. That was the case for `rebase --abort`, `--continue` and `--skip`, `merge --abort` and `--continue`, `commit`, `reset`
-  and `switch --force`, and for `undo` of the rebase or merge itself. Now the changes come back as in Git, with the same
-  messages: into the files, or into the stash list, if they conflict or the merge was given up with `reset` or
-  `switch --force`. `undo` restores the state in which it had stopped, `redo` the one after it, and neither they nor
-  `op restore` drop such changes any more.
+  and `switch --force`, and for `undo` of the rebase or merge itself. Now the changes come back as in Git: into the
+  files, or into the stash list, if they conflict or the merge was given up with `reset` or `switch --force`. `undo`
+  restores the state in which it had stopped, `redo` the one after it, and neither they nor `op restore` drop such changes
+  any more.
   If this happened to you with 1.3.37: `veyra undo` gets you back to where it had stopped, and this version can end it again.
   Or look for the lost commit: `git log --all --grep='autostash$'` lists it. With earlier versions, only
   `git fsck --unreachable` does, unless `git gc` has deleted it. `git stash apply <commit>` applies the changes.
