@@ -7,6 +7,7 @@
 //!    its refs and capabilities. Authentication goes through the configured credential helpers.
 //! 2. Plan: for every refspec, compare the remote's value with ours. Non-fast-forward updates, and tags
 //!    that move, are rejected unless forced; `--force-with-lease` checks the remote still has what we last fetched.
+//!    If one of the names is wrong, nothing is pushed at all.
 //! 3. Send `<old> <new> <ref>` command pkt-lines, a flush, then a packfile with every object the
 //!    remote is missing.
 //! 4. Read the `report-status` response and update remote-tracking refs for what was accepted.
@@ -21,6 +22,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
 use gix::objs::tree::EntryKind;
+use gix::protocol::transport::client::blocking_io::Transport;
+use gix::protocol::transport::client::{MessageKind, WriteMode};
 
 use crate::Repo;
 
@@ -29,9 +32,11 @@ use crate::Repo;
 pub struct PushSpec {
     /// Local source, resolved to an object (`None` deletes `dst`).
     pub src: Option<ObjectId>,
+    /// The local ref that the source is, if it is one, e.g. `refs/heads/main`.
+    pub src_ref: Option<String>,
     /// Display name of the source (e.g. `main`).
     pub src_label: String,
-    /// Full remote ref name, e.g. `refs/heads/main`.
+    /// The remote ref: its full name, or a short one as it was given.
     pub dst: String,
     /// Allow updates that aren't a fast-forward, and tags that move (`+refspec` or `--force`).
     pub force: bool,
@@ -42,13 +47,12 @@ pub struct PushSpec {
 pub struct PushOptions {
     /// Only change, delete or create a remote ref if it still is what our remote-tracking ref says.
     pub force_with_lease: bool,
-    /// Plan and report, but send nothing.
-    pub dry_run: bool,
 }
 
 /// What happened to one ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefStatus {
+    /// Nothing to do: the remote has it already, or, for a deletion, doesn't have it.
     UpToDate,
     /// Accepted by the remote (or would be, on a dry run).
     Updated {
@@ -75,9 +79,14 @@ impl RefResult {
     pub fn is_success(&self) -> bool {
         !matches!(self.status, RefStatus::RejectedLocally(_) | RefStatus::RejectedByRemote(_))
     }
+
+    /// Whether something changes on the remote.
+    pub fn is_change(&self) -> bool {
+        matches!(self.status, RefStatus::Created | RefStatus::Updated { .. } | RefStatus::Deleted)
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PushOutcome {
     pub remote: String,
     pub url: String,
@@ -356,19 +365,9 @@ impl Repo {
         Ok(())
     }
 
-    /// Push `specs` to `remote_name`.
-    ///
-    /// `before_send` sees the planned updates right before anything is sent (used for the
-    /// `pre-push` hook); returning an error aborts the push.
-    pub fn push(
-        &self,
-        remote_name: &str,
-        specs: &[PushSpec],
-        options: &PushOptions,
-        before_send: &mut dyn FnMut(&str, &[RefResult]) -> Result<()>,
-    ) -> Result<PushOutcome> {
-        use gix::protocol::transport::client::blocking_io::{Transport, connect};
-        use gix::protocol::transport::client::{MessageKind, WriteMode};
+    /// Connect to `remote_name`, and decide what a push of `specs` changes there. [`PushPlan::send`] does it.
+    pub fn plan_push(&self, remote_name: &str, specs: &[PushSpec], options: &PushOptions) -> Result<PushPlan<'_>> {
+        use gix::protocol::transport::client::blocking_io::connect;
 
         let remote = self.git.find_remote(remote_name).map_err(|e| anyhow!("no such remote '{remote_name}': {e}"))?;
         let url = remote
@@ -413,23 +412,21 @@ impl Repo {
         let has_cap = |name: &str| caps.contains(name);
 
         // ---- plan -----------------------------------------------------------------------
-        let mut results = Vec::new();
-        let mut commands: Vec<(Option<ObjectId>, Option<ObjectId>, String)> = Vec::new();
-        for spec in specs {
-            let old = remote_refs.get(&spec.dst).copied();
-            let mut result = RefResult {
-                dst: spec.dst.clone(),
-                src_label: spec.src_label.clone(),
-                old,
-                new: spec.src,
-                status: RefStatus::UpToDate,
-            };
-            let fetched = tracking_ref(remote_name, &spec.dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
+        let mut plan = PushPlan {
+            repo: self,
+            transport: Some(transport),
+            haves: remote_refs.values().copied().collect(),
+            atomic: has_cap("atomic"),
+            quiet: has_cap("quiet"),
+            outcome: PushOutcome { remote: remote_name.to_owned(), url: url_display, ..Default::default() },
+        };
+        for (spec, dst) in specs.iter().zip(destinations(specs, &remote_refs, remote_name)?) {
+            let old = remote_refs.get(&dst).copied();
+            let fetched = tracking_ref(remote_name, &dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
+            let mut result =
+                RefResult { dst, src_label: spec.src_label.clone(), old, new: spec.src, status: RefStatus::UpToDate };
             match (old, spec.src) {
-                (None, None) => {
-                    result.status = RefStatus::RejectedLocally("remote ref does not exist".into());
-                }
-                (Some(o), Some(n)) if o == n => {}
+                _ if old == spec.src => {}
                 // With a lease, nothing happens to a ref that isn't as it was at the last fetch.
                 _ if options.force_with_lease && fetched != old => {
                     let why = match (fetched, old) {
@@ -444,20 +441,15 @@ impl Repo {
                         result.status = RefStatus::RejectedLocally("the remote does not allow deleting refs".into());
                     } else {
                         result.status = RefStatus::Deleted;
-                        commands.push((old, None, spec.dst.clone()));
                     }
                 }
-                (None, Some(n)) => {
-                    result.status = RefStatus::Created;
-                    commands.push((None, Some(n), spec.dst.clone()));
-                }
+                (None, Some(_)) => result.status = RefStatus::Created,
                 (Some(o), Some(n)) => {
                     // Whoever has a tag keeps it, so one that moves is never a fast-forward.
-                    let is_tag = spec.dst.starts_with("refs/tags/");
+                    let is_tag = result.dst.starts_with("refs/tags/");
                     let fast_forward = !is_tag && self.git.has_object(o) && self.is_ancestor(o, n).unwrap_or(false);
                     if fast_forward || spec.force || options.force_with_lease {
                         result.status = RefStatus::Updated { forced: !fast_forward };
-                        commands.push((Some(o), Some(n), spec.dst.clone()));
                     } else if is_tag {
                         result.status = RefStatus::RejectedLocally(
                             "already exists: others may have this tag, so it only moves with --force".into(),
@@ -472,58 +464,80 @@ impl Repo {
                     }
                 }
             }
-            results.push(result);
+            plan.outcome.results.push(result);
         }
+        Ok(plan)
+    }
+}
 
-        let mut outcome = PushOutcome {
-            deltas: 0,
-            remote: remote_name.to_owned(),
-            url: url_display.clone(),
-            results,
-            objects_sent: 0,
-            pack_bytes: 0,
-        };
-        if commands.is_empty() || options.dry_run {
-            // Tell receive-pack there is nothing to do (a lone flush), so it exits right away
-            // instead of waiting for commands.
-            if let Ok(request) = transport.request(WriteMode::Binary, MessageKind::Flush, false) {
-                let (mut writer, _reader) = request.into_parts();
-                let _ = writer.write_all(b"0000");
-                let _ = writer.flush();
-            }
+/// What a push changes on the remote, which is connected and waits. If this is dropped, nothing is sent.
+pub struct PushPlan<'repo> {
+    repo: &'repo Repo,
+    /// `None` once the push was sent.
+    transport: Option<Box<dyn Transport + Send>>,
+    /// What the refs of the remote point to.
+    haves: Vec<ObjectId>,
+    /// The remote can do all of it or nothing.
+    atomic: bool,
+    quiet: bool,
+    outcome: PushOutcome,
+}
+
+impl Drop for PushPlan<'_> {
+    fn drop(&mut self) {
+        // Tell receive-pack there is nothing to do (a lone flush), so it exits right away
+        // instead of waiting for commands.
+        if let Some(mut transport) = self.transport.take()
+            && let Ok(request) = transport.request(WriteMode::Binary, MessageKind::Flush, false)
+        {
+            let (mut writer, _reader) = request.into_parts();
+            let _ = writer.write_all(b"0000");
+            let _ = writer.flush();
+        }
+    }
+}
+
+impl PushPlan<'_> {
+    /// What becomes of each ref, if the remote accepts it.
+    pub fn outcome(&self) -> &PushOutcome {
+        &self.outcome
+    }
+
+    /// Whether there is anything to send.
+    pub fn has_changes(&self) -> bool {
+        self.outcome.results.iter().any(RefResult::is_change)
+    }
+
+    /// Send it, and update the remote-tracking refs for what the remote accepted.
+    pub fn send(mut self) -> Result<PushOutcome> {
+        let repo = self.repo;
+        let mut outcome = std::mem::take(&mut self.outcome);
+        let commands: Vec<&RefResult> = outcome.results.iter().filter(|r| r.is_change()).collect();
+        if commands.is_empty() {
             return Ok(outcome);
         }
 
-        if let Err(err) = before_send(&url_display, &outcome.results) {
-            if let Ok(request) = transport.request(WriteMode::Binary, MessageKind::Flush, false) {
-                let (mut writer, _reader) = request.into_parts();
-                let _ = writer.write_all(b"0000");
-                let _ = writer.flush();
-            }
-            return Err(err);
-        }
-
         // ---- objects --------------------------------------------------------------------
-        let wants: Vec<ObjectId> = commands.iter().filter_map(|(_, new, _)| *new).collect();
-        let haves: Vec<ObjectId> = remote_refs.values().copied().collect();
-        let plan = if wants.is_empty() { PackPlan::default() } else { self.pack_plan(&wants, &haves)? };
+        let wants: Vec<ObjectId> = commands.iter().filter_map(|c| c.new).collect();
+        let plan = if wants.is_empty() { PackPlan::default() } else { repo.pack_plan(&wants, &self.haves)? };
 
         // ---- send -----------------------------------------------------------------------
-        let null = ObjectId::null(self.object_hash());
+        let null = ObjectId::null(repo.object_hash());
+        let mut transport = self.transport.take().expect("a plan is only sent once");
         let request = transport
             .request(WriteMode::Binary, MessageKind::Flush, false)
-            .with_context(|| format!("could not start the push to {url_display}"))?;
+            .with_context(|| format!("could not start the push to {}", outcome.url))?;
         let (mut writer, mut reader) = request.into_parts();
         let mut capabilities = vec!["report-status".to_owned()];
-        if commands.len() > 1 && has_cap("atomic") {
+        if commands.len() > 1 && self.atomic {
             capabilities.push("atomic".into());
         }
-        if has_cap("quiet") {
+        if self.quiet {
             capabilities.push("quiet".into());
         }
         capabilities.push(format!("agent=veyra/{}", env!("CARGO_PKG_VERSION")));
-        for (i, (old, new, name)) in commands.iter().enumerate() {
-            let mut line = format!("{} {} {}", old.unwrap_or(null), new.unwrap_or(null), name).into_bytes();
+        for (i, RefResult { old, new, dst, .. }) in commands.iter().enumerate() {
+            let mut line = format!("{} {} {dst}", old.unwrap_or(null), new.unwrap_or(null)).into_bytes();
             if i == 0 {
                 line.push(0);
                 line.extend_from_slice(capabilities.join(" ").as_bytes());
@@ -533,7 +547,7 @@ impl Repo {
         }
         writer.write_all(b"0000")?;
         if !wants.is_empty() {
-            let (bytes, deltas) = write_pack_with_deltas(self, &plan, &mut writer)?;
+            let (bytes, deltas) = write_pack_with_deltas(repo, &plan, &mut writer)?;
             outcome.pack_bytes = bytes;
             outcome.objects_sent = plan.objects.len();
             outcome.deltas = deltas;
@@ -578,13 +592,33 @@ impl Repo {
                 result.status = RefStatus::RejectedByRemote(reason.clone());
                 continue;
             }
-            if let Some(tracking) = tracking_ref(remote_name, &result.dst) {
+            if let Some(tracking) = tracking_ref(&outcome.remote, &result.dst) {
                 tracking_edits.push((tracking, result.new));
             }
         }
-        self.set_refs(&tracking_edits, &format!("update by push to {remote_name}"))?;
+        repo.set_refs(&tracking_edits, &format!("update by push to {}", outcome.remote))?;
         Ok(outcome)
     }
+}
+
+/// The refs that `specs` change on `remote`, which has the refs `there`.
+///
+/// What a push does on a remote can't be undone. So if one of the names is wrong, nothing is pushed at all, as in Git.
+fn destinations(specs: &[PushSpec], there: &BTreeMap<String, ObjectId>, remote: &str) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for spec in specs {
+        let dst = full_remote_name(&spec.dst, spec.src_ref.as_deref());
+        // (Git only looks up short names. A full one that isn't there has nothing to delete.)
+        if spec.src.is_none() && dst != spec.dst && !there.contains_key(&dst) {
+            bail!("there is no '{}' to delete on '{remote}', so nothing was changed there", spec.dst);
+        }
+        if !seen.insert(dst.clone()) {
+            bail!("'{dst}' is given twice, so nothing was changed on '{remote}'");
+        }
+        out.push(dst);
+    }
+    Ok(out)
 }
 
 /// `refs/heads/x` on remote `origin` is tracked locally as `refs/remotes/origin/x`.
@@ -592,71 +626,77 @@ pub fn tracking_ref(remote: &str, dst: &str) -> Option<String> {
     dst.strip_prefix("refs/heads/").map(|b| format!("refs/remotes/{remote}/{b}"))
 }
 
-/// Parse a refspec like `main`, `main:release`, `+main`, `:old-branch`, `HEAD`, `v1.0`.
-/// Returns (source spec or `None` for delete, destination full ref, force).
-pub fn parse_refspec(repo: &Repo, spec: &str) -> Result<(Option<String>, String, bool)> {
-    let (force, spec) = match spec.strip_prefix('+') {
+/// Read a refspec like `main`, `main:release`, `+main`, `:old-branch`, `HEAD`, `v1.0`, and look up its source.
+pub fn parse_refspec(repo: &Repo, refspec: &str) -> Result<PushSpec> {
+    let (force, spec) = match refspec.strip_prefix('+') {
         Some(s) => (true, s),
-        None => (false, spec),
+        None => (false, refspec),
     };
     let (src, dst) = match spec.split_once(':') {
         Some((s, d)) => (s, Some(d)),
         None => (spec, None),
     };
+    match dst {
+        None | Some("") if src.is_empty() => bail!("empty refspec"),
+        Some("") => {
+            bail!(
+                "invalid refspec '{refspec}': nothing after the colon\n  hint: to push to the same name, leave the colon out"
+            )
+        }
+        Some(dst) => {
+            gix::validate::reference::name_partial(dst.into())
+                .map_err(|err| anyhow!("invalid refspec '{refspec}': {err}"))?;
+        }
+        None => {}
+    }
     if src.is_empty() {
-        let dst = dst.filter(|d| !d.is_empty()).context("empty refspec")?;
-        return Ok((None, full_remote_name(repo, dst, dst)?, force));
+        let dst = dst.unwrap_or_default().to_owned();
+        return Ok(PushSpec { src: None, src_ref: None, src_label: String::new(), dst, force });
     }
-    if dst == Some("") {
-        let plus = if force { "+" } else { "" };
-        bail!(
-            "invalid refspec '{plus}{src}:': nothing after the colon\n  hint: to push to the same name, leave the colon out"
-        );
-    }
-    let src_full = if src == "HEAD" {
+    let src_ref = if src == "HEAD" {
         match repo.head_state()? {
-            crate::HeadState::Branch { name, .. } => name.to_str_lossy().into_owned(),
-            crate::HeadState::Detached(_) => {
-                let dst = dst.context("HEAD is detached; name the destination, e.g. HEAD:refs/heads/topic")?;
-                return Ok((Some("HEAD".into()), full_remote_name(repo, dst, dst)?, force));
+            crate::HeadState::Branch { name, .. } => Some(name.to_str_lossy().into_owned()),
+            crate::HeadState::Detached(_) if dst.is_none() => {
+                bail!("HEAD is detached; name the destination, e.g. HEAD:refs/heads/topic")
             }
+            crate::HeadState::Detached(_) => None,
         }
     } else if repo.ref_target(&format!("refs/heads/{src}"))?.is_some() {
-        format!("refs/heads/{src}")
+        Some(format!("refs/heads/{src}"))
     } else if repo.ref_target(&format!("refs/tags/{src}"))?.is_some() {
-        format!("refs/tags/{src}")
+        Some(format!("refs/tags/{src}"))
     } else if src.starts_with("refs/") {
-        src.to_owned()
+        Some(src.to_owned())
     } else {
+        None
+    };
+    let dst = match (dst, &src_ref) {
+        (Some(dst), _) => dst.to_owned(),
+        (None, Some(full)) => full.clone(),
         // A commit-ish (e.g. a hash) requires an explicit destination.
-        let dst = dst.with_context(|| {
-            format!("'{src}' is not a branch or tag; give a destination like {src}:refs/heads/<name>")
-        })?;
-        repo.rev_parse(src)?;
-        return Ok((Some(src.to_owned()), full_remote_name(repo, dst, dst)?, force));
+        (None, None) => bail!("'{src}' is not a branch or tag; give a destination like {src}:refs/heads/<name>"),
     };
-    let dst_full = match dst {
-        Some(d) => full_remote_name(repo, d, &src_full)?,
-        None => src_full.clone(),
-    };
-    Ok((Some(src_full), dst_full, force))
+    let name = src_ref.as_deref().unwrap_or(src);
+    let id = repo.rev_parse(name)?;
+    Ok(PushSpec { src: Some(id), src_label: crate::refs::shorten(name).to_owned(), src_ref, dst, force })
 }
 
 /// Expand a short destination like `main` into `refs/heads/main` (or `refs/tags/x` when the
 /// source is a tag).
-fn full_remote_name(_repo: &Repo, dst: &str, src_full: &str) -> Result<String> {
+fn full_remote_name(dst: &str, src_ref: Option<&str>) -> String {
     if dst.starts_with("refs/") {
-        return Ok(dst.to_owned());
+        dst.to_owned()
+    } else if src_ref.is_some_and(|src| src.starts_with("refs/tags/")) {
+        format!("refs/tags/{dst}")
+    } else {
+        format!("refs/heads/{dst}")
     }
-    if src_full.starts_with("refs/tags/") {
-        return Ok(format!("refs/tags/{dst}"));
-    }
-    Ok(format!("refs/heads/{dst}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stash::tests::Fixture;
 
     #[test]
     fn pkt_lines_have_a_hex_length_prefix() {
@@ -666,19 +706,62 @@ mod tests {
 
     #[test]
     fn a_refspec_needs_something_after_the_colon() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let fx = Fixture::new();
+        let read = |refspec: &str| match parse_refspec(&fx.repo, refspec) {
+            Ok(s) => Ok((s.src_ref, s.dst, s.force)),
+            Err(err) => Err(err.to_string()),
+        };
         for spec in ["main:", "+main:", "HEAD:", "refs/heads/main:"] {
-            let err = parse_refspec(&repo, spec).unwrap_err().to_string();
-            assert!(err.contains(&format!("invalid refspec '{spec}'")), "{spec}: {err}");
+            let err = read(spec).unwrap_err();
+            assert!(err.contains(&format!("invalid refspec '{spec}': nothing after the colon")), "{err}");
         }
         for spec in ["", ":", "+", "+:"] {
-            assert_eq!(parse_refspec(&repo, spec).unwrap_err().to_string(), "empty refspec", "{spec}");
+            assert_eq!(read(spec).unwrap_err(), "empty refspec", "{spec}");
         }
-        assert_eq!(parse_refspec(&repo, ":main").unwrap(), (None, "refs/heads/main".into(), false));
+        for spec in ["main:a..b", "main:refs/heads/", "main:/x", "main:@", ":a..b", "main:refs/heads/*"] {
+            let err = read(spec).unwrap_err();
+            assert!(err.contains(&format!("invalid refspec '{spec}'")), "{err}");
+        }
+        assert_eq!(read(":main").unwrap(), (None, "main".into(), false));
         let main = Some("refs/heads/main".to_owned());
-        assert_eq!(parse_refspec(&repo, "HEAD").unwrap(), (main.clone(), "refs/heads/main".into(), false));
-        assert_eq!(parse_refspec(&repo, "+HEAD:x").unwrap(), (main, "refs/heads/x".into(), true));
+        assert_eq!(read("HEAD").unwrap(), (main.clone(), "refs/heads/main".into(), false));
+        assert_eq!(read("+HEAD:x").unwrap(), (main, "x".into(), true));
+    }
+
+    /// `destinations` of `<source ref>:<destination>` (nothing before the colon deletes), on a remote with these refs.
+    fn dsts(there: &[&str], specs: &[&str]) -> Result<String, String> {
+        let id = ObjectId::null(gix::hash::Kind::Sha1);
+        let there = there.iter().map(|name| ((*name).to_owned(), id)).collect();
+        let spec = |spec: &&str| {
+            let (src, dst) = spec.split_once(':').unwrap();
+            let src_ref = (!src.is_empty()).then(|| src.to_owned());
+            PushSpec {
+                src: src_ref.as_ref().map(|_| id),
+                src_ref,
+                src_label: src.into(),
+                dst: dst.into(),
+                force: false,
+            }
+        };
+        let specs: Vec<_> = specs.iter().map(spec).collect();
+        destinations(&specs, &there, "origin").map(|dsts| dsts.join(" ")).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn one_wrong_destination_is_an_error_for_all() {
+        const THERE: &[&str] = &["refs/heads/main", "refs/heads/x"];
+        let ok = |specs: &[&str]| dsts(THERE, specs).unwrap();
+        assert_eq!(ok(&[":main", "refs/heads/new:new", ":x"]), "refs/heads/main refs/heads/new refs/heads/x");
+        assert_eq!(ok(&[":x", ":refs/heads/nosuch"]), "refs/heads/x refs/heads/nosuch", "a full name is clear");
+        for (specs, why) in [
+            (&[":main", ":nosuch"][..], "there is no 'nosuch' to delete on 'origin'"),
+            (&[":nosuch", "refs/heads/x:x"], "there is no 'nosuch' to delete on 'origin'"),
+            (&[":x", ":refs/heads/x"], "'refs/heads/x' is given twice"),
+            (&["refs/heads/x:x", "refs/heads/main:x"], "'refs/heads/x' is given twice"),
+        ] {
+            let err = dsts(THERE, specs).unwrap_err();
+            assert!(err.starts_with(why) && err.contains("nothing was changed"), "{specs:?}: {err}");
+        }
     }
 
     #[test]

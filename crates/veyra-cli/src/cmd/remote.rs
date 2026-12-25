@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use veyra_core::Repo;
 use veyra_core::merge::MergeOutcome;
-use veyra_core::push::PushSpec;
+use veyra_core::push::{PushOptions, PushOutcome, PushSpec, RefStatus};
 
 use super::journal;
 use super::repo::quoted;
@@ -141,13 +141,8 @@ pub fn pull(ctx: &Ctx, remote: Option<String>, branch: Option<String>, ff_only: 
 
 /// A refspec as what to send: with the object that it means now.
 fn push_spec(repo: &Repo, refspec: &str, force: bool) -> Result<PushSpec> {
-    let (src, dst, plus) = veyra_core::push::parse_refspec(repo, refspec)?;
-    Ok(PushSpec {
-        src: src.as_deref().map(|s| repo.rev_parse(s)).transpose()?,
-        src_label: src.as_deref().map(|s| veyra_core::refs::shorten(s).to_owned()).unwrap_or_default(),
-        dst,
-        force: plus || force,
-    })
+    let spec = veyra_core::push::parse_refspec(repo, refspec)?;
+    Ok(PushSpec { force: spec.force || force, ..spec })
 }
 
 /// What a push to `remote` sends if the command line doesn't say it: what `remote.<name>.push` says, else the current
@@ -224,7 +219,8 @@ fn default_specs(repo: &Repo, remote: &str, branch: Option<&str>, force: bool) -
         ),
     };
     let dst = if to.starts_with("refs/") { to } else { format!("refs/heads/{to}") };
-    Ok(vec![PushSpec { src: Some(tip), src_label: branch.to_owned(), dst, force }])
+    let src_ref = Some(format!("refs/heads/{branch}"));
+    Ok(vec![PushSpec { src: Some(tip), src_ref, src_label: branch.to_owned(), dst, force }])
 }
 
 /// The remote that `push` goes to with these arguments on this `branch`, and what it sends there.
@@ -263,23 +259,36 @@ fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(S
     }
     let mut specs = Vec::new();
     for raw in &args.refspecs {
-        let raw = if args.delete { format!(":{}", raw.trim_start_matches(':')) } else { raw.clone() };
-        specs.push(push_spec(repo, &raw, args.force)?);
+        if args.delete && (raw.is_empty() || raw.contains(':')) {
+            bail!("--delete takes the names of what to delete on the remote, not '{raw}'");
+        }
+        let refspec = if args.delete { format!(":{raw}") } else { raw.clone() };
+        specs.push(push_spec(repo, &refspec, args.force)?);
     }
     if args.tags {
         for (name, id) in repo.tags()? {
             let full = format!("refs/tags/{name}");
             if !specs.iter().any(|s| s.dst == full) {
-                specs.push(PushSpec { src: Some(id), src_label: name, dst: full, force: args.force });
+                let src_ref = Some(full.clone());
+                specs.push(PushSpec { src: Some(id), src_ref, src_label: name, dst: full, force: args.force });
             }
         }
     }
     Ok((remote, specs))
 }
 
-pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
-    use veyra_core::push::{PushOptions, RefStatus};
+/// The pre-push hook: `<remote> <url>`, stdin lines `<local ref> <local sha> <remote ref> <remote sha>`.
+fn pre_push(repo: &Repo, plan: &PushOutcome) -> Result<()> {
+    let null = veyra_core::ObjectId::null(repo.object_hash());
+    let mut stdin = String::new();
+    for r in plan.results.iter().filter(|r| r.is_change()) {
+        let local_ref = if r.new.is_some() { r.src_label.as_str() } else { "(delete)" };
+        stdin.push_str(&format!("{local_ref} {} {} {}\n", r.new.unwrap_or(null), r.dst, r.old.unwrap_or(null)));
+    }
+    repo.run_hook("pre-push", &[&plan.remote, &plan.url], Some(stdin.as_bytes())).map(|_| ())
+}
 
+pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     let repo = ctx.repo()?;
     let current = repo.head_state()?.branch_short().map(str::to_owned);
     let (remote_name, specs) = what_to_push(&repo, current.as_deref(), &args)?;
@@ -287,30 +296,21 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
         ctx.confirm_destructive("push --force")?;
     }
 
-    let options = PushOptions { force_with_lease: args.force_with_lease, dry_run: args.dry_run };
-    let run = || {
-        // pre-push hook: `<remote> <url>`, stdin lines `<local ref> <local sha> <remote ref> <remote sha>`.
-        let mut pre_push = |url: &str, plan: &[veyra_core::push::RefResult]| -> Result<()> {
-            let null = veyra_core::ObjectId::null(repo.object_hash());
-            let mut stdin = String::new();
-            for r in plan
-                .iter()
-                .filter(|r| matches!(r.status, RefStatus::Created | RefStatus::Updated { .. } | RefStatus::Deleted))
-            {
-                let local_ref = if r.new.is_some() { r.src_label.as_str() } else { "(delete)" };
-                stdin.push_str(&format!("{local_ref} {} {} {}\n", r.new.unwrap_or(null), r.dst, r.old.unwrap_or(null)));
+    let options = PushOptions { force_with_lease: args.force_with_lease };
+    let plan = repo.plan_push(&remote_name, &specs, &options)?;
+    let outcome = if args.dry_run {
+        // This changes nothing, so it leaves no journal entry (one would claim refs were updated).
+        plan.outcome().clone()
+    } else {
+        journal(ctx, &repo, "push", false, || {
+            if plan.has_changes() && !args.no_verify {
+                pre_push(&repo, plan.outcome())?;
             }
-            if args.no_verify {
-                return Ok(());
-            }
-            repo.run_hook("pre-push", &[&remote_name, url], Some(stdin.as_bytes())).map(|_| ())
-        };
-        let o = repo.push(&remote_name, &specs, &options, &mut pre_push)?;
-        let accepted = o.results.iter().filter(|r| r.is_success() && r.status != RefStatus::UpToDate).count();
-        Ok((o, format!("push to {remote_name}: {accepted} ref(s) updated")))
+            let o = plan.send()?;
+            let accepted = o.results.iter().filter(|r| r.is_change()).count();
+            Ok((o, format!("push to {remote_name}: {accepted} ref(s) updated")))
+        })?
     };
-    // A dry run changes nothing, so it leaves no journal entry (one would claim refs were updated).
-    let outcome = if args.dry_run { run()?.0 } else { journal(ctx, &repo, "push", false, run)? };
 
     if ctx.json {
         ui::json(&json!({
@@ -329,6 +329,7 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
             let arrow = if r.src_label.is_empty() { dst.to_owned() } else { format!("{} -> {dst}", r.src_label) };
             let short = |o: Option<veyra_core::ObjectId>| o.map(|o| veyra_core::short(&o)).unwrap_or_default();
             let line = match &r.status {
+                RefStatus::UpToDate if r.new.is_none() => format!(" = {:<17} {dst}", "[not there]"),
                 RefStatus::UpToDate => format!(" = {:<17} {arrow}", "[up to date]"),
                 RefStatus::Created if r.dst.starts_with("refs/tags/") => {
                     ui::green(&format!(" * {:<17} {arrow}", "[new tag]"))
@@ -366,15 +367,15 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     if args.set_upstream && !args.dry_run {
         let config = repo.config_path(veyra_core::config::Scope::Local)?;
         for (spec, result) in specs.iter().zip(&outcome.results) {
-            if !result.is_success() || !spec.dst.starts_with("refs/heads/") {
+            if !result.is_success() || !result.dst.starts_with("refs/heads/") {
                 continue;
             }
             let Some(branch) = current.as_ref().filter(|b| spec.src_label == **b) else { continue };
             veyra_core::config::set_in_file(&config, &format!("branch.{branch}.remote"), &remote_name)?;
-            veyra_core::config::set_in_file(&config, &format!("branch.{branch}.merge"), &spec.dst)?;
+            veyra_core::config::set_in_file(&config, &format!("branch.{branch}.merge"), &result.dst)?;
             anstream::println!(
                 "branch '{branch}' set up to track '{remote_name}/{}'.",
-                veyra_core::refs::shorten(&spec.dst)
+                veyra_core::refs::shorten(&result.dst)
             );
         }
     }

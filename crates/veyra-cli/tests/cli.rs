@@ -1162,6 +1162,18 @@ fn push_differs_from_git(env: &Env, before: &[&str], settings: &[&str], command:
 /// What happens before a push that is refused, the settings, the command, and what it says or proposes.
 type Refusal<'a> = (&'a [&'a str], &'a [&'a str], &'a str, &'a [&'a str]);
 
+/// `None` if Git and Veyra both refuse a push and change nothing, and Veyra says what it should.
+fn push_isnt_refused_like_git(env: &Env, (before, settings, command, says): &Refusal) -> Option<String> {
+    let [git, veyra] = [false, true].map(|veyra| push_in_copy(env, veyra, before, settings, command));
+    let missing: Vec<_> = says.iter().filter(|s| !veyra.said.contains(**s)).collect();
+    (git.ok || git.changed || veyra.ok || veyra.changed || !missing.is_empty()).then(|| {
+        format!(
+            "{before:?} {settings:?} {command}: git {} (changed: {}), veyra {} (changed: {}), doesn't say {missing:?}:\n{}\n{}",
+            git.ok, git.changed, veyra.ok, veyra.changed, veyra.said, veyra.published
+        )
+    })
+}
+
 /// A push that doesn't say what it pushes is refused if that isn't clear. It moved `main` before, or deleted it.
 #[test]
 fn push_refuses_to_guess_like_git() {
@@ -1228,16 +1240,7 @@ fn push_refuses_to_guess_like_git() {
         (&["switch -q --detach"], &[], "push origin HEAD:", &["'HEAD:'"]),
         (&[], &[], "push origin feature main:", &["'main:'"]),
     ];
-    assert_all(cases, |(before, settings, command, says)| {
-        let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, before, settings, command));
-        let missing: Vec<_> = says.iter().filter(|s| !veyra.said.contains(**s)).collect();
-        (git.ok || git.changed || veyra.ok || veyra.changed || !missing.is_empty()).then(|| {
-            format!(
-                "{before:?} {settings:?} {command}: git {} (changed: {}), veyra {} (changed: {}), doesn't say {missing:?}:\n{}\n{}",
-                git.ok, git.changed, veyra.ok, veyra.changed, veyra.said, veyra.published
-            )
-        })
-    });
+    assert_all(cases, |refusal| push_isnt_refused_like_git(&env, refusal));
 }
 
 /// What a refused push proposes works as it is, and does the same in Git.
@@ -1423,6 +1426,80 @@ fn push_with_a_lease_and_of_moved_tags_like_git() {
         assert!(git.ok && !git.published.contains(&theirs), "{command}: {}\n{}", git.said, git.published);
         assert!(!veyra.ok && veyra.published.contains(&theirs), "{command}: {}\n{}", veyra.said, veyra.published);
     }
+}
+
+/// If one name is wrong, nothing at all is pushed or deleted. `push --delete origin main nosuch` deleted `main`.
+#[test]
+fn one_wrong_name_stops_the_whole_push_like_git() {
+    require_git!();
+    // `x` is on the remote.
+    const X: &[&str] = &["push -q origin main:x"];
+    const NOSUCH: &[&str] = &["there is no 'nosuch' to delete on 'origin'"];
+    const TWICE: &[&str] = &["'refs/heads/x' is given twice"];
+    const NAMES: &[&str] = &["--delete takes the names"];
+    let env = feature_from_main();
+    let cases: &[Refusal] = &[
+        // Something to delete that isn't there.
+        (&[], &[], "push --delete origin main nosuch", NOSUCH),
+        (&[], &[], "push --delete origin nosuch main", NOSUCH),
+        (&[], &[], "push --delete origin nosuch", NOSUCH),
+        (&[], &[], "push origin feature :nosuch", NOSUCH),
+        (&[], &[], "push origin :nosuch feature:x", NOSUCH),
+        (&[], &[], "push --force --delete origin main nosuch", NOSUCH),
+        (&[], &[], "push --force-with-lease --delete origin main nosuch", NOSUCH),
+        (&[], &[], "push --dry-run --delete origin main nosuch", NOSUCH),
+        (&[], &[], "push --json --delete origin main nosuch", NOSUCH),
+        (&["tag v1"], &[], "push --tags origin :nosuch", NOSUCH),
+        (&["push -q fork main:nosuch"], &[], "push --delete origin main nosuch", NOSUCH),
+        (&["update-ref refs/remotes/origin/nosuch main"], &[], "push --delete origin main nosuch", NOSUCH),
+        (&[], &["remote.origin.push=theirs", "remote.origin.push=:nosuch"], "push", NOSUCH),
+        // The same ref twice.
+        (&[], &[], "push origin feature:x theirs:x", TWICE),
+        (X, &[], "push origin feature:x :x", TWICE),
+        (X, &[], "push --delete origin x x", TWICE),
+        (X, &[], "push --delete origin x refs/heads/x", TWICE),
+        (&[], &[], "push origin feature feature", &["'refs/heads/feature' is given twice"]),
+        (&[], &[], "push origin HEAD +feature", &["'refs/heads/feature' is given twice"]),
+        (&[], &["remote.origin.push=HEAD:x", "remote.origin.push=theirs:x"], "push", TWICE),
+        // A source that isn't there, and refspecs that aren't any.
+        (&[], &[], "push origin feature nosuch", &["'nosuch'"]),
+        (&[], &[], "push origin feature nosuch:x", &["'nosuch'"]),
+        (&[], &[], "push origin feature refs/heads/nosuch", &["'refs/heads/nosuch'"]),
+        (&[], &[], "push origin feature theirs:a..b", &["'theirs:a..b'"]),
+        (&[], &[], "push origin feature theirs:refs/heads/", &["'theirs:refs/heads/'"]),
+        (&[], &[], "push origin feature theirs:@", &["'theirs:@'"]),
+        (&[], &[], "push origin feature :a..b", &["':a..b'"]),
+        // `--delete` takes names, and not refspecs.
+        (X, &[], "push --delete origin x :main", NAMES),
+        (X, &[], "push --delete origin x main:nosuch", NAMES),
+        (X, &[], "push --delete origin x ", NAMES),
+        (X, &[], "push --delete origin x +main", &["there is no '+main' to delete"]),
+        (X, &[], "push --delete origin x a..b", &["':a..b'"]),
+    ];
+    assert_all(cases, |refusal| push_isnt_refused_like_git(&env, refusal));
+}
+
+/// What isn't wrong, but not allowed as it is, only stops that ref.
+#[test]
+fn a_rejected_ref_doesnt_stop_the_others_like_git() {
+    require_git!();
+    const X: &[&str] = &["push -q origin feature:x"];
+    const STALE: &[&str] = &["push -q origin feature:x", "-C ../origin update-ref refs/heads/x main"];
+    let env = feature_from_main();
+    let cases: &[(&[&str], &str)] = &[
+        (X, "push origin theirs:x feature"),
+        (X, "push origin feature theirs:x"),
+        (X, "push --dry-run origin feature theirs:x"),
+        (STALE, "push --force-with-lease origin theirs:x theirs"),
+        (STALE, "push --force-with-lease --delete origin x main"),
+        (&["tag v1 main", "push -q origin v1", "tag -f v1 feature"], "push origin v1 feature"),
+        // With its full name, it is clear what is meant, and there is nothing to delete.
+        (&[], "push --delete origin refs/heads/nosuch"),
+        (&[], "push origin feature :refs/heads/nosuch"),
+        (X, "push --delete origin refs/heads/nosuch x"),
+        (X, "push --delete origin x refs/tags/nosuch"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
 }
 
 #[test]

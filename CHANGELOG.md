@@ -3,6 +3,15 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.3.39
+
+- **Fixed: `push` with one wrong name among several still did the rest.** `push --delete origin main nosuch` deleted `main`,
+  although the remote has no `nosuch`, and `push origin feature :nosuch` pushed `feature`. This is in every version up to
+  1.3.38, and what a push does to a remote can't be undone. Now, as in Git, nothing is sent if one of the names to delete
+  isn't there, or if the same branch or tag is given twice. An invalid refspec is named, and `--delete` refuses anything with
+  a colon: `push --delete origin :main` deleted `main`. What is only rejected, such as a branch that has other commits on the
+  remote, still doesn't keep the others from being pushed.
+
 ## 1.3.38
 
 - **Fixed: `push` without a branch name could move or delete the wrong branch on the remote, `main` included.** This is in

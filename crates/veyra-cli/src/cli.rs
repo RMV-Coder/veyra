@@ -1422,7 +1422,7 @@ pub struct PushArgs {
     /// Also push all tags.
     #[arg(long)]
     pub tags: bool,
-    /// Delete the named remote refs.
+    /// Delete the named branches and tags on the remote. If one of them isn't there, nothing is deleted.
     #[arg(short, long, conflicts_with = "tags")]
     pub delete: bool,
     /// Show what would be pushed without sending anything.
