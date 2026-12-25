@@ -270,7 +270,7 @@ fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(S
         for (name, id) in repo.tags()? {
             let full = format!("refs/tags/{name}");
             if !specs.iter().any(|s| s.dst == full) {
-                specs.push(PushSpec { src: Some(id), src_label: name, dst: full, force: false });
+                specs.push(PushSpec { src: Some(id), src_label: name, dst: full, force: args.force });
             }
         }
     }

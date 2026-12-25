@@ -1358,6 +1358,73 @@ fn push_that_names_nothing_differs_from_git_as_documented() {
     }
 }
 
+/// A lease counts for every change, also if a branch is deleted, or made again after it was deleted there. And a tag that is
+/// published only moves with `--force`, also if the new commit comes after the old one.
+#[test]
+fn push_with_a_lease_and_of_moved_tags_like_git() {
+    require_git!();
+    // `topic` was pushed. Then somebody else moved it, or deleted it.
+    const PUSHED: &[&str] = &["push -q origin feature:topic"];
+    const MOVED: &[&str] = &["push -q origin feature:topic", "-C ../origin update-ref refs/heads/topic main"];
+    const GONE: &[&str] = &["push -q origin feature:topic", "-C ../origin update-ref -d refs/heads/topic"];
+    const NEVER_FETCHED: &[&str] = &["push -q origin feature:topic", "update-ref -d refs/remotes/origin/topic"];
+    // `v1` was published. Then it was moved here: forward, back, or to another tag object for the same commit.
+    const FORWARD: &[&str] = &["tag v1 main", "push -q origin v1", "tag -f v1 feature"];
+    const BACK: &[&str] = &["tag v1 feature", "push -q origin v1", "tag -f v1 main"];
+    const SAME_COMMIT: &[&str] = &["push -q origin one:refs/tags/v1", "update-ref refs/tags/v1 two"];
+    let env = feature_from_main();
+    env.steps(&["tag -a -m one one main", "tag -a -m two two main"]);
+    let cases: &[(&[&str], &str)] = &[
+        (PUSHED, "push --force-with-lease origin :topic"),
+        (PUSHED, "push --force-with-lease origin theirs:topic"),
+        (MOVED, "push --force-with-lease origin :topic"),
+        (MOVED, "push --force-with-lease --delete origin topic"),
+        (MOVED, "push --force-with-lease --dry-run origin :topic"),
+        (MOVED, "push --force-with-lease origin feature:topic"),
+        (GONE, "push --force-with-lease origin feature:topic"),
+        (GONE, "push origin feature:topic"),
+        (NEVER_FETCHED, "push --force-with-lease origin :topic"),
+        (NEVER_FETCHED, "push --force-with-lease origin theirs:topic"),
+        (&[], "push --force-with-lease origin theirs"),
+        (&["tag v1"], "push --force-with-lease --tags"),
+        (FORWARD, "push --force-with-lease origin v1"),
+        (FORWARD, "push --force-with-lease origin :refs/tags/v1"),
+        (FORWARD, "push origin :refs/tags/v1"),
+        (FORWARD, "push origin v1"),
+        (FORWARD, "push origin refs/tags/v1"),
+        (FORWARD, "push origin HEAD:refs/tags/v1"),
+        (FORWARD, "push --tags"),
+        (FORWARD, "push --tags origin feature"),
+        (FORWARD, "push origin +v1"),
+        (FORWARD, "push --force origin v1"),
+        (FORWARD, "push --force --tags"),
+        (BACK, "push origin v1"),
+        (BACK, "push --force --tags"),
+        (SAME_COMMIT, "push origin v1"),
+        (SAME_COMMIT, "push --force origin v1"),
+        (&["tag v1", "push -q origin v1"], "push origin v1"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
+    for (before, command, says) in [
+        (FORWARD, "push origin v1", "already exists: others may have this tag, so it only moves with --force"),
+        (MOVED, "push --force-with-lease origin :topic", "stale info: the remote changed"),
+        (GONE, "push --force-with-lease origin feature:topic", "stale info: it was deleted on the remote"),
+        (NEVER_FETCHED, "push --force-with-lease origin :topic", "stale info: there is no remote-tracking branch"),
+        (FORWARD, "push --force-with-lease origin v1", "stale info: there is no remote-tracking branch"),
+    ] {
+        let said = push_in_copy(&env, true, before, &[], command).said;
+        assert!(said.contains(says) && !said.contains("pull"), "{before:?} {command}: {said}");
+    }
+
+    // On purpose: with `--force` or `+` as well, Git forgets about the lease.
+    let theirs = format!("origin heads/topic {}", env.git(&["rev-parse", "main"]));
+    for command in ["push --force-with-lease --force origin :topic", "push --force-with-lease origin +feature:topic"] {
+        let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, MOVED, &[], command));
+        assert!(git.ok && !git.published.contains(&theirs), "{command}: {}\n{}", git.said, git.published);
+        assert!(!veyra.ok && veyra.published.contains(&theirs), "{command}: {}\n{}", veyra.said, veyra.published);
+    }
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();

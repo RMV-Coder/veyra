@@ -1410,10 +1410,10 @@ pub struct PushArgs {
     /// Refspecs: `main`, `main:release`, `+main`, `:old` (delete). Default: the current branch, to the same name, unless
     /// `remote.<name>.push` or `push.default` says otherwise. If its upstream has another name, say which one is meant.
     pub refspecs: Vec<String>,
-    /// Allow non-fast-forward updates (prefer --force-with-lease).
+    /// Allow non-fast-forward updates (prefer --force-with-lease), and move tags.
     #[arg(short, long)]
     pub force: bool,
-    /// Overwrite only if the remote still has what we last fetched.
+    /// Overwrite or delete only if the remote still has what we last fetched.
     #[arg(long)]
     pub force_with_lease: bool,
     /// Remember the remote branch as upstream (`branch.<name>.remote/merge`).

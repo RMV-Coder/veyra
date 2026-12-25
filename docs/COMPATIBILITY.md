@@ -62,6 +62,10 @@ and what is not supported yet.
   remote-tracking refs and the upstreams. What is refused may change nothing, not even Veyra's journal. Deliberate
   differences: a branch without an upstream goes to the branch of the same name, while Git refuses; and what pushes several
   branches at once (`push.default=matching`, and `*`, `:` or `^…` in `remote.<name>.push`) is refused.
+* **Leases and published tags.** The suite moves or deletes a branch on the remote after it was fetched, and moves a tag
+  here after it was published, and compares the success, the refs of the remotes and the remote-tracking refs after `push`
+  with `--force-with-lease`, `--force`, `+`, `--delete` and `--tags`, and without. One deliberate difference: together with
+  `--force` or `+`, the lease still counts, while Git forgets about it.
 * **Paths with wildcard characters.** The suite gives Git and Veyra the same arguments for a
   directory called `[id]` next to `i`, `a` and `b` (the file, the directory, `./`, `..`, real
   wildcards such as `src/[ab]/page.tsx`, from inside the directory, and patterns that match

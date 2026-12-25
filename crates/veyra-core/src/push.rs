@@ -5,8 +5,8 @@
 //!
 //! 1. Handshake for `git-receive-pack` (protocol v0/v1 — v2 has no push). The server advertises
 //!    its refs and capabilities. Authentication goes through the configured credential helpers.
-//! 2. Plan: for every refspec, compare the remote's value with ours. Non-fast-forward updates are
-//!    rejected unless forced; `--force-with-lease` checks the remote still has what we last fetched.
+//! 2. Plan: for every refspec, compare the remote's value with ours. Non-fast-forward updates, and tags
+//!    that move, are rejected unless forced; `--force-with-lease` checks the remote still has what we last fetched.
 //! 3. Send `<old> <new> <ref>` command pkt-lines, a flush, then a packfile with every object the
 //!    remote is missing.
 //! 4. Read the `report-status` response and update remote-tracking refs for what was accepted.
@@ -33,14 +33,14 @@ pub struct PushSpec {
     pub src_label: String,
     /// Full remote ref name, e.g. `refs/heads/main`.
     pub dst: String,
-    /// Allow non-fast-forward updates (`+refspec` or `--force`).
+    /// Allow updates that aren't a fast-forward, and tags that move (`+refspec` or `--force`).
     pub force: bool,
 }
 
 /// How to push.
 #[derive(Debug, Clone, Default)]
 pub struct PushOptions {
-    /// Only overwrite a remote ref if it still points where our remote-tracking ref says.
+    /// Only change, delete or create a remote ref if it still is what our remote-tracking ref says.
     pub force_with_lease: bool,
     /// Plan and report, but send nothing.
     pub dry_run: bool,
@@ -424,11 +424,21 @@ impl Repo {
                 new: spec.src,
                 status: RefStatus::UpToDate,
             };
+            let fetched = tracking_ref(remote_name, &spec.dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
             match (old, spec.src) {
                 (None, None) => {
                     result.status = RefStatus::RejectedLocally("remote ref does not exist".into());
                 }
                 (Some(o), Some(n)) if o == n => {}
+                // With a lease, nothing happens to a ref that isn't as it was at the last fetch.
+                _ if options.force_with_lease && fetched != old => {
+                    let why = match (fetched, old) {
+                        (None, _) => "there is no remote-tracking branch to compare it with",
+                        (_, None) => "it was deleted on the remote since your last fetch",
+                        _ => "the remote changed since your last fetch",
+                    };
+                    result.status = RefStatus::RejectedLocally(format!("stale info: {why}"));
+                }
                 (_, None) => {
                     if !has_cap("delete-refs") {
                         result.status = RefStatus::RejectedLocally("the remote does not allow deleting refs".into());
@@ -442,27 +452,16 @@ impl Repo {
                     commands.push((None, Some(n), spec.dst.clone()));
                 }
                 (Some(o), Some(n)) => {
-                    let lease = if options.force_with_lease {
-                        let tracking = tracking_ref(remote_name, &spec.dst);
-                        let expected = match &tracking {
-                            Some(t) => self.ref_target(t)?,
-                            None => None,
-                        };
-                        Some(expected == Some(o))
-                    } else {
-                        None
-                    };
-                    let fast_forward = self.git.has_object(o) && self.is_ancestor(o, n).unwrap_or(false);
-                    let forced_ok = spec.force && lease != Some(false);
-                    if fast_forward && lease != Some(false) {
-                        result.status = RefStatus::Updated { forced: false };
+                    // Whoever has a tag keeps it, so one that moves is never a fast-forward.
+                    let is_tag = spec.dst.starts_with("refs/tags/");
+                    let fast_forward = !is_tag && self.git.has_object(o) && self.is_ancestor(o, n).unwrap_or(false);
+                    if fast_forward || spec.force || options.force_with_lease {
+                        result.status = RefStatus::Updated { forced: !fast_forward };
                         commands.push((Some(o), Some(n), spec.dst.clone()));
-                    } else if forced_ok || (options.force_with_lease && lease == Some(true)) {
-                        result.status = RefStatus::Updated { forced: true };
-                        commands.push((Some(o), Some(n), spec.dst.clone()));
-                    } else if lease == Some(false) {
-                        result.status =
-                            RefStatus::RejectedLocally("stale info: the remote changed since your last fetch".into());
+                    } else if is_tag {
+                        result.status = RefStatus::RejectedLocally(
+                            "already exists: others may have this tag, so it only moves with --force".into(),
+                        );
                     } else if !self.git.has_object(o) {
                         result.status =
                             RefStatus::RejectedLocally("fetch first: the remote has commits you don't have".into());

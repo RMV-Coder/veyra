@@ -23,6 +23,11 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   settings, nothing changes either for a branch that has no upstream, or one with the same name.
   If this happened to you: the push printed `<old>..<new>  feature -> main`, and `veyra push --force-with-lease origin <old>:main`
   brings `main` back. After a deletion, `veyra push origin main` pushes your own `main` again.
+- **Fixed: `push --force-with-lease` deleted a branch that had changed on the remote since the last fetch,** and made one
+  again that was deleted there. The lease now counts for every change, as in Git.
+- **Fixed: `push` moved a tag that the remote already had, without `--force`,** if the new commit comes after the old one,
+  `push --tags` included. Like Git, it now refuses that, because others keep the tag that they have. `push --force --tags`
+  moves tags, which it only did for some.
 - **Fixed: changes that `--autostash` had put aside could be lost (data loss).** This is in 1.3.37 and earlier. If a rebase
   or merge that Git had begun with `--autostash` (or `rebase.autoStash`, `merge.autoStash`) stopped on a conflict, and
   Veyra ended it, the uncommitted changes from before it were gone from the files and in no stash entry, and nothing said
