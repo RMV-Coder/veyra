@@ -6673,7 +6673,7 @@ impl Env {
         let tmp = tempfile::tempdir().unwrap();
         let env = Env { repo: tmp.path().join("repo"), home: self.home.clone(), _tmp: tmp };
         copy_dir(&self.repo, &env.repo);
-        env.git(&["update-index", "-q", "--refresh"]);
+        env.git(&["update-index", "-q", "--unmerged", "--refresh"]);
         env
     }
 
@@ -11252,6 +11252,31 @@ impl Env {
 
     fn stashes(&self) -> String {
         self.git(&["stash", "list", "--format=%gd %gs"])
+    }
+}
+
+/// `git merge --abort` only takes back what the merge did. So does Veyra, also if Git began it and did more just before.
+#[test]
+fn merge_abort_leaves_other_changes_alone() {
+    require_git!();
+    let template = progress_env();
+    for steps in [
+        &["g merge --no-ff other", "k=edited", "v2=new"][..],
+        &["v checkpoint", "g merge --no-ff other", "k=edited"],
+        &["v checkpoint", "k=committed", "g commit -qam outside", "g merge --no-ff other"],
+        &["v checkpoint", "g merge --no-ff --no-commit side~2", "k=edited"],
+        // The one that Veyra remembers was another one.
+        &["v merge --no-ff other", "v merge --abort", "a=later", "g commit -qam later", "g merge --no-ff other"],
+        &["v merge --no-ff other", "g merge --abort", "a=later", "g commit -qam later", "g merge --no-ff other"],
+    ] {
+        let veyra = template.copy();
+        veyra.go(steps);
+        let git = veyra.copy();
+        assert!(veyra.repo.join(".git/MERGE_HEAD").exists(), "{steps:?}");
+        let (v, g) = (veyra.run("v merge --abort"), git.run("g merge --abort"));
+        assert!(v.status.success() && g.status.success(), "{steps:?}: {v:?}");
+        assert_eq!(veyra.after_autostash(), git.after_autostash(), "{steps:?}");
+        assert!(!veyra.repo.join(".git/AUTO_MERGE").exists(), "{steps:?}");
     }
 }
 

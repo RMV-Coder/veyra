@@ -14,6 +14,10 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 - **Fixed: with `core.logAllRefUpdates` off, `stash` reset the files, but its entry wasn't in the list (data loss).** And a
   message with several lines broke the list. The last entry that an earlier version made with this setting is in the list
   now.
+- **Fixed: `merge --abort` of a merge that Git had begun** also discarded edits in files that the merge hadn't touched. And if
+  the operation log had noticed the merge, it left the conflict markers in the files, and took back a commit that was made
+  with Git just before the merge. If the same branch had been merged and given up before, files went back to what they were
+  then, instead of the last commit. Now it does what Git does.
 
 ## 1.3.37
 

@@ -1151,7 +1151,7 @@ impl Repo {
     }
 }
 
-fn remove_if_exists(path: &std::path::Path) -> Result<()> {
+pub(crate) fn remove_if_exists(path: &std::path::Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

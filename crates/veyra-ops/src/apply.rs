@@ -779,32 +779,36 @@ impl OpLog<'_> {
         let Some(merge_head) = repo.merge_head()? else {
             bail!("there is no merge to abort");
         };
-        let ops = self.operations()?;
-        let started = ops
-            .iter()
+        let mut tx = self.begin("merge-abort", command, true)?;
+        let started = self
+            .operations()? // includes any `external` op just recorded
+            .into_iter()
             .rev()
             .find(|op| {
-                // An undo/redo can re-enter a stopped merge; the merge itself started earlier.
-                !matches!(op.kind.as_str(), "undo" | "redo")
+                // Undo, redo and restore can re-enter a stopped merge; the merge itself started earlier.
+                !matches!(op.kind.as_str(), "undo" | "redo" | "restore")
                     && op.after.merge_head.as_deref() == Some(merge_head.to_string().as_str())
                     && op.before.merge_head.is_none()
             })
-            .cloned();
+            // If plain Git started it, the operation doesn't say what was in the files, and it may have done more. And if
+            // HEAD was somewhere else then, this is another merge of the same commit.
+            .filter(|op| op.kind != "external" && op.after.head_commit() == tx.before.view.head_commit());
         match started {
             Some(op) => {
-                let mut tx = self.begin("merge-abort", command, true)?;
-                let loss = Loss::Tracked;
-                let how = How { force: true, dry_run: false, loss, from_now: false, time: op.time, nearest: None };
+                let how = How {
+                    force: true,
+                    dry_run: false,
+                    loss: Loss::Tracked,
+                    from_now: false,
+                    time: op.time,
+                    nearest: None,
+                };
                 let report = apply_views(repo, &op.after, &op.before, &tx, how)?;
                 tx.set_target(&op.id);
                 Ok((tx.commit(&format!("abort merge started by {}", op.short_id()))?, report.kept))
             }
             None => {
-                // The merge was started by plain git: reset index and worktree to HEAD.
-                let tx = self.begin("merge-abort", command, true)?;
-                let head = repo.head_commit_id()?.context("HEAD is unborn")?;
-                repo.reset(head, veyra_core::checkout::ResetMode::Hard)?;
-                repo.clear_merge_state()?;
+                repo.merge_abort()?;
                 Ok((tx.commit("abort merge (started outside Veyra)")?, Vec::new()))
             }
         }

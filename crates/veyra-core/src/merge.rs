@@ -1,5 +1,7 @@
 //! Merging: fast-forward, clean three-way merges, and conflicted merges left for resolution.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
@@ -7,6 +9,7 @@ use gix::bstr::{BString, ByteSlice};
 use crate::Repo;
 use crate::commit::CommitRequest;
 use crate::flat::{FlatEntry, FlatTree};
+use crate::pick::remove_if_exists;
 use crate::semantic::StructuralPass;
 use crate::worktree::AttributeSource;
 
@@ -97,13 +100,9 @@ impl Repo {
     pub fn clear_merge_state(&self) -> Result<()> {
         self.clear_merge_rr()?;
         for f in merge_files(self) {
-            match std::fs::remove_file(&f) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err).with_context(|| format!("could not remove {}", f.display())),
-            }
+            remove_if_exists(&f)?;
         }
-        Ok(())
+        remove_if_exists(&self.git_dir().join("AUTO_MERGE"))
     }
 
     /// Forget a merge, cherry-pick or revert that stopped, if there is one (not the worktree).
@@ -123,6 +122,34 @@ impl Repo {
     ) -> Result<MergeOutcome> {
         let opts = MergeOptions { ff_only, no_ff, message, ..Default::default() };
         self.merge_with(&[(theirs, label.to_owned())], &opts)
+    }
+
+    /// Give up a merge that stopped. The files that it changed, or that are in conflict, are as in HEAD again. Changes to
+    /// others stay, as in Git.
+    pub fn merge_abort(&self) -> Result<()> {
+        if self.merge_head()?.is_none() {
+            bail!("there is no merge to abort");
+        }
+        let head = self.flat_head()?;
+        let index_file = self.load_index()?;
+        let index = crate::flat::flat_from_index_state(&index_file);
+        let mut merged: BTreeSet<BString> =
+            crate::flat::diff(&head, &index).into_iter().map(|change| change.path).collect();
+        merged.extend(crate::conflicts::IndexConflicts::of(&index_file).paths().cloned());
+        let of_merge = |tree: &FlatTree| -> FlatTree {
+            tree.iter().filter(|(path, _)| merged.contains(*path)).map(|(path, entry)| (path.clone(), *entry)).collect()
+        };
+
+        let mut state = self.worktree_state()?;
+        state.marked.retain(|path, _| merged.contains(path));
+        let mut current = of_merge(&state.flat);
+        self.keep_marked_changes(&state.marked, &index, &head, &mut current, true)?;
+        let target = of_merge(&head);
+        self.discard_changes(&current, &target)?;
+        let stats = self.apply_worktree(&current, &target, &head)?;
+        let marks = self.marks_of(&index_file)?.carried_in_move(&index, &head);
+        self.write_index_with_marks(&head, &stats, &marks, &Default::default())?;
+        self.clear_stopped_state()
     }
 
     /// Merge one or more heads (`label` is how each is named in messages) into the current branch.
