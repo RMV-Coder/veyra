@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use veyra_core::worktree::SnapshotOptions;
-use veyra_core::worktrees::{LinkedPlace, NewWorktreeHead};
+use veyra_core::worktrees::{LinkedPlace, NewWorktreeHead, is_free};
 use veyra_core::{BString, ByteSlice, Repo, refs};
 
 use crate::apply::attributes_then;
@@ -185,11 +185,7 @@ impl<'o> Steps<'o> {
                     bail!("can't bring back the worktree {}: {why}\n  nothing was changed", to.path)
                 };
                 let path = Path::new(&to.path);
-                let is_free = match std::fs::read_dir(path) {
-                    Ok(mut entries) => entries.next().is_none(),
-                    Err(_) => path.symlink_metadata().is_err(),
-                };
-                if to.directory.is_some() && !is_free {
+                if to.directory.is_some() && !is_free(path) {
                     refuse("there is something at that place, and it isn't empty".into())?;
                 }
                 if repo.worktree_notes_dir(&to.id).exists() {

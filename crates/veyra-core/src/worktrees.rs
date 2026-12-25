@@ -189,6 +189,10 @@ impl Repo {
         if dir.exists() {
             bail!("{} exists", dir.display());
         }
+        // (If something fails, all that is there is deleted again.)
+        if directory.is_some() && !is_free(path) {
+            bail!("there is something at {}, and it isn't empty", path.display());
+        }
         let result = (|| -> Result<()> {
             for (name, entry) in notes {
                 let file = dir.join(crate::repo::fs_path(name.as_ref())?);
@@ -292,6 +296,14 @@ impl Repo {
             std::fs::remove_dir_all(git_dir).with_context(|| format!("could not remove {}", git_dir.display()))?;
         }
         Ok(())
+    }
+}
+
+/// Is there nothing at `path`, or only an empty directory?
+pub fn is_free(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => path.symlink_metadata().is_err(),
     }
 }
 
@@ -423,4 +435,30 @@ fn with_slash(path: &BString) -> BString {
     let mut path = path.clone();
     path.push(b'/');
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use gix::objs::tree::EntryKind;
+
+    use super::*;
+    use crate::flat::FlatEntry;
+
+    #[test]
+    fn a_worktree_is_only_made_again_where_there_is_nothing() {
+        let (main, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let repo = Repo::init(main.path(), Some("main")).unwrap();
+        let place = other.path().join("linked");
+        std::fs::create_dir(&place).unwrap();
+        std::fs::write(place.join("mine"), "precious").unwrap();
+        // This note can't be read, so making the worktree fails, and what was made is deleted again.
+        let missing = FlatEntry::new(EntryKind::Blob, ObjectId::null(gix::hash::Kind::Sha1));
+        let (notes, none) = (FlatTree::from([("HEAD".into(), missing)]), FlatTree::new());
+        let add = || repo.worktree_add_again(&place, "linked", &notes, Some(("gitdir: x", &none, &none)));
+        assert!(add().is_err());
+        assert_eq!(std::fs::read_to_string(place.join("mine")).ok().as_deref(), Some("precious"));
+        std::fs::remove_file(place.join("mine")).unwrap();
+        assert!(add().is_err());
+        assert!(!place.exists() && !repo.worktree_notes_dir("linked").exists());
+    }
 }

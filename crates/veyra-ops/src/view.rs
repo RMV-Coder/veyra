@@ -237,7 +237,6 @@ pub struct Captured {
     pub worktree_changes: usize,
 }
 
-/// Capture the repository's current state. With `snapshot`, the worktree is snapshotted too.
 fn encode_names(names: &[BString]) -> Vec<u8> {
     names.iter().flat_map(|name| name.iter().copied().chain([0])).collect()
 }
@@ -246,6 +245,7 @@ fn decode_names(bytes: &[u8]) -> Vec<BString> {
     bytes.split(|b| *b == 0).filter(|name| !name.is_empty()).map(BString::from).collect()
 }
 
+/// Capture the repository's current state. With `snapshot`, the worktree is snapshotted too.
 pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captured> {
     let head = match repo.head_state()? {
         HeadState::Branch { name, .. } => HeadView::Symbolic(name.to_str_lossy().into_owned()),
