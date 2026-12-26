@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use veyra_core::Repo;
 use veyra_core::merge::MergeOutcome;
-use veyra_core::push::{PushOptions, PushOutcome, PushSpec, RefStatus};
+use veyra_core::push::{PushOptions, PushOutcome, PushSpec, RefResult, RefStatus};
 
 use super::journal;
 use super::repo::quoted;
@@ -277,6 +277,37 @@ fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(S
     Ok((remote, specs))
 }
 
+/// In agent mode, a push that deletes or forces something needs `--yes`. This says what that is.
+fn confirm_push(ctx: &Ctx, plan: &PushOutcome) -> Result<()> {
+    let change = |r: &RefResult| {
+        let name = match (r.dst.strip_prefix("refs/heads/"), r.dst.strip_prefix("refs/tags/")) {
+            (Some(branch), _) => format!("the branch '{branch}'"),
+            (_, Some(tag)) => format!("the tag '{tag}'"),
+            _ => format!("'{}'", r.dst),
+        };
+        let old = r.old.map(|old| veyra_core::short(&old)).unwrap_or_default();
+        let change = match r.status {
+            RefStatus::Deleted => format!("deletes {name} ({old})"),
+            RefStatus::Updated { forced: true } if r.force => format!("overwrites {name} ({old})"),
+            RefStatus::Updated { .. } if r.force => format!("moves {name} ({old}) with force"),
+            RefStatus::Created if r.force => format!("creates {name} with force"),
+            _ => return None,
+        };
+        Some(change.into())
+    };
+    let changes: Vec<_> = plan.results.iter().filter_map(change).collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    ctx.confirm(
+        &format!("this push to '{}'", plan.remote),
+        &format!(
+            "`veyra undo` can't take back what a push does on a remote, and this one{}",
+            veyra_core::saving::list(&changes)
+        ),
+    )
+}
+
 /// The pre-push hook: `<remote> <url>`, stdin lines `<local ref> <local sha> <remote ref> <remote sha>`.
 fn pre_push(repo: &Repo, plan: &PushOutcome) -> Result<()> {
     let null = veyra_core::ObjectId::null(repo.object_hash());
@@ -292,16 +323,13 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     let repo = ctx.repo()?;
     let current = repo.head_state()?.branch_short().map(str::to_owned);
     let (remote_name, specs) = what_to_push(&repo, current.as_deref(), &args)?;
-    if args.force {
-        ctx.confirm_destructive("push --force")?;
-    }
-
     let options = PushOptions { force_with_lease: args.force_with_lease };
     let plan = repo.plan_push(&remote_name, &specs, &options)?;
     let outcome = if args.dry_run {
         // This changes nothing, so it leaves no journal entry (one would claim refs were updated).
         plan.outcome().clone()
     } else {
+        confirm_push(ctx, plan.outcome())?;
         journal(ctx, &repo, "push", false, || {
             if plan.has_changes() && !args.no_verify {
                 pre_push(&repo, plan.outcome())?;

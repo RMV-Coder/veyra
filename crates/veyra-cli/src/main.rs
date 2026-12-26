@@ -30,11 +30,17 @@ impl Ctx {
 
     /// In agent mode, refuse destructive actions unless `--yes` was given.
     pub fn confirm_destructive(&self, what: &str) -> Result<()> {
+        self.confirm(
+            &format!("`{what}`"),
+            "(it would be checkpointed first, so `veyra undo` could still recover it, except in files that \
+             veyra.checkpointExclude leaves out)",
+        )
+    }
+
+    /// The same for `what`, with another note on what `undo` can do about it.
+    pub fn confirm(&self, what: &str, undo: &str) -> Result<()> {
         if self.agent && !self.yes {
-            bail!(
-                "agent mode (VEYRA_AGENT=1): `{what}` can discard work; re-run with --yes to confirm\n  (it would be checkpointed first, so `veyra undo` could still recover it, except in files that \
-                 veyra.checkpointExclude leaves out)"
-            );
+            bail!("agent mode (VEYRA_AGENT=1): {what} can discard work; re-run with --yes to confirm\n  {undo}");
         }
         Ok(())
     }

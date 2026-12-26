@@ -341,7 +341,7 @@ Committed, shared policy:
 
 | Variable | Effect |
 |---|---|
-| `VEYRA_AGENT=1` | Agent mode: destructive commands (`reset --hard`, `branch -D`, `switch --force`, `discard`/`restore`, `undo --force`, `op restore`, `checkpoint restore`) require `--yes` |
+| `VEYRA_AGENT=1` | Agent mode: destructive commands (`reset --hard`, `branch -D`, `switch --force`, `discard`/`restore`, `checkout` of files, `clean`, `stash clear`, `worktree remove --force`, `undo --force`, `op restore`, `checkpoint restore`, and a `push` that deletes something on the remote, or uses `--force` or `+`) require `--yes` |
 | `NO_COLOR` | Disables colour |
 | `GIT_EDITOR`, `VISUAL`, `EDITOR` | Commit message editor (after `core.editor`), run like Git: `sh -c '<editor> "$@"'` |
 | `GIT_SEQUENCE_EDITOR` | Todo-list editor for `rebase -i` (before `sequence.editor`) |

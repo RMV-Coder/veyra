@@ -1112,7 +1112,7 @@ struct Pushed {
 }
 
 /// `command` by Git or by Veyra, in a copy of `env` and its remotes, after the steps `before`, with `settings` (`key=value`)
-/// on top of the config.
+/// on top of the config. `VEYRA_AGENT=1` can stand before it.
 fn push_in_copy(env: &Env, veyra: bool, before: &[&str], settings: &[&str], command: &str) -> Pushed {
     let copy = env.copy();
     for remote in REMOTES {
@@ -1135,8 +1135,9 @@ fn push_in_copy(env: &Env, veyra: bool, before: &[&str], settings: &[&str], comm
     };
     let state = || (published(), if veyra { repo_state(&copy) } else { format!("{:?}", exact_files(&copy.repo)) });
     let start = state();
+    let (command, agent) = command.strip_prefix("VEYRA_AGENT=1 ").map_or((command, "0"), |command| (command, "1"));
     let mut cmd = tool(&copy, veyra, &command.split(' ').collect::<Vec<_>>());
-    cmd.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    cmd.env("VEYRA_AGENT", agent).env("GIT_CONFIG_COUNT", settings.len().to_string());
     for (i, setting) in settings.iter().enumerate() {
         let (key, value) = setting.split_once('=').unwrap();
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
@@ -1500,6 +1501,68 @@ fn a_rejected_ref_doesnt_stop_the_others_like_git() {
         (X, "push --delete origin x refs/tags/nosuch"),
     ];
     assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
+}
+
+/// In agent mode, everything that a push deletes or forces needs `--yes`, because `undo` doesn't bring it back. The message says
+/// that, and names it. Only `--force` was asked about, and the message said that `undo` could help.
+#[test]
+fn agent_mode_asks_before_a_push_deletes_or_forces() {
+    require_git!();
+    let env = feature_from_main();
+    env.steps(&["push -q origin theirs:x", "tag v1 main", "push -q origin v1", "tag -f v1 feature"]);
+    let [main, theirs] = ["main", "theirs"].map(|rev| env.git(&["rev-parse", rev])[..7].to_owned());
+    let deletes_main = &format!("deletes the branch 'main' ({main})")[..];
+    let deletes_x = &format!("deletes the branch 'x' ({theirs})")[..];
+    let deletes_v1 = &format!("deletes the tag 'v1' ({main})")[..];
+    let overwrites_x = &format!("overwrites the branch 'x' ({theirs})")[..];
+    let overwrites_v1 = &format!("overwrites the tag 'v1' ({main})")[..];
+    let moves_main = &format!("moves the branch 'main' ({main}) with force")[..];
+    let cases: &[(&[&str], &str, &[&str])] = &[
+        (&[], "push origin :main", &[deletes_main]),
+        (&[], "push --delete origin main x", &[deletes_main, deletes_x]),
+        (&[], "push --force-with-lease --delete origin main", &[deletes_main]),
+        (&[], "push --json --delete origin main", &[deletes_main]),
+        (&[], "push origin :refs/tags/v1", &[deletes_v1]),
+        (&[], "push origin +feature:x", &[overwrites_x]),
+        (&[], "push origin +feature:main", &[moves_main]),
+        (&[], "push --force origin feature:x theirs", &[overwrites_x, "creates the branch 'theirs' with force"]),
+        (&[], "push --force --tags", &[overwrites_v1]),
+        (&["remote.origin.push=+HEAD:x"], "push", &[overwrites_x]),
+        (&["remote.origin.push=:x"], "push origin", &[deletes_x]),
+        (&["remote.origin.push=:x"], "sync --push", &[deletes_x]),
+    ];
+    assert_all(cases, |(settings, command, names)| {
+        let run = |command: String| push_in_copy(&env, true, &[], settings, &command);
+        let [asked, agreed] = ["", " --yes"].map(|yes| run(format!("VEYRA_AGENT=1 {command}{yes}")));
+        let usual = run(command.to_string());
+        let says = |s: &&str| asked.said.contains(*s);
+        if asked.ok
+            || !(names.iter().all(says) && says(&"to 'origin'") && says(&"--yes") && says(&"undo` can't take back"))
+        {
+            return Some(format!("{settings:?} {command} succeeds, or doesn't say {names:?}:\n{}", asked.said));
+        }
+        // (`sync` fetches first.)
+        if asked.changed && !command.starts_with("sync") {
+            return Some(format!("{settings:?} {command} changes something:\n{}", asked.published));
+        }
+        if !usual.changed || !agreed.changed || agreed.ok != usual.ok || agreed.published != usual.published {
+            return Some(format!("{settings:?} {command}, with --yes:\n{}\nusually:\n{}", agreed.said, usual.said));
+        }
+        let dry = run(format!("VEYRA_AGENT=1 {command} --dry-run"));
+        (!command.starts_with("sync") && (!dry.ok || dry.changed))
+            .then(|| format!("{command} --dry-run:\n{}", dry.said))
+    });
+    // The others aren't asked about. A lease only lets go what was here at the last fetch.
+    for command in [
+        "push origin feature",
+        "push origin feature:main theirs",
+        "push --force-with-lease origin feature:x",
+        "push --delete origin refs/heads/nosuch",
+        "push --force origin main",
+    ] {
+        let push = push_in_copy(&env, true, &[], &[], &format!("VEYRA_AGENT=1 {command}"));
+        assert!(push.ok && push.changed, "{command}: {}", push.said);
+    }
 }
 
 #[test]

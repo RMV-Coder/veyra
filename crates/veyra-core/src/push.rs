@@ -72,6 +72,8 @@ pub struct RefResult {
     pub src_label: String,
     pub old: Option<ObjectId>,
     pub new: Option<ObjectId>,
+    /// `--force` or `+` was given for it ([`PushSpec::force`]).
+    pub force: bool,
     pub status: RefStatus,
 }
 
@@ -423,8 +425,14 @@ impl Repo {
         for (spec, dst) in specs.iter().zip(destinations(specs, &remote_refs, remote_name)?) {
             let old = remote_refs.get(&dst).copied();
             let fetched = tracking_ref(remote_name, &dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
-            let mut result =
-                RefResult { dst, src_label: spec.src_label.clone(), old, new: spec.src, status: RefStatus::UpToDate };
+            let mut result = RefResult {
+                dst,
+                src_label: spec.src_label.clone(),
+                old,
+                new: spec.src,
+                force: spec.force,
+                status: RefStatus::UpToDate,
+            };
             match (old, spec.src) {
                 _ if old == spec.src => {}
                 // With a lease, nothing happens to a ref that isn't as it was at the last fetch.

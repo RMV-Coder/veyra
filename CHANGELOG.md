@@ -11,6 +11,12 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   isn't there, or if the same branch or tag is given twice. An invalid refspec is named, and `--delete` refuses anything with
   a colon: `push --delete origin :main` deleted `main`. What is only rejected, such as a branch that has other commits on the
   remote, still doesn't keep the others from being pushed.
+- **Fixed: in agent mode, a push that deletes or overwrites something on the remote ran without `--yes`.** Only `push --force`
+  asked for it, and said that `veyra undo` could still recover what is lost, which isn't true for a push. Now a push asks if it
+  deletes a branch or tag (`--delete`, or a refspec such as `:main`), or changes or creates one with `--force` or `+`, also if
+  that refspec comes from `remote.<name>.push`, and with `sync --push`. The message names what is lost, with its commit, and
+  says that it can't be undone. If nothing changes, as with `--dry-run`, `push --force` isn't asked about any more.
+  `veyra explain` called `git push --delete` safe, too.
 
 ## 1.3.38
 

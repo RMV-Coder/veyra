@@ -196,6 +196,14 @@ const KB: &[Entry] = &[
         veyra: "`veyra push --force-with-lease` — refuses if the remote moved since your last fetch.",
     },
     Entry {
+        pattern: &[&["push"], &["--delete", "-d"]],
+        steps: &["Deletes the named branches and tags on the remote."],
+        risk: Risk::Destructive,
+        risk_note: "Commits that are only on a deleted branch are gone there, for everybody.",
+        recovery: "Someone who has the commits must push them again: `git push <remote> <commit>:refs/heads/<branch>`.",
+        veyra: "`veyra push --delete` deletes nothing if one of the names isn't there, and needs --yes in agent mode. `veyra undo` can't bring back what it deletes.",
+    },
+    Entry {
         pattern: &[&["push"]],
         steps: &["Uploads local commits and updates the remote branch (fast-forward only)."],
         risk: Risk::Safe,
@@ -391,6 +399,15 @@ const KB: &[Entry] = &[
     },
 ];
 
+/// The option that `word` of a command is. In a refspec, `+` is like `--force`, and a colon in front is like `--delete`.
+fn option<'w>(command: &str, word: &'w str) -> &'w str {
+    match word.chars().next() {
+        Some('+') if command == "push" => "--force",
+        Some(':') if command == "push" => "--delete",
+        _ => word,
+    }
+}
+
 fn find(args: &[String]) -> Option<(&'static Entry, Vec<String>)> {
     let mut words: Vec<String> = args.iter().flat_map(|a| a.split_whitespace().map(str::to_owned)).collect();
     if matches!(words.first().map(String::as_str), Some("git" | "veyra")) {
@@ -400,7 +417,7 @@ fn find(args: &[String]) -> Option<(&'static Entry, Vec<String>)> {
     let best = KB
         .iter()
         .filter(|e| e.pattern[0].contains(&first.as_str()))
-        .filter(|e| e.pattern[1..].iter().all(|alts| words.iter().any(|w| alts.contains(&w.as_str()))))
+        .filter(|e| e.pattern[1..].iter().all(|alts| words.iter().any(|w| alts.contains(&option(&first, w)))))
         .max_by_key(|e| e.pattern.len())?;
     Some((best, words))
 }
@@ -451,6 +468,20 @@ mod tests {
         assert_eq!(find(&words("reset HEAD~1")).unwrap().0.pattern.len(), 1);
         assert_eq!(find(&words("veyra push -f origin main")).unwrap().0.pattern[1], &["--force", "-f"][..]);
         assert!(find(&words("git frobnicate")).is_none());
+    }
+
+    #[test]
+    fn a_push_can_delete_or_force_with_a_refspec() {
+        for (command, option) in [
+            ("push -d origin x", "--delete"),
+            ("push --force-with-lease --delete origin x", "--delete"),
+            ("push origin main :x", "--delete"),
+            ("push origin +main", "--force"),
+            ("push origin main:x", "push"),
+        ] {
+            let pattern = find(&words(command)).unwrap().0.pattern;
+            assert!(pattern.last().unwrap().contains(&option), "{command}: {pattern:?}");
+        }
     }
 
     #[test]
