@@ -205,6 +205,7 @@ Minimum supported Rust version for building from source: **1.88**.
 
 | Git | Status |
 |---|---|
+| 2.56 (Linux, macOS, Windows) | Tested |
 | 2.52 (Windows) | Tested |
 | Any Git ≥ 2.30 | Expected to work: Veyra writes only long-standing formats (index v2–v4, loose objects, packs v2 with `.idx` v2, packed and loose refs, reflogs) |
 
