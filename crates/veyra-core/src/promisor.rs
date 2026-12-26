@@ -113,7 +113,7 @@ impl Repo {
         if request.wants.is_empty() {
             return Ok(true);
         }
-        let display = url.to_bstring().to_string();
+        let display = crate::remote::without_login(&url.to_bstring().to_str_lossy());
         let ssh =
             if url.scheme == gix::url::Scheme::Ssh { self.git.ssh_connect_options()? } else { Default::default() };
         let mut transport = connect::connect(

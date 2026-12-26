@@ -20,6 +20,18 @@ pub enum Depth {
     Unshallow,
 }
 
+/// `url` as it is shown: without a password, and for HTTP without the user, which can be an access token. What is shown can end
+/// up in the log of a CI run.
+pub fn without_login(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let Some((login, host)) = host.rsplit_once('@') else { return url.to_owned() };
+    match login.split(':').next() {
+        Some(user) if !scheme.to_ascii_lowercase().starts_with("http") => format!("{scheme}://{user}@{host}{path}"),
+        _ => format!("{scheme}://{host}{path}"),
+    }
+}
+
 impl Depth {
     fn shallow(self) -> Result<gix::remote::fetch::Shallow> {
         use gix::remote::fetch::Shallow;
@@ -167,18 +179,19 @@ impl Repo {
         let handle = match self.find_remote(remote) {
             Ok(r) => r,
             Err(err) if self.git.remote_names().iter().any(|name| name == remote) => return Err(err),
-            Err(_) => {
-                self.git.remote_at(remote).map_err(|e| anyhow!("'{remote}' is neither a remote nor a URL: {e}"))?
-            }
+            Err(_) => self
+                .git
+                .remote_at(remote)
+                .map_err(|e| anyhow!("'{}' is neither a remote nor a URL: {e}", without_login(remote)))?,
         };
         let connection = handle
             .connect(gix::remote::Direction::Fetch)
-            .with_context(|| format!("could not connect to '{remote}'"))?;
+            .with_context(|| format!("could not connect to '{}'", without_login(remote)))?;
         let options =
             gix::remote::ref_map::Options { prefix_from_spec_as_filter_on_remote: false, ..Default::default() };
         let (map, _) = connection
             .ref_map(gix::progress::Discard, options)
-            .with_context(|| format!("could not list the refs of '{remote}'"))?;
+            .with_context(|| format!("could not list the refs of '{}'", without_login(remote)))?;
         use gix::protocol::handshake::Ref;
         let mut out: Vec<RemoteRef> = map
             .remote_refs
@@ -208,11 +221,11 @@ impl Repo {
         }
         std::fs::create_dir_all(path).with_context(|| format!("could not create {}", path.display()))?;
         let mut prepare = gix::prepare_clone(url, path)
-            .with_context(|| format!("could not prepare clone of {url}"))?
+            .with_context(|| format!("could not prepare clone of {}", without_login(url)))?
             .with_shallow(depth.shallow()?);
         let (repo, _) = prepare
             .fetch_only(gix::progress::Discard, &NEVER_INTERRUPT)
-            .with_context(|| format!("could not fetch {url}"))?;
+            .with_context(|| format!("could not fetch {}", without_login(url)))?;
         Ok(Repo::from_gix(repo))
     }
 
@@ -230,14 +243,37 @@ impl Repo {
             std::fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
         }
         let mut prepare = gix::prepare_clone(url, path)
-            .with_context(|| format!("could not prepare clone of {url}"))?
+            .with_context(|| format!("could not prepare clone of {}", without_login(url)))?
             .with_shallow(depth.shallow()?);
         let (mut checkout, _) = prepare
             .fetch_then_checkout(gix::progress::Discard, &NEVER_INTERRUPT)
-            .with_context(|| format!("could not fetch {url}"))?;
+            .with_context(|| format!("could not fetch {}", without_login(url)))?;
         let (repo, _) = checkout
             .main_worktree(gix::progress::Discard, &NEVER_INTERRUPT)
             .context("could not check out the working tree")?;
         Ok(Repo::from_gix(repo))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_is_shown_without_what_is_secret() {
+        for (url, shown) in [
+            ("https://user:secret@host/a.git", "https://host/a.git"),
+            ("https://token@host:8080/a.git", "https://host:8080/a.git"),
+            ("HTTP://user:p@ss@host", "HTTP://host"),
+            ("https://host/a@b.git", "https://host/a@b.git"),
+            ("https://host/a?x=y@z", "https://host/a?x=y@z"),
+            ("ssh://git:secret@host:22/a.git", "ssh://git@host:22/a.git"),
+            ("ssh://git@host/a.git", "ssh://git@host/a.git"),
+            ("git@host:a/b.git", "git@host:a/b.git"),
+            ("file:///C:/a@b", "file:///C:/a@b"),
+            ("../a@b", "../a@b"),
+        ] {
+            assert_eq!(without_login(url), shown, "{url}");
+        }
     }
 }

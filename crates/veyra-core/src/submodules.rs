@@ -124,8 +124,9 @@ impl Repo {
                 if dest.exists() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
                     bail!("submodule path '{}' is not empty", sm.path);
                 }
-                Repo::clone_from(&url, &dest)
-                    .with_context(|| format!("could not clone submodule '{}' from {url}", sm.name))?
+                Repo::clone_from(&url, &dest).with_context(|| {
+                    format!("could not clone submodule '{}' from {}", sm.name, crate::remote::without_login(&url))
+                })?
             } else {
                 Repo::open(&dest)?
             };

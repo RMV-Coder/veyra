@@ -1980,6 +1980,33 @@ fn a_renamed_branch_keeps_its_settings_like_git() {
     });
 }
 
+/// What a command prints can end up in the log of a CI run. The hook gets the URL as it is, as from Git.
+#[test]
+fn no_password_of_a_url_is_shown() {
+    require_git!();
+    let env = feature_from_main();
+    const URL: &str = "https://user:SECRET@127.0.0.1:1/x.git";
+    env.git(&["remote", "set-url", "origin", URL]);
+    env.git(&["remote", "set-url", "--add", "--push", "fork", "../fork"]);
+    env.git(&["remote", "set-url", "--add", "--push", "fork", URL]);
+    env.git(&["remote", "add", "token", "https://SECRET@127.0.0.1:1/x.git"]);
+    let clone = env.home.join("clone");
+    for (args, shows) in [
+        (&["push", "origin", "feature"][..], true),
+        (&["push", "token", "feature"], true),
+        (&["push", "--json", "fork", "feature"], true),
+        (&["remote", "add", "new", URL], true),
+        (&["ls-remote", URL], true),
+        (&["clone", URL, clone.to_str().unwrap()], true),
+        (&["fetch", "origin"], false),
+    ] {
+        let out = env.veyra(args).output().unwrap();
+        let said = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+        assert!(!said.contains("SECRET"), "{args:?}: {said}");
+        assert!(!shows || said.contains("https://127.0.0.1:1/x.git"), "{args:?}: {said}");
+    }
+}
+
 /// Git pushes to all push URLs of a remote. Veyra only pushes to the first one, but didn't say so.
 #[test]
 fn push_names_the_urls_that_it_leaves_out() {

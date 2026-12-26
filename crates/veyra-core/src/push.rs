@@ -173,7 +173,10 @@ impl RefResult {
 #[derive(Debug, Clone, Default)]
 pub struct PushOutcome {
     pub remote: String,
+    /// What is pushed to, as it is shown: without a password.
     pub url: String,
+    /// The same with everything, for the hook.
+    pub full_url: String,
     /// The other push URLs of the remote. Git pushes to all of them, but Veyra only to the first.
     pub left_out: Vec<String>,
     pub results: Vec<RefResult>,
@@ -458,8 +461,9 @@ impl Repo {
         let remote = self.find_remote(remote_name)?;
         let mut urls = remote.urls(gix::remote::Direction::Push);
         let url = urls.next().ok_or_else(|| anyhow!("remote '{remote_name}' has no URL"))?.to_owned();
-        let url_display = url.to_bstring().to_string();
-        let left_out = urls.map(|url| url.to_string()).collect();
+        let shown = |url: &gix::Url| crate::remote::without_login(&url.to_bstring().to_str_lossy());
+        let url_display = shown(&url);
+        let left_out = urls.map(shown).collect();
 
         let ssh =
             if url.scheme == gix::url::Scheme::Ssh { self.git.ssh_connect_options()? } else { Default::default() };
@@ -503,7 +507,13 @@ impl Repo {
             haves: remote_refs.values().copied().collect(),
             atomic: has_cap("atomic"),
             quiet: has_cap("quiet"),
-            outcome: PushOutcome { remote: remote_name.to_owned(), url: url_display, left_out, ..Default::default() },
+            outcome: PushOutcome {
+                remote: remote_name.to_owned(),
+                url: url_display,
+                full_url: url.to_bstring().to_string(),
+                left_out,
+                ..Default::default()
+            },
         };
         for (spec, dst) in destinations(specs, &remote_refs, remote_name)? {
             let old = remote_refs.get(&dst).copied();

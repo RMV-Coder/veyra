@@ -19,7 +19,7 @@ pub fn remote(ctx: &Ctx, args: RemoteArgs) -> Result<()> {
                 repo.remote_add(&name, &url)?;
                 Ok(((), format!("add remote {name}")))
             })?;
-            anstream::println!("Added remote '{name}' → {url}");
+            anstream::println!("Added remote '{name}' → {}", veyra_core::remote::without_login(&url));
         }
         Some(RemoteCommand::Remove { name }) => {
             journal(ctx, &repo, "remote", false, || {
@@ -312,7 +312,7 @@ fn pre_push(repo: &Repo, plan: &PushOutcome) -> Result<()> {
         let local_ref = if r.new.is_some() { r.src_name.as_str() } else { "(delete)" };
         stdin.push_str(&format!("{local_ref} {} {} {}\n", r.new.unwrap_or(null), r.dst, r.old.unwrap_or(null)));
     }
-    repo.run_hook("pre-push", &[&plan.remote, &plan.url], Some(stdin.as_bytes())).map(|_| ())
+    repo.run_hook("pre-push", &[&plan.remote, &plan.full_url], Some(stdin.as_bytes())).map(|_| ())
 }
 
 pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {

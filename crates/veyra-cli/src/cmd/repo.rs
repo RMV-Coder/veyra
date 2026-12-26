@@ -90,7 +90,7 @@ pub fn clone(
         anstream::println!("Shallow clone: the last {} of history.", plural(depth.unwrap_or(0) as usize, "commit"));
     }
     let label = repo.head_label().unwrap_or_default();
-    anstream::println!("Cloned {url} ({label})");
+    anstream::println!("Cloned {} ({label})", veyra_core::remote::without_login(url));
     Ok(())
 }
 

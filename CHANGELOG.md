@@ -45,6 +45,10 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   the setting, such as `remote.origin.push`, and its value.
 - **Fixed: `branch -m` lost settings of the branch.** Of several upstreams it only kept the last one, and the description and
   what other programs had stored for the branch were gone. It keeps all of them now, as Git does.
+- **Fixed: `push` and `clone` showed the password if the URL of the remote contains one,** in what they print, in error
+  messages and with `--json`. So did `ls-remote`, `remote add`, and errors about submodules and partial clones. An access token
+  given as the user name was shown, too. None of it is any more, as in Git. `veyra remote -v` still shows the URLs as they
+  are, also as in Git, and the `pre-push` hook gets them so.
 - `remote remove` removes all settings of the remote now if the config has them in several places.
 - **Fixed: if a remote has several push URLs, `push` only went to the first one, and didn't say so.** Git pushes to all of them.
   Veyra still doesn't, but now it names the ones that it leaves out (with `--json`, in `not_pushed_to`).
