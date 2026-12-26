@@ -15,8 +15,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
+use gix::objs::tree::EntryKind;
 
 use crate::commit::CommitRequest;
+use crate::progress::Stopped;
 use crate::{HeadState, Repo};
 
 /// The result of replaying one commit.
@@ -699,6 +701,7 @@ impl Repo {
         Ok(())
     }
 
+    /// Forget where the rebase stopped, and anything that began there and isn't concluded.
     fn clear_rebase_stop(&self) -> Result<()> {
         let dir = self.rebase_dir();
         for f in [
@@ -709,7 +712,7 @@ impl Repo {
         ] {
             remove_if_exists(&f)?;
         }
-        self.clear_pick_state()
+        self.clear_stopped_state()
     }
 
     /// The rebase is over. What `--autostash` had put aside comes back.
@@ -973,12 +976,9 @@ impl Repo {
             bail!("no cherry-pick or revert in progress");
         }
         let head = self.head_commit_id()?.context("HEAD is unborn")?;
-        let safe = std::fs::read_to_string(self.sequencer_dir().join("abort-safety"))
-            .ok()
-            .and_then(|h| ObjectId::from_hex(h.trim().as_bytes()).ok());
         match start {
             // Rewind only if HEAD is still where the sequence stopped, like Git.
-            Some(start) if safe.is_none_or(|s| s == head) => {
+            Some(start) if self.at_sequence_stop()? => {
                 self.checkout_tree_forced_to(start)?;
                 self.update_head_target(start, Some(head), "cherry-pick: abort")?;
             }
@@ -1047,6 +1047,14 @@ impl Repo {
         }
     }
 
+    /// Is HEAD still where the sequence stopped? Otherwise the commit that stopped was committed by hand.
+    pub fn at_sequence_stop(&self) -> Result<bool> {
+        let safe = std::fs::read_to_string(self.sequencer_dir().join("abort-safety"))
+            .ok()
+            .and_then(|h| ObjectId::from_hex(h.trim().as_bytes()).ok());
+        Ok(safe.is_none() || safe == self.head_commit_id()?)
+    }
+
     /// Where a stopped sequence started, if one is in progress.
     pub fn sequence_start(&self) -> Option<ObjectId> {
         self.sequencer_start()
@@ -1060,7 +1068,38 @@ impl Repo {
             Some(branch) => self.set_head_symbolic(branch, &format!("rebase (abort): returning to {branch}"))?,
             None => self.set_head_detached(state.orig_head, "rebase (abort)")?,
         }
-        self.clear_rebase_state()
+        self.clear_rebase_state()?;
+        self.end_merge_autostash(false)
+    }
+
+    /// `rebase --continue` commits what is staged for the commit `stopped`, or amends the one to edit with it. Like
+    /// Git, refuse if there are other changes, or if what is staged belongs to a merge or cherry-pick that began
+    /// meanwhile: it would get the message and author of another commit, and a merge only one parent.
+    fn refuse_to_continue(&self, state: &RebaseState, stopped: Option<&RebaseStep>) -> Result<()> {
+        self.refuse_conflicts("continue the rebase")?;
+        let part_of_it = match self.pick_in_progress()? {
+            None => true,
+            // Git leaves this if nothing is left of the commit.
+            Some((PickKind::CherryPick, id)) => stopped.is_some_and(|step| step.commit == id),
+            // `git revert -n` is a way to change the commit to edit.
+            Some((PickKind::Revert, _)) => stopped.is_none() && state.amend == self.head_commit_id()?,
+        };
+        if let Some(other) = self.concluded_by_commit().filter(|other| *other == Stopped::Merge || !part_of_it) {
+            return Err(other.refusal("continue the rebase"));
+        }
+        // A rebase leaves submodules at their commit, so that is no change.
+        let index = self.flat_index()?;
+        let submodule = |path: &BString| index.get(path).is_some_and(|e| e.kind == EntryKind::Commit);
+        let unstaged = self.worktree_changes()?.dirty_tracked();
+        let files: String = unstaged.iter().filter(|p| !submodule(p)).map(|p| format!("\n    {p}")).collect();
+        if !files.is_empty() {
+            bail!(
+                "cannot continue the rebase: these changes aren't staged:{files}\n  \
+                 hint: `veyra add` what belongs to the commit, and put the rest aside with \
+                 `veyra stash push --keep-index`"
+            );
+        }
+        Ok(())
     }
 
     /// Make index and worktree match `commit` exactly for tracked paths (untracked files stay).
@@ -1088,58 +1127,48 @@ impl Repo {
         let mut skipped = 0;
         let stopped = state.current.clone().or_else(|| {
             // A rebase stopped by Veyra < 1.3 marked conflicts with CHERRY_PICK_HEAD.
-            self.pick_in_progress().ok().flatten().map(|(_, c)| RebaseStep::new(RebaseAction::Pick, c))
+            let legacy = !self.rebase_dir().exists();
+            let pick = self.pick_in_progress().ok().flatten().filter(|_| legacy);
+            pick.map(|(_, c)| RebaseStep::new(RebaseAction::Pick, c))
         });
+        if !skip {
+            self.refuse_to_continue(&state, stopped.as_ref())?;
+        }
         self.refuse_to_lose_replaying(state.todo.iter().map(|step| step.commit))?;
+        if skip {
+            // Also where it stopped to edit a commit. That one stays, without what is staged.
+            let head = self.head_commit_id()?.context("rebase lost HEAD")?;
+            self.reset(head, crate::checkout::ResetMode::Hard)?;
+        }
         if let Some(step) = stopped {
-            if skip {
-                let head = self.head_commit_id()?.context("rebase lost HEAD")?;
-                self.reset(head, crate::checkout::ResetMode::Hard)?;
+            if self.flat_index()? == self.flat_head()? {
+                // It is skipped, or the resolution made the commit empty (or it was committed by hand): move on.
                 skipped += 1;
             } else {
-                let index = self.load_index()?;
-                if index.entries().iter().any(|e| e.stage_raw() != 0) {
-                    bail!(
-                        "there are unresolved conflicts\n  hint: edit the files, `veyra add` them, then `veyra rebase --continue`"
-                    );
-                }
-                if self.flat_index()? == self.flat_head()? {
-                    // The resolution made the commit empty (or it was committed by hand): move on.
-                    skipped += 1;
-                } else {
-                    let dir = self.rebase_dir();
-                    let original = self.commit_info(step.commit)?;
-                    let message = std::fs::read_to_string(dir.join("message")).unwrap_or(original.message);
-                    let author = std::fs::read_to_string(dir.join("author-script"))
-                        .ok()
-                        .and_then(|t| parse_author_script(&t))
-                        .map(Ok)
-                        .unwrap_or_else(|| {
-                            self.git.find_commit(step.commit)?.author()?.to_owned().map_err(anyhow::Error::from)
-                        })?;
-                    self.clear_pick_state()?;
-                    self.commit(&CommitRequest {
-                        message,
-                        author: Some(author),
-                        allow_empty: true,
-                        ..Default::default()
+                let dir = self.rebase_dir();
+                let original = self.commit_info(step.commit)?;
+                let message = std::fs::read_to_string(dir.join("message")).unwrap_or(original.message);
+                let author = std::fs::read_to_string(dir.join("author-script"))
+                    .ok()
+                    .and_then(|t| parse_author_script(&t))
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        self.git.find_commit(step.commit)?.author()?.to_owned().map_err(anyhow::Error::from)
                     })?;
-                    picked += 1;
-                    self.after_rebase_pick(&step, editor)?;
-                    if step.action == RebaseAction::Edit {
-                        state.current = None;
-                        state.amend = self.head_commit_id()?;
-                        self.save_rebase_state(&state)?;
-                        self.record_rebase_stop(step.commit)?;
-                        return Ok(RebaseOutcome::Edit { commit: step.commit, remaining: state.todo.len() });
-                    }
+                self.clear_pick_state()?;
+                self.commit(&CommitRequest { message, author: Some(author), allow_empty: true, ..Default::default() })?;
+                picked += 1;
+                self.after_rebase_pick(&step, editor)?;
+                if step.action == RebaseAction::Edit {
+                    state.current = None;
+                    state.amend = self.head_commit_id()?;
+                    self.save_rebase_state(&state)?;
+                    self.record_rebase_stop(step.commit)?;
+                    return Ok(RebaseOutcome::Edit { commit: step.commit, remaining: state.todo.len() });
                 }
             }
             self.clear_rebase_stop()?;
         } else if let Some(amend) = state.amend {
-            if !skip {
-                self.refuse_conflicts("continue")?;
-            }
             // Stopped at `edit`: staged changes amend that commit, like `git rebase --continue`.
             if self.head_commit_id()? == Some(amend) && self.flat_index()? != self.flat_head()? {
                 let info = self.commit_info(amend)?;

@@ -11268,7 +11268,7 @@ impl Env {
         let git = |args: &[&str]| String::from_utf8(git_cmd(self, args).output().unwrap().stdout).unwrap();
         format!(
             "{}{}{}{}{}{}{:?}\n{:?}\n",
-            git(&["log", "-1", "--format=%s|%T|%P"]),
+            git(&["log", "-1", "--format=%s|%an|%T|%P"]),
             git(&["rev-parse", "--abbrev-ref", "HEAD"]),
             git(&["for-each-ref", "--format=%(refname)", "refs/heads"]),
             git(&["ls-files", "-s"]),
@@ -11421,6 +11421,16 @@ fn undo_and_redo_restore_what_is_in_progress() {
         (&["g cherry-pick side~2 side~1 side", "fix"], "v checkout -b new HEAD~1"),
         (&["g revert -n HEAD~1"], "v checkout HEAD~0"),
         (&["g rebase other", "fix"], "v checkout -b new"),
+        (&["g cherry-pick other", "fix"], "v reset --soft HEAD~1"),
+        (&["g revert -n HEAD~1"], "v reset --soft"),
+        (&["g merge -q --squash side~2"], "v reset --soft HEAD~1"),
+        (&["v rebase -i base", "k=staged", "v add k"], "v rebase --skip"),
+        (&["v rebase -i base", "g merge other"], "v rebase --skip"),
+        (&["v rebase -i base", "g merge --no-ff --no-commit side~2"], "v rebase --abort"),
+        (&["g merge --no-ff --no-commit side~2"], "v bisect start HEAD base"),
+        (&["g bisect start HEAD base", "g merge --no-ff --no-commit side~2"], "v bisect good"),
+        (&["g bisect start HEAD base", "g merge --no-ff --no-commit side~2"], "v bisect reset"),
+        (&["g switch -qc oct base", "g merge --no-ff --no-commit side~2 work"], "v commit -m done"),
         // The stash list.
         (&["a=1"], "v stash push -m one"),
         (&["a=1", "v stash push -m one"], "v stash drop"),
@@ -11845,6 +11855,335 @@ fn checkout_says_what_it_ended() {
         }
         env.ok(&["undo"]);
         assert_eq!(env.everything(true), before, "{steps:?}");
+    }
+}
+
+/// `reset --soft` ends a cherry-pick or revert, as in Git. Otherwise the commit that follows, in which there is more
+/// now, would get the message and author of the one that was picked. During a merge, it refuses to leave the commit.
+#[test]
+fn a_soft_reset_takes_nothing_along() {
+    require_git!();
+    let template = branches_env();
+    let other_author = "-c user.name=Other commit -q --amend --no-edit --reset-author";
+    template.steps(&["switch -q other", other_author, "switch -q work"]);
+    let mut cases: Vec<(&[&str], &str)> = UNFINISHED.iter().map(|(_, steps)| (*steps, "reset --soft HEAD~1")).collect();
+    // (During a merge, Git refuses this, too.)
+    cases.extend(UNFINISHED[3..].iter().map(|(_, steps)| (*steps, "reset --soft HEAD")));
+    in_parallel(&cases, |(steps, command)| {
+        let start = template.copy();
+        start.go(steps);
+        let mut wrong = Vec::new();
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let before = env.everything(true);
+            let out = env.run(&format!("{tool} {command}"));
+            if !out.status.success() && env.everything(true) != before {
+                wrong.push(format!("{steps:?}, {tool} {command}: refused, but something changed"));
+            }
+            let reset = format!("{}\n{}", out.status.success(), env.outcome());
+            env.go(&[&format!("{tool} commit -qm next")]);
+            [reset, env.outcome()]
+        });
+        let what = ["", ", and then a commit"];
+        let differs = |i: usize| different(format!("{steps:?}, {command}{}", what[i]), &after[0][i], &after[1][i]);
+        wrong.extend((0..2).filter_map(differs));
+        wrong
+    });
+
+    let env = template.copy();
+    env.go(UNFINISHED[0].1);
+    let before = env.everything(true);
+    let said = String::from_utf8_lossy(&env.run("v reset --soft HEAD~1").stderr).into_owned();
+    assert!(said.contains("merging") && said.contains("`veyra merge --abort`"), "{said}");
+    env.ok(&["reset", "--soft"]);
+    assert_eq!(env.everything(true), before);
+    let env = template.copy();
+    env.go(UNFINISHED[3].1);
+    let said = String::from_utf8_lossy(&env.run("v reset --soft HEAD~1").stderr).into_owned();
+    assert!(said.contains("the cherry-pick is over") && said.contains("veyra undo"), "{said}");
+}
+
+/// A merge can't begin during a cherry-pick or revert. (Both could not be concluded: if the merge stopped, too, the
+/// next commit was only the cherry-pick, and the one after it became a merge.)
+#[test]
+fn no_merge_begins_during_a_cherry_pick() {
+    require_git!();
+    let template = branches_env();
+    let remote = template.home.join("remote.git").to_string_lossy().replace('\\', "/");
+    template.steps(&[&format!("init -q --bare {remote}"), &format!("remote add origin {remote}")]);
+    template.steps(&["push -q origin work near", "branch -q -u origin/near"]);
+    for state in [3, 4, 6, 7] {
+        let (name, steps) = UNFINISHED[state];
+        let env = template.copy();
+        env.go(steps);
+        let before = env.everything(true);
+        for command in ["merge near", "merge --no-ff side~2", "merge -s ours near", "merge side~2 near", "pull"] {
+            let out = env.run(&format!("v {command}"));
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success() && said.contains(name), "{steps:?}, {command}: {said}");
+            assert_eq!(env.everything(true), before, "{steps:?}, {command}");
+            // (During a revert, Git only refuses if it would overwrite something.)
+            let git = name == "cherry-picking" && env.run(&format!("g {command}")).status.success();
+            assert!(!git, "{steps:?}, {command}");
+        }
+        // It is over when its changes are put away.
+        env.ok(&["stash"]);
+        env.ok(&["merge", "near"]);
+    }
+}
+
+/// What Git had begun and Veyra commits has the parents that it has in Git: all of them, also if the merge began during
+/// a revert.
+#[test]
+fn a_commit_concludes_every_merge_as_in_git() {
+    require_git!();
+    let template = branches_env();
+    template.steps(&["switch -qc third base", "t=t", "add t", "commit -qm t", "switch -q work"]);
+    // Nothing is staged, but the revert isn't over.
+    let reverting = ["b=later", "add b", "commit -qm w4", "g revert HEAD~1", "checkout -q HEAD -- b"];
+    let cases: Vec<(&[&str], &[&str])> = vec![
+        (&[], &["g merge --no-commit side~2 third"]),
+        (&[], &["g merge --no-ff --no-commit side~2 near"]),
+        (&reverting, &["g merge --no-ff --no-commit side~2"]),
+        (&reverting, &["g merge other", "fix"]),
+    ];
+    let mut both: Vec<(&[&str], &[&str], &str)> = Vec::new();
+    for (before, merge) in &cases {
+        both.extend(["commit -qm done", "merge --continue"].map(|conclude| (*before, *merge, conclude)));
+    }
+    in_parallel(&both, |(before, merge, conclude)| {
+        let start = template.copy();
+        start.go(before);
+        start.go(merge);
+        assert!(start.in_progress().contains(&"MERGE_HEAD"), "{merge:?}");
+        let [veyra, git] = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let out = env.run(&format!("{tool} {conclude}"));
+            assert!(out.status.success(), "{tool}, {merge:?}, {conclude}: {out:?}");
+            env.outcome()
+        });
+        different(format!("{before:?}, {merge:?}, {conclude}"), &veyra, &git).into_iter().collect()
+    });
+}
+
+/// `rebase --continue` commits what is staged for the commit that stopped. It refuses if something else would be in it,
+/// or be left out, as in Git.
+#[test]
+fn rebase_continue_refuses_what_is_not_part_of_it() {
+    require_git!();
+    let template = branches_env();
+    type Steps<'a> = &'a [&'a str];
+    let cases: &[(Steps, Steps, &str, Steps)] = &[
+        // What stopped, what is wrong, what Veyra says, and what helps.
+        (&["g rebase other", "fix"], &["k=dirty"], "\n    k\n", &["add k"]),
+        (&["v rebase other", "fix"], &["k=dirty"], "\n    k\n", &["checkout -q -- k"]),
+        (&["v rebase other", "fix"], &["!k"], "\n    k\n", &["add k"]),
+        (&["v rebase other", "fix"], &["add -N u"], "\n    u\n", &["add u"]),
+        (&["g rebase -i base"], &["k=dirty"], "\n    k\n", &["add k"]),
+        (&["v rebase -i base"], &["k=dirty"], "\n    k\n", &["add k"]),
+        // Here, it stopped between two commits.
+        (&["g rebase -x false base"], &["k=dirty"], "\n    k\n", &["checkout -q -- k"]),
+        (&["g rebase -x false base"], &["k=staged", "add k"], "staged changes", &["commit -qm k"]),
+        (&["g rebase -x false base"], &["g cherry-pick side~1"], "unresolved conflicts", &["g cherry-pick --abort"]),
+        (&["v rebase -i base"], &["g merge other"], "unresolved conflicts", &["g merge --abort"]),
+        (&["v rebase -i base"], &["g merge other", "fix"], "while merging", &["commit -qm merged"]),
+        (&["g rebase -i base"], &["g merge --no-ff --no-commit side~2"], "while merging", &["commit -qm merged"]),
+        (&["v rebase -i base"], &["g cherry-pick side~1", "fix"], "while cherry-picking", &["commit -qm picked"]),
+    ];
+    in_parallel(cases, |(stop, extra, expected, help)| {
+        let start = template.copy();
+        start.go(stop);
+        start.go(extra);
+        let what = format!("{stop:?}, {extra:?}");
+        let mut wrong = Vec::new();
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let before = env.everything(true);
+            let out = env.run(&format!("{tool} rebase --continue"));
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            if out.status.success() || env.everything(true) != before || (tool == "v" && !said.contains(expected)) {
+                wrong.push(format!("{what}, {tool}: {said}"));
+            }
+            env.go(help);
+            env.go(&[&format!("{tool} rebase --continue"), "fix", &format!("{tool} rebase --continue")]);
+            let log = env.git(&["log", "--format=%s|%an|%T", "-8"]);
+            format!("{log}{}{:?}", env.git(&["branch", "--show-current"]), env.in_progress())
+        });
+        wrong.extend(different(what, &after[0], &after[1]));
+        wrong
+    });
+
+    // What is staged changes the commit to edit, also with `revert -n`.
+    for extra in [&["k=staged", "add k"][..], &["g revert -n HEAD"]] {
+        let start = template.copy();
+        start.go(&["g rebase -i base"]);
+        start.go(extra);
+        let log = |tool: &str| {
+            let env = start.copy();
+            env.go(&[&format!("{tool} rebase --continue")]);
+            format!("{}{:?}", env.git(&["log", "--format=%s|%T"]), env.in_progress())
+        };
+        assert_eq!(log("v"), log("g"), "{extra:?}");
+    }
+
+    // A merge that `git rebase -r` makes again is concluded as a merge, not as the commit of a rebase.
+    let start = template.copy();
+    start.go(&["switch -qc merged", "g merge other", "fix", "commit -qm merged", "g rebase -r near", "fix"]);
+    let log = |steps: &[&str]| {
+        let env = start.copy();
+        env.go(steps);
+        format!("{}{:?}", env.git(&["log", "--graph", "--format=%s|%T"]), env.in_progress())
+    };
+    let concluded = log(&["v rebase --continue", "v commit -qm merged", "v rebase --continue"]);
+    assert_eq!(concluded, log(&["g rebase --continue"]));
+
+    // A submodule may be at another commit, because a rebase doesn't update it.
+    let env = template.copy();
+    env.steps(&["switch -q other", "init -q sub", "-C sub commit -q --allow-empty -m one", "add sub"]);
+    env.steps(&["commit -qm sub", "-C sub commit -q --allow-empty -m two", "switch -q work"]);
+    env.go(&["g rebase other", "a=resolved", "add a", "v rebase --continue", "b=resolved", "add b"]);
+    env.go(&["v rebase --continue"]);
+    assert_eq!(env.git(&["log", "--format=%s", "-4"]), "w3\nw2\nw1\nsub\n");
+    assert_eq!(git_status(&env), " M sub\n?? u\n");
+
+    // The hint works: the rest is put aside, and comes back.
+    let env = template.copy();
+    env.go(&["v rebase other", "fix", "k=dirty"]);
+    env.ok(&["stash", "push", "--keep-index"]);
+    env.go(&["v rebase --continue", "fix", "v rebase --continue", "v stash pop"]);
+    assert_eq!((env.git(&["branch", "--show-current"]), env.read("k").as_deref()), ("work\n".into(), Some("dirty\n")));
+    assert_eq!(env.git(&["log", "--format=%s", "-3"]), "w3\nw2\nw1\n");
+}
+
+/// `rebase --skip` leaves out what is staged, also where the rebase stopped to edit a commit or because a command
+/// failed, and nothing that was begun there goes on after `--skip` or `--abort`.
+#[test]
+fn rebase_skip_and_abort_end_what_began_meanwhile() {
+    require_git!();
+    let template = branches_env();
+    let extras: &[&[&str]] = &[
+        &["k=staged", "add k"],
+        &["g merge other"],
+        &["g merge --no-ff --no-commit side~2"],
+        &["k=edited", "g merge --no-ff --no-commit --autostash side~2"],
+        &["g cherry-pick side~1"],
+    ];
+    let mut cases = Vec::new();
+    for stop in ["g rebase -i base", "g rebase -x false base"] {
+        for extra in extras {
+            cases.extend(["rebase --skip", "rebase --abort"].map(|command| (stop, *extra, command)));
+        }
+    }
+    in_parallel(&cases, |(stop, extra, command)| {
+        let start = template.copy();
+        start.go(&[stop]);
+        start.go(extra);
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            env.go(&[&format!("{tool} {command}"), "k=next", "add k", &format!("{tool} commit -qm next")]);
+            let state = [&["log", "--format=%s|%T", "-8"][..], &["log", "-1", "--format=%P"], &["ls-files", "-s"]];
+            let parents = env.git(state[1]).split_whitespace().count();
+            let list = env.git(&["stash", "list", "--format=%gs"]);
+            format!("{}{parents}\n{}{list}{:?}", env.git(state[0]), env.git(state[2]), env.in_progress())
+        });
+        different(format!("{stop}, {extra:?}, {command}"), &after[0], &after[1]).into_iter().collect()
+    });
+}
+
+/// `cherry-pick --skip` and `revert --skip` discard all changes, so they need something to skip.
+#[test]
+fn skip_needs_a_commit_that_stopped() {
+    require_git!();
+    let template = branches_env();
+    for (state, command) in [
+        (None, "cherry-pick --skip"),
+        (None, "revert --skip"),
+        (Some(0), "cherry-pick --skip"),
+        (Some(1), "revert --skip"),
+        (Some(3), "revert --skip"),
+        // It is committed by hand already.
+        (Some(5), "cherry-pick --skip"),
+        (Some(7), "cherry-pick --skip"),
+        (Some(8), "cherry-pick --skip"),
+        (Some(11), "cherry-pick --skip"),
+    ] {
+        let env = template.copy();
+        env.go(state.map_or(&[], |state: usize| UNFINISHED[state].1));
+        env.steps(&["k=edited"]);
+        let before = env.everything(true);
+        for tool in ["g", "v"] {
+            let out = env.run(&format!("{tool} {command}"));
+            assert!(!out.status.success(), "{state:?}, {tool} {command}");
+            assert_eq!(env.everything(true), before, "{state:?}, {tool} {command}");
+        }
+    }
+}
+
+/// A bisection checks out other commits, which ends a merge, as in Git.
+#[test]
+fn a_bisection_takes_no_merge_along() {
+    require_git!();
+    let template = branches_env();
+    let bisecting = "g bisect start near base";
+    for (steps, command) in [
+        (&["g merge --no-ff --no-commit side~2"][..], "bisect start near base"),
+        (&["g cherry-pick side~1", "fix"], "bisect start near base"),
+        (&[bisecting, "g merge --no-ff --no-commit side~2"], "bisect good"),
+        (&[bisecting, "g merge --no-ff --no-commit side~2"], "bisect reset"),
+    ] {
+        let start = template.copy();
+        start.go(steps);
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let out = env.run(&format!("{tool} {command}"));
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{steps:?}, {tool} {command}: {said}");
+            assert!(tool == "g" || (said.contains("is over") && said.contains("veyra undo")), "{command}: {said}");
+            // (Which commit is tested first may differ, and the notes about the bisection.)
+            let notes: Vec<_> = env.in_progress().into_iter().filter(|note| !note.starts_with("BISECT")).collect();
+            env.go(&[&format!("{tool} commit -qm next")]);
+            let parents = env.git(&["log", "-1", "--format=%P"]).split_whitespace().count();
+            (notes, parents, env.git(&["show", "--format=", "--name-status"]))
+        });
+        assert_eq!(after[0], after[1], "{steps:?}, {command}");
+        assert_eq!((after[0].0.len(), after[0].1), (0, 1), "{steps:?}, {command}");
+    }
+    // With conflicts, it doesn't begin to leave.
+    let env = template.copy();
+    env.go(&[bisecting, "g merge other"]);
+    let before = env.everything(true);
+    env.veyra(&["bisect", "reset"]).assert().failure();
+    assert_eq!(env.everything(true), before);
+}
+
+/// What is in progress belongs to a worktree. In another one, nothing ends, and nothing is refused because of it.
+#[test]
+fn a_merge_belongs_to_its_worktree() {
+    require_git!();
+    let linked = Linked::new();
+    let env = &linked.env;
+    env.steps(&["switch -qc side", "s=s", "add s", "commit -qm side", "switch -q main"]);
+    env.steps(&["merge -q --no-ff --no-commit w"]);
+    linked.git(&["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    let merging = |git_dir: PathBuf| git_dir.join("MERGE_HEAD").exists();
+    let here = || merging(PathBuf::from(linked.git(&["rev-parse", "--absolute-git-dir"]).trim()));
+    let there = || merging(env.repo.join(".git"));
+    assert!(here() && there());
+    let before = linked.everything();
+
+    let out = linked.veyra(&["switch", "--detach", "HEAD"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("while merging"), "{out:?}");
+    assert_eq!(linked.everything(), before);
+    assert!(linked.veyra(&["stash"]).status.success());
+    assert!(!here() && there());
+    assert!(linked.veyra(&["switch", "--detach", "HEAD"]).status.success());
+    assert!(linked.veyra(&["undo"]).status.success() && linked.veyra(&["undo"]).status.success());
+    assert!(here() && there());
+    env.ok(&["commit", "-m", "merged"]);
+    assert!(here() && !there());
+    assert!(linked.veyra(&["commit", "-m", "merged"]).status.success());
+    for parents in [env.git(&["log", "-1", "--format=%P"]), linked.git(&["log", "-1", "--format=%P"])] {
+        assert_eq!(parents.split_whitespace().count(), 2);
     }
 }
 

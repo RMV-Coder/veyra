@@ -18,6 +18,7 @@ use crate::Repo;
 use crate::conflicts::{IndexConflicts, in_conflict};
 use crate::flat::{self, FlatEntry, FlatTree, ancestors};
 use crate::marks::IndexMarks;
+use crate::progress::Stopped;
 use crate::saving::{Loss, Unsaved, WHY_NOT, list};
 use crate::worktree::{AttributeSource, Pathspec, WorktreeState, is_attributes_file};
 
@@ -227,11 +228,17 @@ impl Repo {
         Ok(())
     }
 
-    /// `git reset [--soft|--mixed|--hard] <commit>`. Except with `Soft`, that ends a merge, cherry-pick or
-    /// revert that stopped: otherwise the next commit would conclude it, without its changes. What the merge had put
-    /// aside goes into the stash list.
+    /// `git reset [--soft|--mixed|--hard] <commit>`. That ends a merge, cherry-pick or revert that stopped: otherwise
+    /// the next commit would conclude it, without its changes, or together with others. What the merge had put aside
+    /// goes into the stash list. `Soft` keeps what is staged, so like Git, it refuses to leave the commit during a
+    /// merge, or with files in conflict. At the same commit, those stay as they are.
     pub fn reset(&self, commit: ObjectId, mode: ResetMode) -> Result<()> {
         let old = self.head_commit_id()?;
+        let ends = mode != ResetMode::Soft || (self.merge_head()?.is_none() && self.index_conflicts()?.is_empty());
+        if !ends && Some(commit) != old {
+            self.refuse_conflicts("move to another commit")?;
+            return Err(Stopped::Merge.refusal("do a soft reset"));
+        }
         let target_tree = self.commit_tree_id(commit)?;
         let target = self.flat_from_tree(target_tree)?;
         // Like in Git, the index has nothing but the target afterwards, so no intents to add.
@@ -253,12 +260,12 @@ impl Repo {
             let marks = marks_after(&self.flat_index()?)?;
             self.write_index_with_marks(&target, &BTreeMap::new(), &marks, &IndexConflicts::default())?;
         }
-        if mode != ResetMode::Soft {
+        if ends {
             self.clear_stopped_state()?;
         }
         let reflog = format!("reset: moving to {}", crate::short(&commit));
         self.update_head_target(commit, old, &reflog)?;
-        if mode != ResetMode::Soft {
+        if ends {
             self.end_merge_autostash(false)?;
         }
         Ok(())

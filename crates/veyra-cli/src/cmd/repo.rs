@@ -578,8 +578,9 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     }
     let repo = ctx.repo()?;
     repo.require_identity()?;
-    let picking = repo.pick_in_progress()?.is_some();
-    let merging = repo.merge_head()?.is_some() || picking;
+    // (If a merge began meanwhile, it is what the commit concludes, as in Git.)
+    let picking = repo.merge_head()?.is_none() && repo.pick_in_progress()?.is_some();
+    let merging = repo.concluded_by_commit().is_some();
     if merging && args.amend {
         bail!("you are in the middle of a merge, cherry-pick or revert; cannot amend");
     }

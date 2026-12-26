@@ -125,7 +125,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
 | `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log. If Git began the merge, it leaves edits in other files alone, as Git does. What `git merge --autostash` had put aside comes back (see [Autostash](#autostash)). **Difference:** a file that the merge changed and that was edited since goes back to HEAD's version, too, where Git refuses; `undo` brings the edit back |
-| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge that stopped, except with `--soft`. **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
+| `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge, cherry-pick or revert that is in progress. During a merge, `--soft` can't go to another commit, as in Git (see [What is in progress](#what-is-in-progress)). **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
 | `git reset [rev] [--] <paths>` | `veyra reset [rev] [--] <paths>` / `unstage` | ✅ | Makes what is staged for the paths match HEAD, or the commit or tree. The files and the branch stay as they are |
 | `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
 | `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |
@@ -162,9 +162,15 @@ changes elsewhere, or goes to another branch, either ends it or refuses, as in G
 | `checkout <branch>`, `checkout <commit>`, `bisect` when it checks out a commit | Ends it. What is staged stays staged, and a rebase goes on |
 | `switch -c <new>`, `checkout -b <new>` | **Difference:** goes on with it on the new branch, if that starts at the same commit. Otherwise like `switch` and `checkout` without the option |
 | `switch --force`, `checkout --force` | Ends it |
+| `reset`, `reset --hard` | Ends it. Nothing stays staged |
+| `reset --soft <commit>` | Ends a cherry-pick or revert. What is staged stays staged. During a merge, it refuses |
+| `merge`, `pull` | Refuse |
+| `rebase --continue`, if it was begun where a rebase stopped | Refuses. (It also refuses if there are changes that aren't staged) |
+| `rebase --skip`, `rebase --abort` | End it, and discard its changes |
 
-Files in conflict have to be resolved first, except for a new branch at the same commit, and with `--force`. `stash`,
-`checkout` and `bisect` say so when they end something, except with `--force`. `undo` goes back to it.
+Before `stash`, `switch`, `checkout`, `bisect` and `reset --soft <commit>`, files in conflict have to be resolved, except for a
+new branch at the same commit, and with `--force`. Except with `--force`, these commands say so when they end something. `undo`
+goes back to it.
 
 ## Undo, recovery and checkpoints (Veyra-only)
 

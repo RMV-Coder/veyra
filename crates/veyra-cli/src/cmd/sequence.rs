@@ -25,6 +25,18 @@ pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
         let mut rest = repo.sequencer_todo()?;
         let start = repo.sequence_start();
         if args.skip {
+            // It discards what is in the files, so there has to be a commit that stopped. (With `git cherry-pick -n`,
+            // only the sequence says so.)
+            let stopped = repo.pick_in_progress()?.map(|(stopped, _)| stopped);
+            if stopped.or(rest.first().map(|(next, _)| *next)) != Some(kind) {
+                bail!("no {name} in progress, so nothing was changed");
+            }
+            if stopped.is_none() && !repo.at_sequence_stop()? {
+                bail!(
+                    "there is nothing to skip: the commit that stopped is committed already\n  \
+                     hint: `veyra {name} --continue` goes on with the rest"
+                );
+            }
             journal(ctx, &repo, &format!("{name}-skip"), true, || {
                 let head = repo.head_commit_id()?.context("HEAD is unborn")?;
                 repo.reset(head, veyra_core::checkout::ResetMode::Hard)?;

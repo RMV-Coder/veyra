@@ -78,17 +78,23 @@ pub(crate) fn conflict_list(comment: &str, paths: &[BString]) -> String {
 }
 
 impl Repo {
-    /// The commit being merged in, if a merge is in progress.
+    /// The commit being merged in, if a merge is in progress. (The first one, if there are several.)
     pub fn merge_head(&self) -> Result<Option<ObjectId>> {
+        Ok(self.merged_heads()?.first().copied())
+    }
+
+    /// The commits being merged in, if a merge is in progress. An octopus merge has several.
+    fn merged_heads(&self) -> Result<Vec<ObjectId>> {
         let path = self.git_dir().join("MERGE_HEAD");
-        match std::fs::read_to_string(&path) {
-            Ok(s) => {
-                let line = s.lines().next().unwrap_or_default().trim();
-                Ok(Some(ObjectId::from_hex(line.as_bytes()).with_context(|| format!("corrupt {}", path.display()))?))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let id = |line: &str| {
+            ObjectId::from_hex(line.trim().as_bytes()).with_context(|| format!("corrupt {}", path.display()))
+        };
+        text.trim_end().split('\n').map(id).collect()
     }
 
     /// The prepared merge message, if a merge is in progress.
@@ -176,6 +182,10 @@ impl Repo {
             );
         }
         self.refuse_conflicts("merge")?;
+        // The next commit can only conclude one of them.
+        if let Some(stopped) = self.concluded_by_commit() {
+            return Err(stopped.refusal("merge"));
+        }
         let Some((theirs, label)) = heads.first().cloned() else { bail!("nothing to merge") };
         if heads.len() > 1 {
             return self.merge_octopus(heads, opts);
@@ -527,7 +537,10 @@ impl Repo {
 
     /// Commit the resolution of an in-progress merge.
     pub fn commit_merge(&self, request: &CommitRequest) -> Result<ObjectId> {
-        let theirs = self.merge_head()?.ok_or_else(|| anyhow!("no merge in progress"))?;
+        let theirs = self.merged_heads()?;
+        if theirs.is_empty() {
+            bail!("no merge in progress");
+        }
         let ours = self.head_commit_id()?.ok_or_else(|| anyhow!("HEAD is unborn"))?;
         let index = self.load_index()?;
         if index.entries().iter().any(|e| e.stage_raw() != 0) {
@@ -537,9 +550,10 @@ impl Repo {
         }
         let tree = self.write_flat(&crate::flat::flat_from_index_state(&index))?;
         let message = crate::commit::add_trailers(&request.message, &request.trailers);
-        let id = self.write_merge_commit(tree, &[ours, theirs], &message, request.sign)?;
+        let parents: Vec<ObjectId> = std::iter::once(ours).chain(theirs).collect();
+        let id = self.write_merge_commit(tree, &parents, &message, request.sign)?;
         self.rerere_record()?;
-        self.clear_merge_state()?;
+        self.clear_stopped_state()?;
         Ok(id)
     }
 }

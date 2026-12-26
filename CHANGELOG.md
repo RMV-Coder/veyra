@@ -65,6 +65,18 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   As in Git, `switch` now refuses during a merge, cherry-pick, revert, rebase or `am`, and names the ways out. `checkout` ends
   the merge, cherry-pick or revert, keeps its changes staged, and says so, and so do the steps of `bisect`. A new branch at the
   same commit (`switch -c new`, `checkout -b new`) still goes on with it.
+- **Fixed: more ways to a commit that says something else than what happened,** when one thing was begun while another was in
+  progress. As in Git:
+  - `reset --soft` ends a cherry-pick or revert, whose message and author the next commit would have got. During a merge, it
+    refuses to go to another commit.
+  - `merge` and `pull` refuse during a cherry-pick or revert. If Git began a merge during a revert, or a merge of several
+    branches, `commit` and `merge --continue` record all its parents.
+  - `rebase --continue` refuses if there are changes that aren't staged, which it left out silently, and during a merge or
+    cherry-pick that was begun where the rebase stopped. It put their changes into the rebased commit. `rebase --abort` and
+    `--skip` end them. Where `git rebase --rebase-merges` stopped at a merge, it made an ordinary commit of it. Now `commit`
+    concludes the merge first.
+  - `rebase --skip` where the rebase stopped to edit a commit drops what is staged. It amended the commit with it.
+- **Fixed: `cherry-pick --skip` and `revert --skip` discarded all changes when there was nothing to skip.** They refuse now.
 
 ## 1.3.38
 

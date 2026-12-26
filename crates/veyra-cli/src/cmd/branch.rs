@@ -661,12 +661,15 @@ pub fn reset(
     }
     let spec = target.unwrap_or_else(|| "HEAD".into());
     let commit = repo.rev_parse_commit(&spec)?;
+    // (With the other modes, nothing of it is left in the index.)
+    let concluding = repo.concluded_by_commit().filter(|_| mode == ResetMode::Soft);
     journal(ctx, &repo, "reset", mode == ResetMode::Hard, || {
         repo.reset(commit, mode)?;
         Ok(((), format!("reset --{} to {}", format!("{mode:?}").to_lowercase(), veyra_core::short(&commit))))
     })?;
     let summary = repo.commit_info(commit)?.summary().to_owned();
     anstream::println!("HEAD is now at {} {summary}", veyra_core::short(&commit));
+    super::report_ended(&repo, concluding, "but its changes are still staged");
     if mode == ResetMode::Hard {
         super::undo_hint("local changes were checkpointed first; `veyra undo` brings them back");
     }
