@@ -596,14 +596,28 @@ impl PushPlan<'_> {
         self.outcome.results.iter().any(RefResult::is_change)
     }
 
-    /// Send it, and update the remote-tracking refs for what the remote accepted.
+    /// Send it, and update the remote-tracking refs for what the remote accepted, or had already.
     pub fn send(mut self) -> Result<PushOutcome> {
-        let repo = self.repo;
         let mut outcome = std::mem::take(&mut self.outcome);
-        let commands: Vec<&RefResult> = outcome.results.iter().filter(|r| r.is_change()).collect();
-        if commands.is_empty() {
-            return Ok(outcome);
+        if outcome.results.iter().any(RefResult::is_change) {
+            self.transmit(&mut outcome)?;
         }
+        let mut tracking_edits = Vec::new();
+        for result in outcome.results.iter().filter(|r| r.is_success()) {
+            if let Some(tracking) = tracking_ref(&outcome.remote, &result.dst)
+                && self.repo.ref_target(&tracking)? != result.new
+            {
+                tracking_edits.push((tracking, result.new));
+            }
+        }
+        self.repo.set_refs(&tracking_edits, &format!("update by push to {}", outcome.remote))?;
+        Ok(outcome)
+    }
+
+    /// Send the commands and objects, and read what the remote says about each ref.
+    fn transmit(&mut self, outcome: &mut PushOutcome) -> Result<()> {
+        let repo = self.repo;
+        let commands: Vec<&RefResult> = outcome.results.iter().filter(|r| r.is_change()).collect();
 
         // ---- objects --------------------------------------------------------------------
         let wants: Vec<ObjectId> = commands.iter().filter_map(|c| c.new).collect();
@@ -670,22 +684,12 @@ impl PushPlan<'_> {
             bail!("the remote failed to unpack the objects: {err}");
         }
 
-        // ---- record ---------------------------------------------------------------------
-        let mut tracking_edits = Vec::new();
-        for result in &mut outcome.results {
-            if matches!(result.status, RefStatus::UpToDate | RefStatus::RejectedLocally(_)) {
-                continue;
-            }
+        for result in outcome.results.iter_mut().filter(|r| r.is_change()) {
             if let Some(Err(reason)) = statuses.get(&result.dst) {
                 result.status = RefStatus::RejectedByRemote(reason.clone());
-                continue;
-            }
-            if let Some(tracking) = tracking_ref(&outcome.remote, &result.dst) {
-                tracking_edits.push((tracking, result.new));
             }
         }
-        repo.set_refs(&tracking_edits, &format!("update by push to {}", outcome.remote))?;
-        Ok(outcome)
+        Ok(())
     }
 }
 

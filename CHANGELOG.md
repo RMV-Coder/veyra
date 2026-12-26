@@ -39,6 +39,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   so it doesn't depend on when something was fetched last. With nothing after the colon, the ref must not exist there yet.
   The option can be given several times, and `--no-force-with-lease` takes back those before it. If a lease is for something
   that isn't pushed at all, Veyra warns. As before, a lease also counts together with `--force`.
+- **Fixed: `push` left the remote-tracking branch as it was if the remote had the commit already,** because somebody else had
+  pushed it, for example. `origin/topic` is updated now, as in Git.
 
 ## 1.3.38
 

@@ -1894,6 +1894,32 @@ fn push_with_a_lease_for_one_ref_like_git() {
     }
 }
 
+/// A push also finds out what the remote has if there is nothing to send. The remote-tracking branch stayed as it was.
+#[test]
+fn push_remembers_what_the_remote_has_already_like_git() {
+    require_git!();
+    // `topic` is on the remote, but here isn't known, or known as something else.
+    const OLD: &[&str] = &["push -q origin feature:topic", "update-ref refs/remotes/origin/topic main"];
+    const UNKNOWN: &[&str] = &["push -q origin feature:topic", "update-ref -d refs/remotes/origin/topic"];
+    // And this isn't there any more.
+    const GONE: &[&str] = &["update-ref refs/remotes/origin/gone main"];
+    let env = feature_from_main();
+    let cases: &[(&[&str], &str)] = &[
+        (OLD, "push origin feature:topic"),
+        (OLD, "push --force-with-lease origin feature:topic"),
+        (OLD, "push --dry-run origin feature:topic"),
+        (OLD, "push origin theirs feature:topic"),
+        (OLD, "push origin theirs:topic"),
+        (OLD, "push origin theirs:topic main"),
+        (UNKNOWN, "push origin feature:topic"),
+        (UNKNOWN, "push origin theirs:main feature:topic"),
+        (GONE, "push --delete origin refs/heads/gone"),
+        (GONE, "push origin theirs :refs/heads/gone"),
+        (GONE, "push --dry-run --delete origin refs/heads/gone"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();
