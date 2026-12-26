@@ -1975,6 +1975,32 @@ fn a_renamed_branch_keeps_its_settings_like_git() {
     });
 }
 
+/// Git pushes to all push URLs of a remote. Veyra only pushes to the first one, but didn't say so.
+#[test]
+fn push_names_the_urls_that_it_leaves_out() {
+    require_git!();
+    let env = feature_from_main();
+    for (before, left_out) in [
+        (&[][..], &[][..]),
+        (&["remote set-url --add --push origin ../fork"], &[]),
+        (
+            &["remote set-url --add --push origin ../fork", "remote set-url --add --push origin ../origin"],
+            &["../origin"],
+        ),
+        (&["remote set-url --add origin ../fork"], &["../fork"]),
+    ] {
+        let push = push_in_copy(&env, true, before, &[], "push origin feature");
+        assert!(push.ok && push.changed, "{before:?}: {}", push.said);
+        let warning = left_out.iter().all(|url| push.said.contains(&format!("Nothing goes to {url}")));
+        assert_eq!((warning, push.said.contains("several push URLs")), (true, !left_out.is_empty()), "{}", push.said);
+
+        // (The warning comes after the document, on stderr.)
+        let said = push_in_copy(&env, true, before, &[], "push --json origin feature").said;
+        let json: serde_json::Value = serde_json::from_str(&said[..said.find("\n}").unwrap() + 2]).unwrap();
+        assert_eq!(json["not_pushed_to"], serde_json::json!(left_out));
+    }
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();

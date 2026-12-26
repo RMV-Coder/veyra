@@ -174,6 +174,8 @@ impl RefResult {
 pub struct PushOutcome {
     pub remote: String,
     pub url: String,
+    /// The other push URLs of the remote. Git pushes to all of them, but Veyra only to the first.
+    pub left_out: Vec<String>,
     pub results: Vec<RefResult>,
     pub objects_sent: usize,
     pub pack_bytes: u64,
@@ -454,11 +456,10 @@ impl Repo {
         use gix::protocol::transport::client::blocking_io::connect;
 
         let remote = self.find_remote(remote_name)?;
-        let url = remote
-            .url(gix::remote::Direction::Push)
-            .ok_or_else(|| anyhow!("remote '{remote_name}' has no URL"))?
-            .to_owned();
+        let mut urls = remote.urls(gix::remote::Direction::Push);
+        let url = urls.next().ok_or_else(|| anyhow!("remote '{remote_name}' has no URL"))?.to_owned();
         let url_display = url.to_bstring().to_string();
+        let left_out = urls.map(|url| url.to_string()).collect();
 
         let ssh =
             if url.scheme == gix::url::Scheme::Ssh { self.git.ssh_connect_options()? } else { Default::default() };
@@ -502,7 +503,7 @@ impl Repo {
             haves: remote_refs.values().copied().collect(),
             atomic: has_cap("atomic"),
             quiet: has_cap("quiet"),
-            outcome: PushOutcome { remote: remote_name.to_owned(), url: url_display, ..Default::default() },
+            outcome: PushOutcome { remote: remote_name.to_owned(), url: url_display, left_out, ..Default::default() },
         };
         for (spec, dst) in destinations(specs, &remote_refs, remote_name)? {
             let old = remote_refs.get(&dst).copied();

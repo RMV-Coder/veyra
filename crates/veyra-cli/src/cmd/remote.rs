@@ -348,7 +348,7 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
 
     if ctx.json {
         ui::json(&json!({
-            "remote": outcome.remote, "url": outcome.url, "dry_run": args.dry_run,
+            "remote": outcome.remote, "url": outcome.url, "not_pushed_to": outcome.left_out, "dry_run": args.dry_run,
             "objects": outcome.objects_sent, "bytes": outcome.pack_bytes,
             "refs": outcome.results.iter().map(|r| json!({
                 "ref": r.dst, "source": r.src_label,
@@ -396,6 +396,14 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
                 ))
             );
         }
+    }
+
+    if !outcome.left_out.is_empty() {
+        ui::warn(&format!(
+            "'{remote_name}' has several push URLs, and Veyra only pushes to the first. Nothing goes to {}",
+            outcome.left_out.join(", ")
+        ));
+        ui::hint("`git push` with the same arguments pushes to all of them");
     }
 
     if args.set_upstream && !args.dry_run {

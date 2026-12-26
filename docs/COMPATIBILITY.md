@@ -232,7 +232,7 @@ hooks that call `git`.
 | Object verification | ✅ | `veyra doctor --full` rehashes every object, checks pack checksums and connectivity (like `git fsck --full`) |
 | Transports: HTTPS, SSH, local paths, `file://` | ✅ | Fetch and clone via gitoxide; push via Veyra's receive-pack client |
 | Git protocol v2 for fetch | ✅ | Push uses v0/v1, like Git |
-| What `push` pushes: `remote.<name>.push`, `push.default`, `remote.pushDefault`, `branch.<name>.pushRemote` | ✅ | As in Git, except that what stands for several branches (`matching`, `*`, `:`, `^…`) is refused. `push.followTags`, `push.autoSetupRemote` and `remote.<name>.mirror` have no effect |
+| What `push` pushes: `remote.<name>.push`, `push.default`, `remote.pushDefault`, `branch.<name>.pushRemote` | ✅ | As in Git, except that what stands for several branches (`matching`, `*`, `:`, `^…`) is refused. `push.followTags`, `push.autoSetupRemote` and `remote.<name>.mirror` have no effect. With several push URLs, only the first gets the push, and `push` names the others |
 
 ## State Veyra adds
 
