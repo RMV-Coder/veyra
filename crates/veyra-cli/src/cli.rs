@@ -1416,7 +1416,7 @@ pub struct PushArgs {
     /// Overwrite or delete only if the remote still has what we last fetched.
     #[arg(long)]
     pub force_with_lease: bool,
-    /// Remember the remote branch as upstream (`branch.<name>.remote/merge`).
+    /// Remember the remote branch as upstream (`branch.<name>.remote/merge`), for every branch that is pushed.
     #[arg(short = 'u', long)]
     pub set_upstream: bool,
     /// Also push all tags.

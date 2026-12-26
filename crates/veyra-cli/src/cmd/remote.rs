@@ -309,7 +309,7 @@ fn pre_push(repo: &Repo, plan: &PushOutcome) -> Result<()> {
     let null = veyra_core::ObjectId::null(repo.object_hash());
     let mut stdin = String::new();
     for r in plan.results.iter().filter(|r| r.is_change()) {
-        let local_ref = if r.new.is_some() { r.src_label.as_str() } else { "(delete)" };
+        let local_ref = if r.new.is_some() { r.src_name.as_str() } else { "(delete)" };
         stdin.push_str(&format!("{local_ref} {} {} {}\n", r.new.unwrap_or(null), r.dst, r.old.unwrap_or(null)));
     }
     repo.run_hook("pre-push", &[&plan.remote, &plan.url], Some(stdin.as_bytes())).map(|_| ())
@@ -390,17 +390,15 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
 
     if args.set_upstream && !args.dry_run {
         let config = repo.config_path(veyra_core::config::Scope::Local)?;
-        for (spec, result) in specs.iter().zip(&outcome.results) {
-            if !result.is_success() || !result.dst.starts_with("refs/heads/") {
+        for result in outcome.results.iter().filter(|r| r.is_success()) {
+            let branch = |full: &str| full.strip_prefix("refs/heads/").map(str::to_owned);
+            let (Some(ours), Some(theirs)) = (result.src_ref.as_deref().and_then(branch), branch(&result.dst)) else {
                 continue;
-            }
-            let Some(branch) = current.as_ref().filter(|b| spec.src_label == **b) else { continue };
-            veyra_core::config::set_in_file(&config, &format!("branch.{branch}.remote"), &remote_name)?;
-            veyra_core::config::set_in_file(&config, &format!("branch.{branch}.merge"), &result.dst)?;
-            anstream::println!(
-                "branch '{branch}' set up to track '{remote_name}/{}'.",
-                veyra_core::refs::shorten(&result.dst)
-            );
+            };
+            veyra_core::config::set_in_file(&config, &format!("branch.{ours}.remote"), &remote_name)?;
+            veyra_core::config::set_in_file(&config, &format!("branch.{ours}.merge"), &result.dst)?;
+            let done = format!("branch '{ours}' set up to track '{remote_name}/{theirs}'.");
+            if ctx.json { anstream::eprintln!("{done}") } else { anstream::println!("{done}") }
         }
     }
     if !outcome.all_succeeded() {

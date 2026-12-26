@@ -1699,6 +1699,67 @@ fn a_name_for_several_refs_stops_the_push_like_git() {
     assert_all(cases, |refusal| push_isnt_refused_like_git(&env, refusal));
 }
 
+/// `push -u` is for every branch that is pushed. It was only for the current one, and also took a tag of the same name for it.
+#[test]
+fn push_sets_the_upstream_of_every_branch_like_git() {
+    require_git!();
+    const X: &[&str] = &["push -q origin main:x"];
+    let env = feature_from_main();
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "push -u origin theirs"),
+        (&[], "push -u origin feature theirs"),
+        (&[], "push -u origin refs/heads/theirs:x"),
+        (&[], "push -u origin heads/feature"),
+        (&[], "push -u origin HEAD:refs/heads/new"),
+        (&[], "push -u origin @"),
+        (&["push -q origin theirs"], "push -u origin theirs"),
+        (&["push -q origin feature:theirs"], "push -u origin feature theirs"),
+        // Nothing that has an upstream, or can be one.
+        (&["tag feature main"], "push -u origin refs/tags/feature:refs/heads/x"),
+        (&["tag v1"], "push -u origin v1"),
+        (&["switch -q --detach"], "push -u origin HEAD:refs/heads/new"),
+        (&[], "push -u origin feature~1:refs/heads/new"),
+        (X, "push -u origin :x"),
+        (X, "push -u --dry-run origin theirs"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
+
+    let out = env.veyra(&["push", "-u", "--json", "origin", "feature", "theirs"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("nothing but the JSON document");
+    assert_eq!(json["refs"][1]["ref"], "refs/heads/theirs");
+    assert_eq!(env.git(&["rev-parse", "--abbrev-ref", "theirs@{u}"]), "origin/theirs\n");
+}
+
+/// The pre-push hook gets the names that Git gives it. One that looks for `refs/heads/main` never saw it, only `main`.
+#[test]
+fn pre_push_hook_gets_the_same_names_as_in_git() {
+    require_git!();
+    let env = feature_from_main();
+    install_hook(&env, "pre-push", "while read -r line; do echo \"got: $line\" >&2; done");
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (&[], &["push.default=current"], "push"),
+        (&[], &["remote.origin.push=HEAD:x"], "push"),
+        (&[], &[], "push origin feature"),
+        (&[], &[], "push origin heads/theirs:x"),
+        (&[], &[], "push origin HEAD"),
+        (&[], &[], "push origin @:x"),
+        (&["switch -q --detach"], &[], "push origin HEAD:refs/heads/x"),
+        (&[], &[], "push origin +theirs:main"),
+        (&[], &[], "push origin main~0:refs/heads/x"),
+        (&[], &[], "push origin origin/main:refs/heads/x"),
+        (&["tag v1"], &[], "push origin v1"),
+        (&["tag v1"], &[], "push --tags"),
+        (&[], &[], "push --delete origin main"),
+    ];
+    assert_all(cases, |(before, settings, command)| {
+        let [git, veyra] = [false, true].map(|veyra| {
+            let push = push_in_copy(&env, veyra, before, settings, command);
+            push.said.lines().filter(|l| l.contains("got: ")).map(str::to_owned).collect::<Vec<_>>()
+        });
+        (git.is_empty() || git != veyra).then(|| format!("{settings:?} {command}\nveyra: {veyra:?}\ngit: {git:?}"))
+    });
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();
@@ -2207,7 +2268,7 @@ fn pre_push_hook_sees_the_updates_and_can_block() {
     assert_eq!(git_in(&env, &bare, &["branch"]), "", "nothing was pushed");
     let input = std::fs::read_to_string(env.repo.join(".git/pre-push-input")).unwrap();
     let head = env.git(&["rev-parse", "HEAD"]);
-    assert!(input.starts_with(&format!("main {} refs/heads/main 0000000", head.trim())), "{input}");
+    assert!(input.starts_with(&format!("refs/heads/main {} refs/heads/main 0000000", head.trim())), "{input}");
     assert!(std::fs::read_to_string(env.repo.join(".git/pre-push-args")).unwrap().starts_with("origin "));
     env.ok(&["push", "-u", "--no-verify"]);
     assert!(git_in(&env, &bare, &["branch"]).contains("main"));

@@ -34,6 +34,8 @@ pub struct PushSpec {
     pub src: Option<ObjectId>,
     /// The local ref that the source is, if it is one, e.g. `refs/heads/main`.
     pub src_ref: Option<String>,
+    /// What the pre-push hook gets as the source, as in Git: the full name of the ref, or what was given (`HEAD`, `main~1`).
+    pub src_name: String,
     /// Display name of the source (e.g. `main`).
     pub src_label: String,
     /// The remote ref: its full name, or a short one as it was given. What that means depends on the refs that are there.
@@ -50,6 +52,7 @@ impl PushSpec {
         PushSpec {
             src: Some(id),
             src_ref: Some(full.to_owned()),
+            src_name: full.to_owned(),
             src_label: crate::refs::shorten(full).to_owned(),
             dst: dst.to_owned(),
             ..Default::default()
@@ -86,6 +89,8 @@ pub struct RefResult {
     pub dst: String,
     /// The local ref that the source is, if it is one ([`PushSpec::src_ref`]).
     pub src_ref: Option<String>,
+    /// What the pre-push hook gets as the source ([`PushSpec::src_name`]).
+    pub src_name: String,
     pub src_label: String,
     pub old: Option<ObjectId>,
     pub new: Option<ObjectId>,
@@ -445,6 +450,7 @@ impl Repo {
             let mut result = RefResult {
                 dst,
                 src_ref: spec.src_ref.clone(),
+                src_name: spec.src_name.clone(),
                 src_label: spec.src_label.clone(),
                 old,
                 new: spec.src,
@@ -736,23 +742,27 @@ pub fn parse_refspec(repo: &Repo, refspec: &str) -> Result<PushSpec> {
 /// What `src`, the source of a refspec, is here. `dst` is the ref of the same name, if that says where to push it.
 fn source(repo: &Repo, src: &str) -> Result<PushSpec> {
     if src == "HEAD" || src == "@" {
+        let src_name = "HEAD".to_owned();
         return match repo.head_state()? {
             crate::HeadState::Detached(id) => {
-                Ok(PushSpec { src: Some(id), src_label: "HEAD".into(), ..Default::default() })
+                Ok(PushSpec { src: Some(id), src_label: src_name.clone(), src_name, ..Default::default() })
             }
             crate::HeadState::Branch { name, target } => {
                 let full = name.to_str_lossy();
                 let Some(id) = target else {
                     bail!("'{}' has no commits yet, so there is nothing to push", crate::refs::shorten(&full));
                 };
-                Ok(PushSpec::of_ref(&full, id, &full))
+                Ok(PushSpec { src_name, ..PushSpec::of_ref(&full, id, &full) })
             }
         };
     }
     let is_name = gix::validate::reference::name_partial(src.into()).is_ok();
     let found = if is_name { refs_named(src, |full| Ok(local_ref(repo, full)?.is_some()))? } else { Vec::new() };
     match &found[..] {
-        [] => Ok(PushSpec { src: Some(repo.rev_parse(src)?), src_label: src.to_owned(), ..Default::default() }),
+        [] => {
+            let id = repo.rev_parse(src)?;
+            Ok(PushSpec { src: Some(id), src_name: src.into(), src_label: src.into(), ..Default::default() })
+        }
         [full] => {
             let (id, leads_to) = local_ref(repo, full)?.with_context(|| format!("'{full}' is gone"))?;
             // (Git would push `origin/main` as `refs/remotes/origin/main`, which is hardly ever what is meant.)

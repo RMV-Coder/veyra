@@ -70,11 +70,12 @@ and what is not supported yet.
   `HEAD`, a commit id, `x~1` and others) while the remote or the repository has a branch, a tag, both or neither of that
   name. It pushes and deletes several branches and tags at once, with one name among them that doesn't exist, is given twice
   or isn't valid, and with one that is rejected, because it isn't a fast-forward, for example. It compares the success, the
-  refs of the remote and the remote-tracking refs. What is refused may change nothing, not even Veyra's journal, and doesn't
-  run the `pre-push` hook. Deliberate differences: if the remote itself refuses one of several refs, such as with a hook,
-  Veyra changes none of them (like `git push --atomic`), and Git the others. `push origin origin/main` is refused, while Git
-  makes a ref `refs/remotes/origin/main` on the remote. And where upper and lower case are the same,
-  `push origin refs/heads/MAIN` is refused if the branch is called `main`, while Git makes a second one.
+  refs of the remote and the remote-tracking refs, with `-u` the upstreams, and what the `pre-push` hook gets to read. What is
+  refused may change nothing, not even Veyra's journal, and doesn't run the hook. Deliberate differences: if the remote
+  itself refuses one of several refs, such as with a hook, Veyra changes none of them (like `git push --atomic`), and Git the
+  others. `push origin origin/main` is refused, while Git makes a ref `refs/remotes/origin/main` on the remote. And where
+  upper and lower case are the same, `push origin refs/heads/MAIN` is refused if the branch is called `main`, while Git makes
+  a second one.
 * **Paths with wildcard characters.** The suite gives Git and Veyra the same arguments for a
   directory called `[id]` next to `i`, `a` and `b` (the file, the directory, `./`, `..`, real
   wildcards such as `src/[ab]/page.tsx`, from inside the directory, and patterns that match

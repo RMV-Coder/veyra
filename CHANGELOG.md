@@ -27,6 +27,13 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 - **Fixed: on Windows, `push origin MAIN` made a second branch `MAIN` on the remote** if the branch is called `main`. The same
   goes for macOS. It is refused now, as in Git.
 - The source in a refspec can have a colon, too, as in Git: `veyra push origin ':/fix login:refs/heads/x'`.
+- **Fixed: `push -u` only set the upstream of the current branch.** `push -u origin topic` left `topic` without one if
+  another branch was checked out. Now every branch that is pushed gets one, as in Git. And a tag with the name of the current
+  branch doesn't set it any more. With `--json`, the note about the upstream was printed after the JSON document, which most
+  programs can't read then. It goes to stderr now.
+- **Fixed: the `pre-push` hook got short names,** such as `main` instead of `refs/heads/main`, for what is pushed. A hook that
+  looks for `refs/heads/main` there let everything pass. It gets the same as from Git now: the full name of the branch or tag,
+  or what the refspec says if that is something else, such as `HEAD`.
 
 ## 1.3.38
 
