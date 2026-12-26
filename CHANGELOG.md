@@ -43,6 +43,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   pushed it, for example. `origin/topic` is updated now, as in Git.
 - **Fixed: "no such remote 'origin'" if a refspec in the config isn't valid.** `fetch`, `pull`, `push` and `ls-remote` now name
   the setting, such as `remote.origin.push`, and its value.
+- **Fixed: `branch -m` lost settings of the branch.** Of several upstreams it only kept the last one, and the description and
+  what other programs had stored for the branch were gone. It keeps all of them now, as Git does.
 
 ## 1.3.38
 

@@ -232,15 +232,9 @@ impl Repo {
             self.set_head_symbolic(new_full, &msg)?;
         }
         self.delete_ref(old_full, Some(target))?;
-        // Upstream configuration moves with the branch.
-        let (old_short, new_short) = (shorten(old_full).to_owned(), shorten(new_full).to_owned());
+        // Its settings move with the branch: the upstreams, the description and what others keep there.
         let config = self.config_path(crate::config::Scope::Local)?;
-        for key in ["remote", "merge", "pushRemote", "rebase"] {
-            if let Some(v) = self.config_get(&format!("branch.{old_short}.{key}")) {
-                crate::config::set_in_file(&config, &format!("branch.{new_short}.{key}"), &v)?;
-            }
-        }
-        crate::config::remove_section_in_file(&config, "branch", Some(&old_short))?;
+        crate::config::rename_subsection_in_file(&config, "branch", shorten(old_full), shorten(new_full))?;
         Ok(())
     }
 }

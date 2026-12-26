@@ -1942,6 +1942,39 @@ fn an_invalid_refspec_in_the_config_is_named() {
     env.veyra(&["fetch", "nosuch"]).assert().failure().stderr(predicate::str::contains("no such remote 'nosuch'"));
 }
 
+/// `branch -m` keeps all settings of the branch, as Git does. It only kept four, with one value each, and lost the
+/// description, and all upstreams but one.
+#[test]
+fn a_renamed_branch_keeps_its_settings_like_git() {
+    require_git!();
+    let env = feature_from_main();
+    env.git(&["config", "branch.theirs.description", "what it is\nand why"]);
+    for (key, value) in [
+        ("merge", "refs/heads/x"),
+        ("pushRemote", "fork"),
+        ("rebase", "true"),
+        ("mergeOptions", "--no-ff"),
+        ("vscode-merge-base", "origin/main"),
+    ] {
+        env.git(&["config", "--add", &format!("branch.feature.{key}"), value]);
+    }
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "branch -m renamed"),
+        (&[], "branch -m theirs renamed"),
+        (&["config branch.renamed.remote fork"], "branch -m renamed"),
+        (&["branch other"], "branch -m other renamed"),
+    ];
+    assert_all(cases, |(before, command)| {
+        let [git, veyra] = [false, true].map(|veyra| {
+            let copy = env.copy();
+            copy.steps(before);
+            let done = tool(&copy, veyra, &command.split(' ').collect::<Vec<_>>()).output().unwrap().status.success();
+            (done, copy.git(&["config", "--local", "--list"]))
+        });
+        (git != veyra).then(|| format!("{before:?} {command}\nveyra: {}\ngit: {}", veyra.1, git.1))
+    });
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();

@@ -103,6 +103,16 @@ pub fn remove_section_in_file(path: &std::path::Path, section: &str, subsection:
     Ok(removed)
 }
 
+/// Rename `[<section> "<old>"]` to `[<section> "<new>"]`, with everything in it. Returns whether it existed.
+pub fn rename_subsection_in_file(path: &std::path::Path, section: &str, old: &str, new: &str) -> Result<bool> {
+    let mut file = load_file(path)?;
+    let renamed = file.rename_section(section, old, section, new).is_ok();
+    if renamed {
+        write_file(path, &file)?;
+    }
+    Ok(renamed)
+}
+
 /// All `key=value` pairs in a file, in file order.
 pub fn list_file(path: &std::path::Path) -> Result<Vec<(String, String)>> {
     let file = load_file(path)?;
@@ -249,5 +259,20 @@ mod tests {
         assert_eq!(all, vec![("user.name".into(), "Grace".into()), ("veyra.checkpoint.auto".into(), "true".into())]);
         assert!(unset_in_file(&path, "user.name").unwrap());
         assert!(!unset_in_file(&path, "user.name").unwrap());
+    }
+
+    #[test]
+    fn a_renamed_section_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let old = concat!(
+            "[branch \"old\"]\n\tremote = origin\n\tmerge = refs/heads/a\n\tmerge = refs/heads/b\n",
+            "\t# A note\n\tdescription = \"two words\"\n",
+            "[branch \"other\"]\n\tremote = fork\n[branch \"old\"]\n\trebase = true\n",
+        );
+        std::fs::write(&path, old).unwrap();
+        assert!(!rename_subsection_in_file(&path, "branch", "nosuch", "new").unwrap());
+        assert!(rename_subsection_in_file(&path, "branch", "old", "new").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old.replace("\"old\"", "\"new\""));
     }
 }
