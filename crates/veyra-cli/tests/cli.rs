@@ -1958,16 +1958,21 @@ fn a_renamed_branch_keeps_its_settings_like_git() {
     ] {
         env.git(&["config", "--add", &format!("branch.feature.{key}"), value]);
     }
+    // Veyra leaves the settings of a branch that it deletes in the config, for `undo`. They aren't for the renamed one.
+    const LEFT: &[&str] = &["config branch.renamed.remote fork", "config branch.renamed.merge refs/heads/y"];
     let cases: &[(&[&str], &str)] = &[
         (&[], "branch -m renamed"),
         (&[], "branch -m theirs renamed"),
-        (&["config branch.renamed.remote fork"], "branch -m renamed"),
+        (LEFT, "branch -m renamed"),
+        (LEFT, "branch -m theirs renamed"),
         (&["branch other"], "branch -m other renamed"),
     ];
     assert_all(cases, |(before, command)| {
         let [git, veyra] = [false, true].map(|veyra| {
             let copy = env.copy();
-            copy.steps(before);
+            if veyra || *before != LEFT {
+                copy.steps(before);
+            }
             let done = tool(&copy, veyra, &command.split(' ').collect::<Vec<_>>()).output().unwrap().status.success();
             (done, copy.git(&["config", "--local", "--list"]))
         });

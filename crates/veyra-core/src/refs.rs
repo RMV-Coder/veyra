@@ -234,6 +234,8 @@ impl Repo {
         self.delete_ref(old_full, Some(target))?;
         // Its settings move with the branch: the upstreams, the description and what others keep there.
         let config = self.config_path(crate::config::Scope::Local)?;
+        // (What is left of a deleted branch with the new name would get mixed with them, or even count instead.)
+        crate::config::remove_section_in_file(&config, "branch", Some(shorten(new_full)))?;
         crate::config::rename_subsection_in_file(&config, "branch", shorten(old_full), shorten(new_full))?;
         Ok(())
     }

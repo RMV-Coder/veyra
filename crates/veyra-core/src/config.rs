@@ -93,10 +93,14 @@ pub fn unset_in_file(path: &std::path::Path, key: &str) -> Result<bool> {
     Ok(removed)
 }
 
-/// Remove a whole section (e.g. `remote "origin"`). Returns whether it existed.
+/// Remove a whole section (e.g. `remote "origin"`), also if it is there several times. Returns whether it existed.
 pub fn remove_section_in_file(path: &std::path::Path, section: &str, subsection: Option<&str>) -> Result<bool> {
     let mut file = load_file(path)?;
-    let removed = file.remove_section(section, subsection.map(|s| s.as_bytes().as_bstr())).is_some();
+    let subsection = subsection.map(|s| s.as_bytes().as_bstr());
+    let mut removed = false;
+    while file.remove_section(section, subsection).is_some() {
+        removed = true;
+    }
     if removed {
         write_file(path, &file)?;
     }
@@ -272,7 +276,10 @@ mod tests {
         );
         std::fs::write(&path, old).unwrap();
         assert!(!rename_subsection_in_file(&path, "branch", "nosuch", "new").unwrap());
+        assert!(!remove_section_in_file(&path, "branch", Some("nosuch")).unwrap());
         assert!(rename_subsection_in_file(&path, "branch", "old", "new").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old.replace("\"old\"", "\"new\""));
+        assert!(remove_section_in_file(&path, "branch", Some("new")).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[branch \"other\"]\n\tremote = fork\n");
     }
 }
