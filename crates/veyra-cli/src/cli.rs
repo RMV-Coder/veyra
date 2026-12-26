@@ -1403,6 +1403,9 @@ pub struct ConfigArgs {
     pub list: bool,
 }
 
+/// What `--force-with-lease` without a value stands for. Nothing on a command line can be this.
+pub const EVERY_REF: &str = "\0";
+
 #[derive(Args, Debug, Default)]
 pub struct PushArgs {
     /// Remote name (default: the branch's push remote, then `origin`).
@@ -1413,9 +1416,20 @@ pub struct PushArgs {
     /// Allow non-fast-forward updates (prefer --force-with-lease), and move tags.
     #[arg(short, long)]
     pub force: bool,
-    /// Overwrite or delete only if the remote still has what we last fetched.
-    #[arg(long)]
-    pub force_with_lease: bool,
+    /// Overwrite or delete only if the remote still has what we last fetched. With a value, this is only for that ref, and
+    /// `<ref>:<commit>` says what it has to be there (`<ref>:` that it isn't there yet). Can be given several times.
+    #[arg(
+        long,
+        value_name = "REF[:COMMIT]",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = EVERY_REF,
+        overrides_with = "no_force_with_lease"
+    )]
+    pub force_with_lease: Vec<String>,
+    /// Forget every `--force-with-lease` that comes before this.
+    #[arg(long, overrides_with = "force_with_lease")]
+    pub no_force_with_lease: bool,
     /// Remember the remote branch as upstream (`branch.<name>.remote/merge`), for every branch that is pushed.
     #[arg(short = 'u', long)]
     pub set_upstream: bool,

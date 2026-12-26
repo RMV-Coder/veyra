@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use veyra_core::Repo;
 use veyra_core::merge::MergeOutcome;
-use veyra_core::push::{PushOptions, PushOutcome, PushSpec, RefResult, RefStatus};
+use veyra_core::push::{Expected, Lease, PushOptions, PushOutcome, PushSpec, RefResult, RefStatus};
 
 use super::journal;
 use super::repo::quoted;
@@ -319,8 +319,18 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     let repo = ctx.repo()?;
     let current = repo.head_state()?.branch_short().map(str::to_owned);
     let (remote_name, specs) = what_to_push(&repo, current.as_deref(), &args)?;
-    let options = PushOptions { force_with_lease: args.force_with_lease };
+    let lease = |value: &String| match value.as_str() {
+        crate::cli::EVERY_REF => Ok(Lease { name: None, expected: Expected::LastFetched }),
+        value => Lease::parse(&repo, value),
+    };
+    let options = PushOptions { leases: args.force_with_lease.iter().map(lease).collect::<Result<_>>()? };
     let plan = repo.plan_push(&remote_name, &specs, &options)?;
+    for lease in &options.leases {
+        if let Some(name) = lease.name.as_ref().filter(|_| !plan.outcome().results.iter().any(|r| lease.covers(&r.dst)))
+        {
+            ui::warn(&format!("--force-with-lease={name} protects nothing, because this doesn't push to '{name}'"));
+        }
+    }
     let outcome = if args.dry_run {
         // This changes nothing, so it leaves no journal entry (one would claim refs were updated).
         plan.outcome().clone()

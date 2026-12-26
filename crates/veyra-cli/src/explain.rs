@@ -189,11 +189,13 @@ const KB: &[Entry] = &[
     },
     Entry {
         pattern: &[&["push"], &["--force-with-lease"]],
-        steps: &["Force-pushes only if the remote branch still points where you last saw it."],
+        steps: &[
+            "Force-pushes only if the remote branch still points where you last saw it, or with `=<ref>:<commit>`, to that commit.",
+        ],
         risk: Risk::Caution,
-        risk_note: "Safer than --force, but a recent fetch can make the lease stale.",
+        risk_note: "Safer than --force. But after a fetch, also one in the background, it lets go what you haven't looked at; `=<ref>:<commit>` doesn't.",
         recovery: "As with --force.",
-        veyra: "`veyra push --force-with-lease` — refuses if the remote moved since your last fetch.",
+        veyra: "`veyra push --force-with-lease[=<ref>[:<commit>]]` refuses if the remote has something else. With --force as well, too.",
     },
     Entry {
         pattern: &[&["push"], &["--delete", "-d"]],
@@ -399,12 +401,12 @@ const KB: &[Entry] = &[
     },
 ];
 
-/// The option that `word` of a command is. In a refspec, `+` is like `--force`, and a colon in front is like `--delete`.
+/// The option that `word` of a command is, without a value. In a refspec, `+` is like `--force`, and a colon in front is like `--delete`.
 fn option<'w>(command: &str, word: &'w str) -> &'w str {
     match word.chars().next() {
         Some('+') if command == "push" => "--force",
         Some(':') if command == "push" => "--delete",
-        _ => word,
+        _ => word.split_once('=').map_or(word, |(option, _)| option),
     }
 }
 
@@ -476,6 +478,7 @@ mod tests {
             ("push -d origin x", "--delete"),
             ("push --force-with-lease --delete origin x", "--delete"),
             ("push origin main :x", "--delete"),
+            ("push --force-with-lease=x origin x", "--force-with-lease"),
             ("push origin +main", "--force"),
             ("push origin main:x", "push"),
         ] {

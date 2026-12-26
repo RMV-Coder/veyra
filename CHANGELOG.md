@@ -34,6 +34,11 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 - **Fixed: the `pre-push` hook got short names,** such as `main` instead of `refs/heads/main`, for what is pushed. A hook that
   looks for `refs/heads/main` there let everything pass. It gets the same as from Git now: the full name of the branch or tag,
   or what the refspec says if that is something else, such as `HEAD`.
+- `push --force-with-lease=<ref>` and `--force-with-lease=<ref>:<commit>`, as in Git. With a value, the lease is only for that
+  branch or tag, and everything else is pushed as without it. The second form says which commit the remote must have there,
+  so it doesn't depend on when something was fetched last. With nothing after the colon, the ref must not exist there yet.
+  The option can be given several times, and `--no-force-with-lease` takes back those before it. If a lease is for something
+  that isn't pushed at all, Veyra warns. As before, a lease also counts together with `--force`.
 
 ## 1.3.38
 

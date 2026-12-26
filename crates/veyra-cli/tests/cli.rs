@@ -1760,6 +1760,140 @@ fn pre_push_hook_gets_the_same_names_as_in_git() {
     });
 }
 
+/// `--force-with-lease=<ref>[:<expected>]` is only for that ref, and can say what is expected.
+#[test]
+fn push_with_a_lease_for_one_ref_like_git() {
+    require_git!();
+    let env = feature_from_main();
+    env.steps(&["tag -a -m tag annotated feature"]);
+    // `x` was pushed. Then somebody else moved it.
+    const X: &[&str] = &["push -q origin feature:x"];
+    const MOVED: &[&str] = &[X[0], "-C ../origin update-ref refs/heads/x main"];
+    const UNKNOWN: &[&str] = &[X[0], "update-ref -d refs/remotes/origin/x"];
+    const X_AND_Y: &[&str] = &["push -q origin feature:x feature:y"];
+    const BEHIND: &[&str] = &["push -q origin main:x"];
+    const TAG: &[&str] = &["tag v1 main", "push -q origin v1", "tag -f v1 feature"];
+    const NONE: &[&str] = &[];
+    let ids = ["main", "theirs", "feature"].map(|branch| (branch, env.git(&["rev-parse", branch]).trim().to_owned()));
+    // `<main>` is the id of the commit, and `<main:7>` a short one.
+    let with_ids = |command: &str| {
+        ids.iter().fold(command.to_owned(), |command, (branch, id)| {
+            command.replace(&format!("<{branch}>"), id).replace(&format!("<{branch}:7>"), &id[..7])
+        })
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (X, "push --force-with-lease=x origin theirs:x"),
+        (MOVED, "push --force-with-lease=x origin theirs:x"),
+        (UNKNOWN, "push --force-with-lease=x origin theirs:x"),
+        (NONE, "push --force-with-lease=x origin theirs:x"),
+        // What is expected can be said, and then the last fetch doesn't matter.
+        (X, "push --force-with-lease=x:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=x:<main> origin theirs:x"),
+        (MOVED, "push --force-with-lease=x:<main> origin theirs:x"),
+        (MOVED, "push --force-with-lease=x:<feature> origin theirs:x"),
+        (UNKNOWN, "push --force-with-lease=x:<feature> origin theirs:x"),
+        (BEHIND, "push --force-with-lease=x:<main> origin feature:x"),
+        (BEHIND, "push --force-with-lease=x:<theirs> origin feature:x"),
+        (X, "push --force-with-lease=x:<main> origin feature:x"),
+        (X, "push --force-with-lease=x:<feature:7> origin theirs:x"),
+        (X, "push --force-with-lease=x:origin/x origin theirs:x"),
+        (X, "push --force-with-lease=x:HEAD origin theirs:x"),
+        (X, "push --force-with-lease=x:HEAD~1 origin theirs:x"),
+        (X, "push --force-with-lease=x:1111111111111111111111111111111111111111 origin theirs:x"),
+        (X, "push --force-with-lease=x:annotated origin theirs:x"),
+        (X, "push --force-with-lease=x:annotated^{} origin theirs:x"),
+        // It must not be there yet.
+        (NONE, "push --force-with-lease=x: origin feature:x"),
+        (X, "push --force-with-lease=x: origin theirs:x"),
+        (NONE, "push --force-with-lease=x:0000000000000000000000000000000000000000 origin feature:x"),
+        (X, "push --force-with-lease=x:0000000000000000000000000000000000000000 origin theirs:x"),
+        (NONE, "push --force-with-lease=x:<main> origin feature:x"),
+        // Which ref it is for. All others are pushed as without it.
+        (X, "push --force-with-lease=heads/x:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=refs/heads/x:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=x:<feature> origin theirs:x theirs:main"),
+        (X_AND_Y, "push --force-with-lease=x:<feature> origin theirs:x theirs:y"),
+        (X, "push --force-with-lease=main origin theirs:x"),
+        (BEHIND, "push --force-with-lease=main origin feature:x"),
+        (X, "push --force-with-lease=origin/x:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=theirs:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=X:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=* origin theirs:x"),
+        (X, "push --force-with-lease= origin theirs:x"),
+        (X, "push --force-with-lease=: origin theirs:x"),
+        (
+            &["push -q origin feature:refs/heads/x main:refs/tags/x"],
+            "push --force-with-lease=x:<feature> origin theirs:refs/heads/x theirs:refs/tags/x",
+        ),
+        // Without `=`, this is the remote.
+        (NONE, "push --force-with-lease origin feature"),
+        // Several of them.
+        (X_AND_Y, "push --force-with-lease=x:<feature> --force-with-lease=y:<main> origin theirs:x theirs:y"),
+        (X_AND_Y, "push --force-with-lease=x:<main> --force-with-lease origin theirs:x theirs:y"),
+        (X_AND_Y, "push --force-with-lease --force-with-lease=x:<main> origin theirs:x theirs:y"),
+        (X, "push --force-with-lease=x:<feature> --force-with-lease=x:<main> origin theirs:x"),
+        (X, "push --force-with-lease=x:<main> --force-with-lease=x:<feature> origin theirs:x"),
+        (X, "push --force-with-lease=x:<feature> --no-force-with-lease origin theirs:x"),
+        (X, "push --force-with-lease --no-force-with-lease origin theirs:x"),
+        (X, "push --force-with-lease=x:<main> --no-force-with-lease --force-with-lease=x:<feature> origin theirs:x"),
+        (NONE, "push --no-force-with-lease origin feature"),
+        // Deletions.
+        (X, "push --force-with-lease=x:<feature> --delete origin x"),
+        (X, "push --force-with-lease=x:<main> --delete origin x"),
+        (X, "push --force-with-lease=x: origin :x"),
+        (NONE, "push --force-with-lease=x: --delete origin refs/heads/x"),
+        (NONE, "push --force-with-lease=x:<main> --delete origin refs/heads/x"),
+        (NONE, "push --force-with-lease --delete origin refs/heads/x"),
+        (&["update-ref refs/remotes/origin/x main"], "push --force-with-lease --delete origin refs/heads/x"),
+        // Tags.
+        (TAG, "push --force-with-lease=v1:<main> origin v1"),
+        (TAG, "push --force-with-lease=v1:<theirs> origin v1"),
+        (TAG, "push --force-with-lease=v1 origin v1"),
+        (TAG, "push --force-with-lease=v1: origin v1"),
+        (TAG, "push --force-with-lease=tags/v1:<main> --tags"),
+        (&["tag v1"], "push --force-with-lease=v1: origin v1"),
+        // With other options.
+        (X, "push -u --force-with-lease=x:<feature> origin theirs:x"),
+        (X, "push --dry-run --force-with-lease=x:<main> origin theirs:x"),
+        (
+            &["config push.default current", "push -q origin feature", "reset -q --hard theirs"],
+            "push --force-with-lease=feature:<feature>",
+        ),
+        (X_AND_Y, "push --force --force-with-lease=x:<feature> origin theirs:x theirs:y"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], &with_ids(command)));
+
+    // If it isn't clear what is expected, nothing is pushed, also not what the lease isn't for.
+    for command in ["=x:nosuch", "=x:main..feature", "=x:HEAD:more", "=nosuch:nosuch"] {
+        let command = format!("push --force-with-lease{command} origin theirs");
+        assert_eq!(push_isnt_refused_like_git(&env, &(X, &[], &command, &["--force-with-lease="])), None);
+    }
+
+    let veyra = |before: &[&str], command: &str| push_in_copy(&env, true, before, &[], &with_ids(command));
+    for (before, command, says) in [
+        (X, "push --force-with-lease=x:<main> origin theirs:x", "it is <feature:7> on the remote, not <main:7>"),
+        (X, "push --force-with-lease=x: origin theirs:x", "it exists on the remote already (<feature:7>)"),
+        (NONE, "push --force-with-lease=x:<main> origin theirs:x", "it doesn't exist on the remote"),
+        (MOVED, "push --force-with-lease=x origin theirs:x", "the remote changed since your last fetch"),
+        // Git doesn't say that a lease is for nothing.
+        (X, "push --force-with-lease=nosuch origin feature", "--force-with-lease=nosuch protects nothing"),
+    ] {
+        let said = veyra(before, command).said;
+        assert!(said.contains(&with_ids(says)), "{command}: {said}");
+    }
+    // On purpose: with `--force` or `+` as well, Git forgets about the lease.
+    let theirs = format!("origin heads/x {}", ids[1].1);
+    for command in [
+        "push --force --force-with-lease=x:<main> origin theirs:x",
+        "push --force-with-lease=x:<main> origin +theirs:x",
+    ] {
+        let git = push_in_copy(&env, false, X, &[], &with_ids(command));
+        assert!(git.ok && git.published.contains(&theirs), "{command}: {}\n{}", git.said, git.published);
+        let veyra = veyra(X, command);
+        assert!(!veyra.ok && !veyra.published.contains(&theirs), "{command}: {}\n{}", veyra.said, veyra.published);
+    }
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();

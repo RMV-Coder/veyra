@@ -64,8 +64,10 @@ and what is not supported yet.
   branches at once (`push.default=matching`, and `*`, `:` or `^…` in `remote.<name>.push`) is refused.
 * **Leases and published tags.** The suite moves or deletes a branch on the remote after it was fetched, and moves a tag
   here after it was published, and compares the success, the refs of the remotes and the remote-tracking refs after `push`
-  with `--force-with-lease`, `--force`, `+`, `--delete` and `--tags`, and without. One deliberate difference: together with
-  `--force` or `+`, the lease still counts, while Git forgets about it.
+  with `--force-with-lease`, `--force`, `+`, `--delete` and `--tags`, and without. It does the same with leases for one ref
+  (`--force-with-lease=<ref>[:<expected>]`), one or several, by short and full names, with commits, tags, other expressions and
+  nothing as what is expected, and with `--no-force-with-lease`. Deliberate differences: together with `--force` or `+`, the
+  lease still counts, while Git forgets about it. And Veyra warns if a lease is for something that isn't pushed.
 * **Names in a push.** The suite pushes and deletes with short and full names (`x`, `heads/x`, `tags/x`, `refs/heads/x`,
   `HEAD`, a commit id, `x~1` and others) while the remote or the repository has a branch, a tag, both or neither of that
   name. It pushes and deletes several branches and tags at once, with one name among them that doesn't exist, is given twice

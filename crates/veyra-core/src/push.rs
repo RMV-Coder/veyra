@@ -6,7 +6,7 @@
 //! 1. Handshake for `git-receive-pack` (protocol v0/v1 — v2 has no push). The server advertises
 //!    its refs and capabilities. Authentication goes through the configured credential helpers.
 //! 2. Plan: for every refspec, compare the remote's value with ours. Non-fast-forward updates, and tags
-//!    that move, are rejected unless forced; `--force-with-lease` checks the remote still has what we last fetched.
+//!    that move, are rejected unless forced; `--force-with-lease` checks that the remote has what we expect.
 //!    If one of the names is wrong, nothing is pushed at all.
 //! 3. Send `<old> <new> <ref>` command pkt-lines, a flush, then a packfile with every object the
 //!    remote is missing.
@@ -63,8 +63,68 @@ impl PushSpec {
 /// How to push.
 #[derive(Debug, Clone, Default)]
 pub struct PushOptions {
-    /// Only change, delete or create a remote ref if it still is what our remote-tracking ref says.
-    pub force_with_lease: bool,
+    pub leases: Vec<Lease>,
+}
+
+/// `--force-with-lease`: a remote ref is only changed, deleted or created if it is what we expect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    /// The remote ref, by its full or its short name. `None` is every ref that no other lease names.
+    pub name: Option<String>,
+    pub expected: Expected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expected {
+    /// What our remote-tracking ref says.
+    LastFetched,
+    /// This object. For `None`, the ref doesn't exist yet.
+    Object(Option<ObjectId>),
+}
+
+impl Lease {
+    /// Read `<ref>` or `<ref>:<expected>`. Nothing after the colon means that the ref doesn't exist yet.
+    pub fn parse(repo: &Repo, value: &str) -> Result<Lease> {
+        let (name, expected) = match value.split_once(':') {
+            None => (value, Expected::LastFetched),
+            Some((name, "")) => (name, Expected::Object(None)),
+            Some((name, rev)) => {
+                // (The object of a full id doesn't have to be here.)
+                let id = ObjectId::from_hex(rev.as_bytes())
+                    .or_else(|_| repo.rev_parse(rev))
+                    .map_err(|err| anyhow!("--force-with-lease={value}: {err:#}"))?;
+                (name, Expected::Object((!id.is_null()).then_some(id)))
+            }
+        };
+        Ok(Lease { name: Some(name.to_owned()), expected })
+    }
+
+    /// Whether this is for the remote ref with the full name `dst`.
+    pub fn covers(&self, dst: &str) -> bool {
+        self.name
+            .as_deref()
+            .is_none_or(|name| refs_named(name, |full| Ok(full == dst)).is_ok_and(|refs| !refs.is_empty()))
+    }
+
+    /// Why a push has to leave a remote ref alone that is `old` there and `fetched` in our remote-tracking ref.
+    fn is_broken(&self, old: Option<ObjectId>, fetched: Option<ObjectId>) -> Option<String> {
+        let short = crate::short;
+        let why = match (self.expected, old) {
+            (Expected::LastFetched, _) if fetched == old => return None,
+            (Expected::LastFetched, _) if fetched.is_none() => {
+                "there is no remote-tracking branch to compare it with".to_owned()
+            }
+            (Expected::LastFetched, None) => "it was deleted on the remote since your last fetch".to_owned(),
+            (Expected::LastFetched, Some(_)) => "the remote changed since your last fetch".to_owned(),
+            (Expected::Object(expected), _) if expected == old => return None,
+            (Expected::Object(None), Some(old)) => format!("it exists on the remote already ({})", short(&old)),
+            (Expected::Object(_), None) => "it doesn't exist on the remote".to_owned(),
+            (Expected::Object(Some(expected)), Some(old)) => {
+                format!("it is {} on the remote, not {}", short(&old), short(&expected))
+            }
+        };
+        Some(format!("stale info: {why}"))
+    }
 }
 
 /// What happened to one ref.
@@ -447,6 +507,9 @@ impl Repo {
         for (spec, dst) in destinations(specs, &remote_refs, remote_name)? {
             let old = remote_refs.get(&dst).copied();
             let fetched = tracking_ref(remote_name, &dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
+            // The first one that names the ref, or else one for all.
+            let lease = options.leases.iter().filter(|l| l.covers(&dst)).min_by_key(|l| l.name.is_none());
+            let broken = lease.and_then(|lease| lease.is_broken(old, fetched));
             let mut result = RefResult {
                 dst,
                 src_ref: spec.src_ref.clone(),
@@ -457,30 +520,23 @@ impl Repo {
                 force: spec.force,
                 status: RefStatus::UpToDate,
             };
-            match (old, spec.src) {
-                _ if old == spec.src => {}
-                // With a lease, nothing happens to a ref that isn't as it was at the last fetch.
-                _ if options.force_with_lease && fetched != old => {
-                    let why = match (fetched, old) {
-                        (None, _) => "there is no remote-tracking branch to compare it with",
-                        (_, None) => "it was deleted on the remote since your last fetch",
-                        _ => "the remote changed since your last fetch",
-                    };
-                    result.status = RefStatus::RejectedLocally(format!("stale info: {why}"));
-                }
-                (_, None) => {
+            match (old, spec.src, broken) {
+                (Some(old), Some(new), _) if old == new => {}
+                (_, _, Some(why)) => result.status = RefStatus::RejectedLocally(why),
+                (None, None, _) => {}
+                (_, None, _) => {
                     if !has_cap("delete-refs") {
                         result.status = RefStatus::RejectedLocally("the remote does not allow deleting refs".into());
                     } else {
                         result.status = RefStatus::Deleted;
                     }
                 }
-                (None, Some(_)) => result.status = RefStatus::Created,
-                (Some(o), Some(n)) => {
+                (None, Some(_), _) => result.status = RefStatus::Created,
+                (Some(o), Some(n), _) => {
                     // Whoever has a tag keeps it, so one that moves is never a fast-forward.
                     let is_tag = result.dst.starts_with("refs/tags/");
                     let fast_forward = !is_tag && self.git.has_object(o) && self.is_ancestor(o, n).unwrap_or(false);
-                    if fast_forward || spec.force || options.force_with_lease {
+                    if fast_forward || spec.force || lease.is_some() {
                         result.status = RefStatus::Updated { forced: !fast_forward };
                     } else if is_tag {
                         result.status = RefStatus::RejectedLocally(
@@ -981,6 +1037,42 @@ mod tests {
             let err = dsts(THERE, &["refs/heads/x:other", spec]).unwrap_err();
             assert!(err.contains(says), "{spec}: {err}");
         }
+    }
+
+    #[test]
+    fn a_lease_is_for_a_ref_and_expects_something() {
+        let fx = Fixture::new();
+        let head = fx.repo.rev_parse("HEAD").unwrap();
+        let far = "1".repeat(40);
+        let object = |id: &str| Expected::Object(Some(ObjectId::from_hex(id.as_bytes()).unwrap()));
+        for (value, name, expected) in [
+            ("main", "main", Expected::LastFetched),
+            ("refs/heads/a/b", "refs/heads/a/b", Expected::LastFetched),
+            ("main:", "main", Expected::Object(None)),
+            (&format!("main:{}", "0".repeat(40)), "main", Expected::Object(None)),
+            ("x:HEAD", "x", Expected::Object(Some(head))),
+            (&format!("x:{}", &head.to_string()[..8]), "x", Expected::Object(Some(head))),
+            // It doesn't have to be here.
+            (&format!("x:{far}"), "x", object(&far)),
+        ] {
+            let lease = Lease { name: Some(name.to_owned()), expected };
+            assert_eq!(Lease::parse(&fx.repo, value).unwrap(), lease, "{value}");
+        }
+        for value in ["x:nosuch", "x:HEAD~5", "x:HEAD:more", "nosuch:nosuch"] {
+            let err = Lease::parse(&fx.repo, value).unwrap_err().to_string();
+            assert!(err.starts_with(&format!("--force-with-lease={value}: ")), "{err}");
+        }
+
+        let covers = |name: &str, dst: &str| Lease::parse(&fx.repo, name).unwrap().covers(dst);
+        for name in ["x", "heads/x", "refs/heads/x"] {
+            assert!(covers(name, "refs/heads/x"), "{name}");
+        }
+        assert!(covers("x", "refs/tags/x") && covers("foo/x", "refs/foo/x"));
+        for name in ["X", "tags/x", "origin/x", "y", "", "*", "refs/heads/*"] {
+            assert!(!covers(name, "refs/heads/x"), "{name}");
+        }
+        assert!(!covers("x", "refs/heads/foo/x"));
+        assert!(Lease { name: None, expected: Expected::LastFetched }.covers("refs/heads/x"));
     }
 
     #[test]
