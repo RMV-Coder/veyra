@@ -106,9 +106,11 @@ impl Repo {
         remove_if_exists(&self.git_dir().join("AUTO_MERGE"))
     }
 
-    /// Forget a merge, cherry-pick or revert that stopped, if there is one (not the worktree).
+    /// Forget a merge, cherry-pick or revert that stopped, if there is one, and any message that waits for the next
+    /// commit (not the worktree). A rebase goes on, and so does the rest of a sequence of commits.
     pub fn clear_stopped_state(&self) -> Result<()> {
         self.clear_merge_state()?;
+        remove_if_exists(&self.git_dir().join("SQUASH_MSG"))?;
         self.clear_pick_state()
     }
 

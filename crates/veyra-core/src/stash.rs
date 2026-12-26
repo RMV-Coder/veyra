@@ -350,6 +350,9 @@ impl Repo {
 
     /// Save local changes to a new stash entry and reset them away. Returns the stash commit,
     /// or `None` if there was nothing to save.
+    ///
+    /// That ends a merge, cherry-pick or revert: the next commit would conclude it, without its changes. What the
+    /// merge had put aside gets an entry of its own.
     pub fn stash_push(
         &self,
         message: Option<&str>,
@@ -413,6 +416,8 @@ impl Repo {
         let marks = self.index_marks()?.carried_in_move(&index, &target_index);
         let marks = marks.without_intents(|p| has_untracked && untracked.contains_key(p));
         self.write_index_with_marks(&target_index, &stats, &marks, &Default::default())?;
+        self.clear_stopped_state()?;
+        self.end_merge_autostash(false)?;
         Ok(Some(w))
     }
 
@@ -646,6 +651,34 @@ pub(crate) mod tests {
             rest: format!("Ada <ada@x> 1792483200 +0800\t{c}").into(),
         };
         StashLog { lines: entries.chars().map(line).collect() }
+    }
+
+    /// Otherwise the next commit would conclude the merge, without its changes.
+    #[test]
+    fn a_stash_ends_a_merge() {
+        let fx = Fixture::new();
+        let head = fx.repo.head_commit_id().unwrap().unwrap();
+        let merge = |changes: &[&str]| {
+            for file in ["MERGE_HEAD", "MERGE_MSG", "SQUASH_MSG"] {
+                std::fs::write(fx.repo.git_dir().join(file), format!("{head}\n")).unwrap();
+            }
+            changes.iter().for_each(|file| fx.write(file, "merged\n"));
+            fx.repo.add(&Pathspec::all(), false).unwrap();
+            assert_eq!(fx.repo.merge_head().unwrap(), Some(head));
+        };
+        let notes = || fx.repo.progress().unwrap().into_keys().collect::<Vec<_>>();
+        merge(&["a", "new"]);
+        fx.stash("all");
+        assert_eq!((fx.read("a").as_str(), notes()), ("base\n", vec![]));
+        // What stays in the index is no merge either.
+        merge(&["a"]);
+        fx.repo.stash_push(None, false, true).unwrap().unwrap();
+        assert_eq!((fx.read("a").as_str(), notes()), ("merged\n", vec![]));
+        fx.repo.reset(head, crate::checkout::ResetMode::Hard).unwrap();
+        // There is nothing to put away, so it goes on.
+        merge(&[]);
+        assert_eq!(fx.repo.stash_push(None, false, false).unwrap(), None);
+        assert_eq!(notes(), ["MERGE_HEAD", "MERGE_MSG", "SQUASH_MSG"]);
     }
 
     #[test]

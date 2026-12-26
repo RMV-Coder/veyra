@@ -190,10 +190,13 @@ fn report_bisect(repo: &Repo, step: &BisectStep) -> Result<bool> {
 
 fn bisect_mark(ctx: &Ctx, repo: &Repo, mark: &str, rev: Option<&str>) -> Result<BisectStep> {
     let commit = repo.rev_parse_commit(rev.unwrap_or("HEAD"))?;
-    journal(ctx, repo, "bisect", true, || {
+    let concluding = repo.concluded_by_commit();
+    let step = journal(ctx, repo, "bisect", true, || {
         let step = repo.bisect_mark(mark, commit)?;
         Ok((step, format!("bisect {mark} {}", veyra_core::short(&commit))))
-    })
+    })?;
+    super::report_ended(repo, concluding, "but its changes are still staged");
+    Ok(step)
 }
 
 pub fn bisect(ctx: &Ctx, command: BisectCommand) -> Result<()> {
@@ -260,10 +263,12 @@ pub fn bisect(ctx: &Ctx, command: BisectCommand) -> Result<()> {
             }
         }
         BisectCommand::Reset => {
+            let concluding = repo.concluded_by_commit();
             let back = journal(ctx, &repo, "bisect", true, || {
                 let b = repo.bisect_reset()?;
                 Ok((b.clone(), format!("bisect reset to {b}")))
             })?;
+            super::report_ended(&repo, concluding, "but its changes are still staged");
             anstream::println!("Bisection ended; back on {back}.");
         }
     }

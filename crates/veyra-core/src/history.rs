@@ -8,7 +8,7 @@ use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
 use crate::Repo;
-use crate::checkout::SwitchTarget;
+use crate::checkout::{OnStopped, SwitchTarget};
 use crate::log::{LogQuery, Revisions};
 
 /// How `describe` names a commit.
@@ -378,19 +378,24 @@ impl Repo {
             }
         }
         let commit = best.1;
-        self.switch(SwitchTarget::Detach(commit), false)?;
+        self.bisect_checkout(SwitchTarget::Detach(commit))?;
         let steps = (usize::BITS - n.leading_zeros()).saturating_sub(1);
         Ok(BisectStep::Test { commit, remaining: n, steps })
+    }
+
+    /// Go to another commit for a bisection. Like in Git, that is a `checkout`, so it ends a merge.
+    fn bisect_checkout(&self, target: SwitchTarget) -> Result<()> {
+        self.switch_with(target, false, OnStopped::End)
     }
 
     /// End the bisection and return to where it started.
     pub fn bisect_reset(&self) -> Result<String> {
         let state = self.bisect_state()?.context("no bisection in progress")?;
-        if state.original.starts_with("refs/") {
-            self.switch(SwitchTarget::Branch(state.original.clone()), false)?;
+        self.bisect_checkout(if state.original.starts_with("refs/") {
+            SwitchTarget::Branch(state.original.clone())
         } else {
-            self.switch(SwitchTarget::Detach(ObjectId::from_hex(state.original.as_bytes())?), false)?;
-        }
+            SwitchTarget::Detach(ObjectId::from_hex(state.original.as_bytes())?)
+        })?;
         for (name, _) in self.all_refs()? {
             if name.starts_with("refs/bisect/") {
                 self.delete_ref(&name, None)?;

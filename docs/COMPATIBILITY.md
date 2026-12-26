@@ -144,9 +144,16 @@ and what is not supported yet.
   the files, `git status` and the state of the merge with Git's; then the same after `undo` and `redo`. It also
   compares which files `status` lists as staged, unstaged and unmerged, and the output of `diff --staged` and
   `describe --dirty`. Deliberate differences: `restore .`, `checkout -- .` and `discard .` restore the files that aren't
-  in conflict, while Git refuses; `switch -c` and `checkout -b` go on with the merge on the new branch, while Git
-  refuses the first and forgets the merge with the second; `switch --force` works during a merge; and `reset --soft`
+  in conflict, while Git refuses; `switch -c` and `checkout -b` go on with the merge on a new branch at the same commit, while
+  Git refuses the first and forgets the merge with the second; `switch --force` works during a merge; and `reset --soft`
   is allowed.
+* **What is in progress.** The suite lets Git begin a merge (not committed yet, with resolved conflicts, with `--autostash`), a
+  squash merge, a cherry-pick of one or several commits, with and without `-n`, a revert, a rebase with both backends, an
+  `am` session and a bisection. Then it gives Git and Veyra the same `stash`, `switch` or `checkout`, and a commit after it,
+  and compares the commit with its parents, the index, the files, the stash list, the branches and what is still in progress;
+  then the same after `undo` and `redo`. Deliberate differences: a new branch at the same commit (see above), also when only
+  the rest of a sequence is left; and `switch` or `checkout` of the branch that is checked out already does nothing, while Git's
+  `switch` refuses and its `checkout` ends the merge.
 * **Stashes.** The suite lets Git stop a merge or rebase with `--autostash`, ends it in every way (`--abort`,
   `--continue`, `--skip`, `commit`, `reset`, `switch --force`), and compares the files, `git status`, the stash list and
   what is said about the changes with Git's: with edits that fit, that conflict, that were staged, and new and deleted

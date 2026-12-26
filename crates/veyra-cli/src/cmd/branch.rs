@@ -3,9 +3,10 @@
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::Repo;
-use veyra_core::checkout::{ResetMode, SwitchTarget};
+use veyra_core::checkout::{OnStopped, ResetMode, SwitchTarget};
 use veyra_core::magic::is_magic;
 use veyra_core::merge::MergeOutcome;
+use veyra_core::progress::Stopped;
 use veyra_core::refs::{branch_full_name, tag_full_name};
 use veyra_core::worktree::{Pathspec, has_wildcards};
 
@@ -232,10 +233,23 @@ fn resolve_switch_target(repo: &Repo, name: &str) -> Result<SwitchTarget> {
 }
 
 pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach: bool, force: bool) -> Result<()> {
+    go_to(ctx, branch, create, detach, force, OnStopped::Refuse)
+}
+
+/// `switch` and `checkout`. They only differ in what becomes of a merge or the like that is in progress.
+fn go_to(
+    ctx: &Ctx,
+    branch: Option<String>,
+    create: Option<String>,
+    detach: bool,
+    force: bool,
+    stopped: OnStopped,
+) -> Result<()> {
     let repo = ctx.repo()?;
     if force {
         ctx.confirm_destructive("switch --force")?;
     }
+    let concluding = repo.concluded_by_commit();
     if let Some(new) = create {
         let full = branch_full_name(&new)?;
         if repo.ref_target(&full)?.is_some() {
@@ -246,6 +260,13 @@ pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach:
             None => repo.head_commit_id()?,
         };
         let previous = repo.head_commit_id()?;
+        // On a new branch at the same commit, a merge goes on. During a rebase, only `checkout` makes one.
+        let stopped = match stopped {
+            OnStopped::Refuse if repo.stopped().is_some_and(Stopped::is_rebase) => stopped,
+            _ if start == previous => OnStopped::GoOn,
+            _ => stopped,
+        };
+        refuse_first(&repo, force, stopped)?;
         journal(ctx, &repo, "switch", true, || {
             if let Some(start) = start {
                 repo.set_ref(
@@ -255,7 +276,7 @@ pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach:
                     &format!("branch: Created from {}", branch.as_deref().unwrap_or("HEAD")),
                 )?;
             }
-            if let Err(err) = repo.switch(SwitchTarget::Branch(full.clone()), force) {
+            if let Err(err) = repo.switch_with(SwitchTarget::Branch(full.clone()), force, stopped) {
                 if start.is_some() && !repo.has_written_files() {
                     repo.delete_ref(&full, start)?; // Nothing is changed by a command that refuses.
                 }
@@ -264,25 +285,27 @@ pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach:
             Ok(((), format!("create and switch to {new}")))
         })?;
         anstream::println!("Switched to a new branch '{}'", ui::green(&new));
+        super::report_ended(&repo, concluding.filter(|_| !force), "but its changes are still staged");
         post_checkout(&repo, previous);
         return Ok(());
     }
     let name = branch.context("which branch? usage: veyra switch <branch> | -c <new> | --detach <commit>")?;
     let name = if name == "-" { previous_branch(&repo)? } else { name };
-    let target =
-        if detach { SwitchTarget::Detach(repo.rev_parse_commit(&name)?) } else { resolve_switch_target(&repo, &name)? };
-    if let SwitchTarget::Branch(full) = &target
-        && repo.head_state()?
-            == (veyra_core::HeadState::Branch { name: full.as_str().into(), target: repo.ref_target(full)? })
-    {
+    let head = repo.head_state()?;
+    if !detach && head.commit().is_some() && head.branch_short() == Some(name.as_str()) {
         anstream::println!("Already on '{name}'");
         return Ok(());
     }
+    refuse_first(&repo, force, stopped)?;
+    let target =
+        if detach { SwitchTarget::Detach(repo.rev_parse_commit(&name)?) } else { resolve_switch_target(&repo, &name)? };
     let previous = repo.head_commit_id()?;
     journal(ctx, &repo, "switch", true, || {
-        repo.switch(target.clone(), force)?;
+        repo.switch_with(target.clone(), force, stopped)?;
         Ok(((), format!("switch to {name}")))
     })?;
+    // (`--force` is meant to do that.)
+    super::report_ended(&repo, concluding.filter(|_| !force), "but its changes are still staged");
     post_checkout(&repo, previous);
     if detach {
         anstream::println!("HEAD is now at {} (detached)", name);
@@ -290,6 +313,15 @@ pub fn switch(ctx: &Ctx, branch: Option<String>, create: Option<String>, detach:
         anstream::println!("Switched to branch '{}'", ui::green(&name));
     }
     Ok(())
+}
+
+/// Refuse because of what is in progress before a branch is made. (The switch itself refuses, too.)
+fn refuse_first(repo: &Repo, force: bool, stopped: OnStopped) -> Result<()> {
+    match stopped {
+        OnStopped::Refuse if !force => repo.refuse_while_stopped("switch branch"),
+        OnStopped::End if !force => repo.refuse_conflicts("move to another commit"),
+        _ => Ok(()),
+    }
 }
 
 /// Run the `post-checkout` hook like git: `<previous HEAD> <new HEAD> 1` (1 = branch checkout).
@@ -373,16 +405,16 @@ pub fn checkout(
         };
     }
     if let Some(new) = new_branch {
-        return switch(ctx, target, Some(new), false, force);
+        return go_to(ctx, target, Some(new), false, force, OnStopped::End);
     }
     let target = target.context("usage: veyra checkout <branch> | -b <new> | -- <paths>")?;
     let repo = ctx.repo()?;
     // A name no branch can have (`src/[id]/page.tsx`) is an error here; it can still be a path.
     if repo.ref_target(&format!("refs/heads/{target}")).is_ok_and(|t| t.is_some()) {
-        return switch(ctx, Some(target), None, false, force);
+        return go_to(ctx, Some(target), None, false, force, OnStopped::End);
     }
     if repo.rev_parse_commit(&target).is_ok() {
-        return switch(ctx, Some(target), None, true, force);
+        return go_to(ctx, Some(target), None, true, force, OnStopped::End);
     }
     // Not a branch or commit: maybe a path, like `git checkout file.txt`. (Or a wrong one: `restore` says why.)
     let index = repo.flat_index()?;
@@ -390,7 +422,7 @@ pub fn checkout(
     if is_magic(&target) || pathspec(ctx, &repo, std::slice::from_ref(&target)).map_or(true, is_tracked) {
         return super::repo::restore(ctx, crate::cli::RestoreArgs { paths: vec![target], ..Default::default() });
     }
-    resolve_switch_target(&repo, &target).map(|_| ()).and_then(|_| switch(ctx, Some(target), None, false, force))
+    go_to(ctx, Some(target), None, false, force, OnStopped::End)
 }
 
 /// Turn `-s` / `-X` / `--ff-only` / `--no-ff` / `-m` into merge options.

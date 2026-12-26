@@ -183,10 +183,15 @@ impl Repo {
         Ok(count)
     }
 
-    /// Switch to a branch (`refs/heads/<name>`) or detach at a commit. With `force`, that ends a merge,
-    /// cherry-pick or revert that stopped, like `git checkout -f`. What a merge that is over had put aside goes into
-    /// the stash list.
+    /// Switch to a branch (`refs/heads/<name>`) or detach at a commit. Like `git switch`, this refuses while something
+    /// is in progress that would be left behind or taken along, unless `force` is given.
     pub fn switch(&self, target: SwitchTarget, force: bool) -> Result<()> {
+        self.switch_with(target, force, OnStopped::Refuse)
+    }
+
+    /// [`Self::switch`], with a choice of what becomes of a merge, cherry-pick or revert that stopped. With `force`, it
+    /// is over, like with `git checkout -f`. What a merge that is over had put aside goes into the stash list.
+    pub fn switch_with(&self, target: SwitchTarget, force: bool, stopped: OnStopped) -> Result<()> {
         let (commit, label) = match &target {
             SwitchTarget::Branch(full) => {
                 let id = self.ref_target(full)?;
@@ -194,12 +199,20 @@ impl Repo {
             }
             SwitchTarget::Detach(id) => (Some(*id), id.to_string()),
         };
+        match stopped {
+            _ if force => {}
+            OnStopped::GoOn if commit == self.head_commit_id()? => {}
+            OnStopped::GoOn | OnStopped::Refuse => self.refuse_while_stopped("switch branch")?,
+            // (Otherwise nothing would tell what the files in conflict come from.)
+            OnStopped::End => self.refuse_conflicts("move to another commit")?,
+        }
         let tree = match commit {
             Some(c) => self.commit_tree_id(c)?,
             None => self.empty_tree_id(), // unborn branch
         };
         self.checkout_tree(tree, force).map_err(can_be_forced)?;
-        if force {
+        // (Files may still be in conflict after a stash was applied. They keep what is noted about them.)
+        if force || (stopped != OnStopped::GoOn && self.index_conflicts()?.is_empty()) {
             self.clear_stopped_state()?;
         }
         let from = self.head_label()?;
@@ -668,6 +681,18 @@ pub(crate) fn remove_empty_directories(dir: &Path) {
         }
         let _ = std::fs::remove_dir(dir);
     }
+}
+
+/// What becomes of a merge, cherry-pick or revert that stopped, when HEAD goes to another branch or commit. The next
+/// commit must not conclude it there: it began at another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStopped {
+    /// HEAD stays. Also during a rebase or `git am`.
+    Refuse,
+    /// It is over, as with `git checkout`. What is staged stays staged, and a rebase goes on.
+    End,
+    /// It goes on, if HEAD stays at the same commit, as for a new branch. Otherwise like `Refuse`.
+    GoOn,
 }
 
 /// Where `switch` goes.

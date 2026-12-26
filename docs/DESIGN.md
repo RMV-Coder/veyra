@@ -197,6 +197,10 @@ An **operation** is a pair of views plus metadata:
 byte, so what one tool began can be restored for the other. `merge_head`, `pick_head` and `merge_message` are from before
 1.3.37. They are still written, for older versions, and read in records without `in_progress`.
 
+The next commit concludes a merge, cherry-pick or revert in progress: its parents, or its message and author, come from those
+files. So it may only be made where that began, and with those changes. Whatever moves HEAD to another branch or commit
+says what becomes of it (`OnStopped` in `checkout.rs`), and what puts the changes away ends it.
+
 **Stash entries** are more than a ref: Git's list is the reflog of `refs/stash`, and dropping `stash@{1}` doesn't even change
 the ref. `stash_log` has the whole list, since 1.3.38. With older records, the list follows the ref: up to the entry that it
 points to.

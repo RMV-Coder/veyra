@@ -115,8 +115,8 @@ error before anything happens. `archive` takes magic in the top directory of the
 | — | `veyra branch compare <branch> [base]` | ✅ | Ahead/behind, merge base, changed files and a suggestion. `--json`. |
 | — | `veyra branch graph` | ✅ | The branch tree by commit ancestry (not names), with ahead/behind counts |
 | — | `veyra branch explain [name]` | ✅ | Base, ahead/behind, areas touched, predicted conflicts (in-memory merge, writes nothing), suggested action |
-| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes, and to leave the commit while files are in conflict. `--force` checkpoints first, and ends a merge that stopped. As in Git, an ignored file is overwritten if the other commit has a file there. **Difference:** it is saved first. Creates tracking branches from `origin/<b>`. |
-| `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored, excluded and very large files, which checkpoints don't have, are overwritten only with `--force` |
+| `git switch <b>` / `-c` / `--detach` / `-` | `veyra switch …` | ✅ | Refuses to overwrite local changes, and as in Git, also while a merge, cherry-pick, revert, rebase or `am` is in progress (see [What is in progress](#what-is-in-progress)). `--force` checkpoints first, and ends a merge, cherry-pick or revert. As in Git, an ignored file is overwritten if the other commit has a file there. **Difference:** it is saved first. Creates tracking branches from `origin/<b>`. |
+| `git checkout <b>` / `-b` / `[<commit>] [--] <paths>` | `veyra checkout …` | ✅ | Prefer `switch` and `restore`. As in Git, `checkout <b>` ends a merge, cherry-pick or revert that is in progress (see [What is in progress](#what-is-in-progress)), and `checkout <commit> -- <paths>` also stages the files and leaves files alone that the commit doesn't have, while `restore --source=<commit> <paths>` changes only the working tree and deletes those. **Difference:** the old contents are checkpointed first, and ignored, excluded and very large files, which checkpoints don't have, are overwritten only with `--force` |
 
 ## Merging and rewriting
 
@@ -144,10 +144,27 @@ are in the way. But if Git stopped on a conflict and Veyra ends it, the changes 
 | What ends the merge or rebase | Where the changes go |
 |---|---|
 | `merge --abort`, `merge --continue`, `commit`, `rebase --abort`, and `rebase --continue` or `--skip` at the end | Into the files, unstaged (new files staged). If they conflict, or can't be applied, into the stash list |
-| `reset` with or without `--hard`, `switch --force` (merges only: neither ends a rebase) | Into the stash list, as `autostash` |
+| `reset` with or without `--hard`, `stash`, `checkout <branch>`, `switch --force` (merges only: none of them ends a rebase) | Into the stash list, as `autostash` |
 
 If the stash list can't be written either, Veyra names the commit that has them, and tries again with the next `commit`,
 `reset`, `switch` or `merge`.
+
+### What is in progress
+
+After `git merge --no-commit`, or when a merge stopped on a conflict, the next commit concludes the merge: it gets both
+parents. The same goes for a cherry-pick or revert, whose message and author the commit gets. So a command that puts the
+changes elsewhere, or goes to another branch, either ends it or refuses, as in Git:
+
+| Command | With a merge, cherry-pick or revert in progress |
+|---|---|
+| `stash` | Ends it. Its changes are in the stash entry. If there is nothing to stash, it goes on |
+| `switch <branch>`, `switch --detach <commit>` | Refuses, also during a rebase or `am` |
+| `checkout <branch>`, `checkout <commit>`, `bisect` when it checks out a commit | Ends it. What is staged stays staged, and a rebase goes on |
+| `switch -c <new>`, `checkout -b <new>` | **Difference:** goes on with it on the new branch, if that starts at the same commit. Otherwise like `switch` and `checkout` without the option |
+| `switch --force`, `checkout --force` | Ends it |
+
+Files in conflict have to be resolved first, except for a new branch at the same commit, and with `--force`. `stash`,
+`checkout` and `bisect` say so when they end something, except with `--force`. `undo` goes back to it.
 
 ## Undo, recovery and checkpoints (Veyra-only)
 
@@ -165,7 +182,7 @@ If the stash list can't be written either, Veyra names the commit that has them,
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
-| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. A conflicted pop keeps the entry. `veyra undo` brings back entries that were dropped. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
+| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. As in Git, `stash` ends a merge, cherry-pick or revert that is in progress (see [What is in progress](#what-is-in-progress)). A conflicted pop keeps the entry. `veyra undo` brings back entries that were dropped. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
 | `veyra clean -f [-d] [-n] [paths]` | ✅ | Without paths, removes the untracked files in the current directory, and with `-d` also the untracked directories there. With paths, removes everything untracked that they select, with or without `-d`. Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
 
 ### What undo can restore

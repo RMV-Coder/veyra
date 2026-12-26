@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::objs::tree::EntryKind;
@@ -102,6 +102,55 @@ pub fn names(progress: &FlatTree) -> Vec<&'static str> {
     out
 }
 
+/// What is in progress and has to be finished or given up before HEAD goes to another branch. (A bisection isn't in the
+/// way: it moves HEAD itself.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Merge,
+    CherryPick,
+    Revert,
+    Rebase,
+    /// `git rebase --apply`, with which Veyra can't go on.
+    RebaseApply,
+    /// `git am`, neither.
+    Am,
+}
+
+impl Stopped {
+    /// As in "the cherry-pick is over".
+    pub fn name(self) -> &'static str {
+        match self {
+            Stopped::Merge => "merge",
+            Stopped::CherryPick => "cherry-pick",
+            Stopped::Revert => "revert",
+            Stopped::Rebase | Stopped::RebaseApply => "rebase",
+            Stopped::Am => "am",
+        }
+    }
+
+    /// Does it take one commit after the other from another place, to which HEAD goes back at the end?
+    pub fn is_rebase(self) -> bool {
+        matches!(self, Stopped::Rebase | Stopped::RebaseApply | Stopped::Am)
+    }
+
+    /// The error for something that can't be done meanwhile: "cannot `what` while merging", with the ways out.
+    pub(crate) fn refusal(self, what: &str) -> anyhow::Error {
+        let (tool, name) =
+            (if matches!(self, Stopped::RebaseApply | Stopped::Am) { "git" } else { "veyra" }, self.name());
+        let when = match self {
+            Stopped::Merge => "while merging",
+            Stopped::CherryPick => "while cherry-picking",
+            Stopped::Revert => "while reverting",
+            Stopped::Rebase | Stopped::RebaseApply => "while rebasing",
+            Stopped::Am => "in the middle of an am session",
+        };
+        let finish = if self == Stopped::Merge { "veyra commit".into() } else { format!("{tool} {name} --continue") };
+        anyhow!(
+            "cannot {what} {when}\n  hint: finish the {name} with `{finish}`, or give it up with `{tool} {name} --abort`"
+        )
+    }
+}
+
 /// What the files name: commits that `continue` or `abort` need, and trees.
 #[derive(Debug, Default)]
 pub struct Named {
@@ -110,6 +159,46 @@ pub struct Named {
 }
 
 impl Repo {
+    /// What is in progress and would be left behind, or taken along, if HEAD went to another branch.
+    pub fn stopped(&self) -> Option<Stopped> {
+        let there = |file: &str| self.git_dir().join(file).exists();
+        if there("MERGE_HEAD") {
+            Some(Stopped::Merge)
+        } else if there("rebase-apply/applying") {
+            Some(Stopped::Am)
+        } else if there("rebase-apply") {
+            Some(Stopped::RebaseApply)
+        } else if there("rebase-merge") || there("veyra/rebase-state") {
+            Some(Stopped::Rebase)
+        } else {
+            // The commit that stopped may be committed already, and only the rest of the sequence be left.
+            self.concluded_by_commit().or_else(|| {
+                let todo = std::fs::read_to_string(self.git_dir().join("sequencer/todo")).ok()?;
+                todo.lines().find_map(|line| match line.split_whitespace().next()? {
+                    "pick" | "p" => Some(Stopped::CherryPick),
+                    "revert" => Some(Stopped::Revert),
+                    _ => None,
+                })
+            })
+        }
+    }
+
+    /// The merge, cherry-pick or revert that the next commit concludes: its message, its author or its parents come
+    /// from there.
+    pub fn concluded_by_commit(&self) -> Option<Stopped> {
+        let files = [
+            ("MERGE_HEAD", Stopped::Merge),
+            ("CHERRY_PICK_HEAD", Stopped::CherryPick),
+            ("REVERT_HEAD", Stopped::Revert),
+        ];
+        files.into_iter().find(|(file, _)| self.git_dir().join(file).exists()).map(|(_, stopped)| stopped)
+    }
+
+    /// Fail with "cannot `what` while …" if something is in progress that has to be finished or given up first.
+    pub fn refuse_while_stopped(&self, what: &str) -> Result<()> {
+        self.stopped().map_or(Ok(()), |stopped| Err(stopped.refusal(what)))
+    }
+
     /// The files that say what is in progress, by their paths below the Git directory. Their contents are saved.
     pub fn progress(&self) -> Result<FlatTree> {
         let mut found: Vec<(BString, Vec<u8>)> = Vec::new();
@@ -241,10 +330,23 @@ fn read_directory(dir: &Path, name: BString, found: &mut Vec<(BString, Vec<u8>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::{OnStopped, SwitchTarget};
+    use crate::stash::tests::Fixture;
 
     fn progress(files: &[&str]) -> FlatTree {
         let id = ObjectId::null(gix::hash::Kind::Sha1);
         files.iter().map(|f| ((*f).into(), FlatEntry::new(EntryKind::Blob, id))).collect()
+    }
+
+    /// Only these files say what is in progress: `<path>=<content>`, or a path with `content`.
+    fn set(repo: &Repo, files: &[&str], content: &str) {
+        repo.set_progress(&FlatTree::new()).unwrap();
+        for file in files {
+            let (file, content) = file.split_once('=').unwrap_or((file, content));
+            let file = repo.git_dir().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
     }
 
     #[test]
@@ -262,6 +364,94 @@ mod tests {
             (&["BISECT_START", "BISECT_LOG", "MERGE_HEAD"], &["merge", "bisection"]),
         ] {
             assert_eq!(names(&progress(files)), expected, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn what_stopped_is_told_from_the_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo::init(tmp.path(), Some("main")).unwrap();
+        for (files, stopped, concluded) in [
+            (&[][..], None, None),
+            (&["MERGE_MSG", "SQUASH_MSG", "ORIG_HEAD", "BISECT_START", "BISECT_LOG"], None, None),
+            (&["MERGE_HEAD"], Some(Stopped::Merge), Some(Stopped::Merge)),
+            // A merge at a commit where a rebase stopped comes first.
+            (&["MERGE_HEAD", "rebase-merge/done"], Some(Stopped::Merge), Some(Stopped::Merge)),
+            (&["CHERRY_PICK_HEAD", "sequencer/todo=pick 1"], Some(Stopped::CherryPick), Some(Stopped::CherryPick)),
+            (&["REVERT_HEAD", "sequencer/todo=revert 1"], Some(Stopped::Revert), Some(Stopped::Revert)),
+            (&["sequencer/todo=# Commands\n\np 1 one\nrevert 2"], Some(Stopped::CherryPick), None),
+            (&["sequencer/todo=revert 1 pick"], Some(Stopped::Revert), None),
+            (&["sequencer/todo="], None, None),
+            (&["sequencer/opts"], None, None),
+            (&["rebase-merge/done", "REBASE_HEAD"], Some(Stopped::Rebase), None),
+            (&["veyra/rebase-state"], Some(Stopped::Rebase), None),
+            (&["rebase-apply/rebasing"], Some(Stopped::RebaseApply), None),
+            (&["rebase-apply/applying"], Some(Stopped::Am), None),
+        ] {
+            set(&repo, files, "x\n");
+            assert_eq!((repo.stopped(), repo.concluded_by_commit()), (stopped, concluded), "{files:?}");
+            assert_eq!(repo.refuse_while_stopped("go").is_ok(), stopped.is_none(), "{files:?}");
+        }
+        for (stopped, said) in [
+            (
+                Stopped::Merge,
+                "cannot go while merging\n  hint: finish the merge with `veyra commit`, or give it up with `veyra merge --abort`",
+            ),
+            (
+                Stopped::Revert,
+                "cannot go while reverting\n  \
+                 hint: finish the revert with `veyra revert --continue`, or give it up with `veyra revert --abort`",
+            ),
+            (
+                Stopped::RebaseApply,
+                "cannot go while rebasing\n  \
+                 hint: finish the rebase with `git rebase --continue`, or give it up with `git rebase --abort`",
+            ),
+        ] {
+            assert_eq!(stopped.refusal("go").to_string(), said);
+        }
+    }
+
+    /// The next commit must not conclude a merge at another commit than the one where it began.
+    #[test]
+    fn a_switch_takes_no_merge_along() {
+        use OnStopped::{End, GoOn, Refuse};
+        let fx = Fixture::new();
+        let repo = &fx.repo;
+        let other = repo.head_commit_id().unwrap().unwrap();
+        fx.commit(&[("z", "z\n")]);
+        let here = repo.head_commit_id().unwrap().unwrap();
+        let main = SwitchTarget::Branch("refs/heads/main".into());
+        for (file, stopped, to, moves, stays) in [
+            // What is in progress, and what shall become of it: does HEAD move, and does it stay in progress?
+            ("MERGE_HEAD", Refuse, other, false, true),
+            ("MERGE_HEAD", Refuse, here, false, true),
+            ("MERGE_HEAD", GoOn, other, false, true),
+            ("MERGE_HEAD", GoOn, here, true, true),
+            ("MERGE_HEAD", End, other, true, false),
+            ("MERGE_HEAD", End, here, true, false),
+            ("CHERRY_PICK_HEAD", Refuse, other, false, true),
+            ("REVERT_HEAD", End, other, true, false),
+            ("sequencer/todo=pick 1", Refuse, other, false, true),
+            ("sequencer/todo=pick 1", End, other, true, true),
+            ("rebase-merge/done", Refuse, here, false, true),
+            ("rebase-merge/done", End, other, true, true),
+            ("rebase-apply/applying", GoOn, other, false, true),
+            ("SQUASH_MSG", Refuse, other, true, false),
+            ("BISECT_LOG", Refuse, other, true, true),
+        ] {
+            for force in [false, true] {
+                repo.switch(main.clone(), true).unwrap();
+                set(repo, &[file], &format!("{other}\n"));
+                let done = repo.switch_with(SwitchTarget::Detach(to), force, stopped);
+                let moved = repo.head_state().unwrap().branch_short().is_none();
+                let left = !repo.progress().unwrap().is_empty();
+                let what = format!("{file}, {stopped:?}, to {to}, force: {force}: {done:?}");
+                assert_eq!((done.is_ok(), moved), (moves || force, moves || force), "{what}");
+                // (With `force`, what a commit would conclude is over, but not a rebase or bisection.)
+                let kept = file.contains('/') || file == "BISECT_LOG";
+                assert_eq!(left, if force { kept } else { stays }, "{what}");
+            }
         }
     }
 

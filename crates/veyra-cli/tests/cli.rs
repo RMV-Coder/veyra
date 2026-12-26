@@ -11251,6 +11251,34 @@ impl Env {
         out
     }
 
+    /// The files that say what is in progress, without those that mean nothing on their own. (Git leaves them behind,
+    /// and an empty `MERGE_RR`.)
+    fn in_progress(&self) -> Vec<&'static str> {
+        let there = |note: &&'static str| {
+            let path = self.repo.join(".git").join(note);
+            path.exists() && (*note != "MERGE_RR" || std::fs::read(&path).unwrap() != b"")
+        };
+        let means_something = |note: &&'static str| !["ORIG_HEAD", "AUTO_MERGE", "REBASE_HEAD"].contains(note);
+        NOTES.iter().copied().filter(means_something).filter(there).collect()
+    }
+
+    /// What Git and Veyra can be compared by: the last commit, the branches, the index, the files, the stash list, and
+    /// what is in progress.
+    fn outcome(&self) -> String {
+        let git = |args: &[&str]| String::from_utf8(git_cmd(self, args).output().unwrap().stdout).unwrap();
+        format!(
+            "{}{}{}{}{}{}{:?}\n{:?}\n",
+            git(&["log", "-1", "--format=%s|%T|%P"]),
+            git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            git(&["for-each-ref", "--format=%(refname)", "refs/heads"]),
+            git(&["ls-files", "-s"]),
+            git_status(self),
+            self.stashes(),
+            exact_files(&self.repo),
+            self.in_progress(),
+        )
+    }
+
     /// `v …` for Veyra, or `g …` for Git.
     fn run(&self, command: &str) -> std::process::Output {
         let (tool, args) = command.split_once(' ').unwrap();
@@ -11377,6 +11405,22 @@ fn undo_and_redo_restore_what_is_in_progress() {
         // Neither.
         (&["a=stashed", "g stash -q", "a=other", "add a", "commit -qm x"], "v stash pop"),
         (&["g bisect start HEAD base", "g checkout -q work"], "v merge other"),
+        // They end because their changes are put away, or because HEAD goes elsewhere.
+        (&["g merge --no-ff --no-commit side~2"], "v stash"),
+        (&["g merge --no-ff --no-commit side~2", "k=edited"], "v stash push -u"),
+        (&["g merge --no-ff --no-commit side~2"], "v stash push --keep-index"),
+        (&["g merge other", "fix"], "v stash"),
+        (&["n=edited", "g merge --autostash other", "fix"], "v stash"),
+        (&["g merge -q --squash side~2"], "v stash"),
+        (&["g merge -q --squash side~2"], "v reset --hard"),
+        (&["g cherry-pick side~2 side~1 side", "fix"], "v stash"),
+        (&["g revert -n HEAD~1"], "v stash"),
+        (&["g rebase other", "fix"], "v stash"),
+        (&["g merge --no-ff --no-commit side~2"], "v checkout -b new HEAD~1"),
+        (&["n=edited", "g merge --autostash side~2 --no-ff --no-commit"], "v checkout HEAD~1"),
+        (&["g cherry-pick side~2 side~1 side", "fix"], "v checkout -b new HEAD~1"),
+        (&["g revert -n HEAD~1"], "v checkout HEAD~0"),
+        (&["g rebase other", "fix"], "v checkout -b new"),
         // The stash list.
         (&["a=1"], "v stash push -m one"),
         (&["a=1", "v stash push -m one"], "v stash drop"),
@@ -11558,6 +11602,249 @@ fn a_commit_during_a_rebase_leaves_no_message_behind() {
             (there, env.git(&["log", "-3", "--format=%s"]), git.join("rebase-merge").exists())
         };
         assert_eq!(notes("v"), notes("g"), "{start} {stop}");
+    }
+}
+
+/// What waits for its commit or for being continued, as Git leaves it, and the word for it when a command refuses to
+/// switch branches because of it. Without one, nothing is in the way.
+const UNFINISHED: &[(&str, &[&str])] = &[
+    ("merging", &["g merge --no-ff --no-commit side~2"]),
+    ("merging", &["g merge other", "fix"]),
+    ("merging", &["n=edited", "g merge --autostash other", "fix"]),
+    ("cherry-picking", &["g cherry-pick other", "fix"]),
+    ("cherry-picking", &["g cherry-pick side~2 side~1 side", "fix"]),
+    // Only the rest of a sequence is left.
+    ("cherry-picking", &["g cherry-pick side~2 side~1 side", "fix", "commit -qm by-hand"]),
+    ("reverting", &["g revert -n HEAD~1"]),
+    ("reverting", &["b=later", "add b", "commit -qm w4", "g revert HEAD~1", "fix"]),
+    ("rebasing", &["g rebase other", "fix"]),
+    ("rebasing", &["g rebase --apply other", "fix"]),
+    ("am session", &["format-patch -q -1 -o .git/patches other", "g am .git/patches/0001-o2.patch"]),
+    // Of these, only a message is left.
+    ("", &["g merge -q --squash side~2"]),
+    ("", &["g cherry-pick -n side~2"]),
+    ("", &["g bisect start HEAD base", "g checkout -q work"]),
+];
+
+/// [`progress_env`] with a branch `same` at the commit of `work`, and `near`, which only differs from it in `z`.
+fn branches_env() -> Env {
+    let env = progress_env();
+    env.steps(&["branch same", "switch -qc near", "z=z", "add z", "commit -qm near", "switch -q work"]);
+    env
+}
+
+/// Run `check` for all of `cases`, four at the same time. It returns what is wrong.
+fn in_parallel<T: Sync>(cases: &[T], check: impl Fn(&T) -> Vec<String> + Sync) {
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let check = |case: &T| {
+        let found = check(case);
+        wrong.lock().unwrap().extend(found);
+    };
+    std::thread::scope(|s| {
+        for part in cases.chunks(cases.len().div_ceil(4)) {
+            s.spawn(move || part.iter().for_each(check));
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{} in {} cases:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+/// The lines that differ, if any do.
+fn different(what: String, veyra: &str, git: &str) -> Option<String> {
+    let only = |a: &str, b: &str| {
+        a.lines()
+            .filter(|line| !b.lines().any(|other| other == *line))
+            .map(|l| format!("\n    {l}"))
+            .collect::<String>()
+    };
+    (veyra != git).then(|| format!("{what}\n  veyra:{}\n  git:{}", only(veyra, git), only(git, veyra)))
+}
+
+/// `stash` puts away what a merge or the like has done, so it ends it, as Git does. Otherwise the next commit would
+/// count the other branch as merged, without its changes.
+#[test]
+fn stash_ends_what_is_in_progress_as_in_git() {
+    require_git!();
+    let template = branches_env();
+    let mut cases: Vec<(&[&str], &str)> = UNFINISHED.iter().map(|(_, steps)| (*steps, "stash")).collect();
+    for (_, steps) in &UNFINISHED[..4] {
+        cases.extend([(*steps, "stash push -u -m mine"), (*steps, "stash push --keep-index")]);
+    }
+    in_parallel(&cases, |(steps, command)| {
+        let start = template.copy();
+        start.go(steps);
+        start.steps(&["k=edited"]);
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let out = env.run(&format!("{tool} {command}"));
+            assert!(out.status.success(), "{tool}, {steps:?}, {command}: {out:?}");
+            let stashed = env.outcome();
+            env.go(&["k=next", &format!("{tool} commit -qam next")]);
+            let committed = env.outcome();
+            env.go(&["reset -q --hard", &format!("{tool} stash pop")]);
+            [stashed, committed, env.outcome()]
+        });
+        let what = ["", ", and then a commit", ", and then `stash pop`"];
+        (0..3)
+            .filter_map(|i| different(format!("{steps:?}, {command}{}", what[i]), &after[0][i], &after[1][i]))
+            .collect()
+    });
+}
+
+/// A merge that was stashed isn't recorded, so its changes still arrive later. After `undo`, it goes on.
+#[test]
+fn a_stashed_merge_can_be_done_again() {
+    require_git!();
+    let env = progress_env();
+    let parents = |env: &Env| env.git(&["log", "-1", "--format=%P"]).split_whitespace().count();
+    env.go(&["g merge --no-ff --no-commit side~2"]);
+    let merging = env.everything(true);
+    let said = String::from_utf8_lossy(&env.run("v stash").stderr).into_owned();
+    let undone = env.copy();
+    env.go(&["k=next", "v commit -qam next"]);
+    assert_eq!((parents(&env), env.read("s")), (1, None));
+    env.ok(&["merge", "side~2"]);
+    assert_eq!((parents(&env), env.read("s").as_deref()), (2, Some("side\n")));
+    assert!(said.contains("the merge is over") && said.contains("veyra undo"), "{said}");
+
+    undone.ok(&["undo"]);
+    assert_eq!(undone.everything(true), merging);
+    undone.ok(&["commit", "-m", "merged"]);
+    assert_eq!((parents(&undone), undone.read("s").as_deref()), (2, Some("side\n")));
+    assert_eq!(git_status(&undone), "?? u\n");
+
+    // If there is nothing to put away, the merge goes on.
+    let env = progress_env();
+    env.go(&["g merge -s ours --no-ff --no-commit side"]);
+    let merging = env.everything(true);
+    assert!(env.ok(&["stash"]).contains("No local changes"));
+    assert_eq!(env.everything(true), merging);
+}
+
+/// `switch` refuses while something is in progress, and `checkout` ends a merge, cherry-pick or revert, both as in Git.
+/// Otherwise the next commit on the other branch would conclude it there.
+#[test]
+fn switch_and_checkout_take_nothing_along() {
+    require_git!();
+    let template = branches_env();
+    let mut cases: Vec<(&(&str, &[&str]), &str)> = Vec::new();
+    cases.extend(UNFINISHED.iter().flat_map(|state| [(state, "switch near"), (state, "checkout near")]));
+    for state in [&UNFINISHED[0], &UNFINISHED[3], &UNFINISHED[8]] {
+        let switch = ["switch same", "switch --detach near", "switch --detach HEAD", "switch -c new near"];
+        let checkout = ["checkout same", "checkout near~0", "checkout -b new near"];
+        cases.extend(switch.iter().chain(&checkout).map(|command| (state, *command)));
+    }
+    // It would overwrite a file, so nothing ends.
+    cases.push((&UNFINISHED[1], "checkout other"));
+    in_parallel(&cases, |((name, steps), command)| {
+        let start = template.copy();
+        start.go(steps);
+        start.steps(&["k=edited"]);
+        let mut wrong = Vec::new();
+        let after = ["v", "g"].map(|tool| {
+            let env = start.copy();
+            let before = env.everything(true);
+            let out = env.run(&format!("{tool} {command}"));
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !out.status.success() && env.everything(true) != before {
+                wrong.push(format!("{steps:?}, {tool} {command}: refused, but something changed: {said}"));
+            }
+            let refuses = !name.is_empty() && command.starts_with("switch");
+            if refuses && (out.status.success() || (tool == "v" && !said.contains(name))) {
+                wrong.push(format!("{steps:?}, {tool} {command}: {said}"));
+            }
+            let moved = format!("{}\n{}", out.status.success(), env.outcome());
+            env.go(&[&format!("{tool} commit -qam next")]);
+            [moved, env.outcome()]
+        });
+        let what = ["", ", and then a commit"];
+        let differs = |i: usize| different(format!("{steps:?}, {command}{}", what[i]), &after[0][i], &after[1][i]);
+        wrong.extend((0..2).filter_map(differs));
+        wrong
+    });
+}
+
+/// A refusal says how to go on, and leaves no branch behind. A new branch where HEAD is goes on with the merge.
+#[test]
+fn a_refused_switch_changes_nothing() {
+    require_git!();
+    let template = branches_env();
+    template.steps(&["config remote.origin.url .", "update-ref refs/remotes/origin/far near"]);
+    template.steps(&["config remote.origin.fetch +refs/heads/*:refs/remotes/origin/*"]);
+    for (name, steps) in UNFINISHED.iter().filter(|(name, _)| !name.is_empty()) {
+        let env = template.copy();
+        env.go(steps);
+        let state = || env.everything(true) + &std::fs::read_to_string(env.repo.join(".git/config")).unwrap();
+        let (before, operations) = (state(), env.operations().len());
+        for command in ["v switch far", "v switch near", "v switch -c new near", "v switch --detach HEAD"] {
+            let out = env.run(command);
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success() && out.stdout.is_empty(), "{steps:?}, {command}: {out:?}");
+            let way_out: &[&str] = match *name {
+                "merging" => &["`veyra commit`", "`veyra merge --abort`"],
+                "cherry-picking" => &["`veyra cherry-pick --continue`", "`veyra cherry-pick --abort`"],
+                "reverting" => &["`veyra revert --continue`", "`veyra revert --abort`"],
+                // (Veyra can't go on with one that applies patches.)
+                "rebasing" => &["rebase --continue`", "rebase --abort`"],
+                _ => &["`git am --continue`", "`git am --abort`"],
+            };
+            let all_there = said.contains(name) && way_out.iter().all(|part| said.contains(part));
+            assert!(all_there, "{steps:?}, {command}: {said}");
+            assert_eq!(state(), before, "{steps:?}, {command}");
+        }
+        assert_eq!(env.operations().len(), operations, "{steps:?}");
+        // This changes nothing anyway.
+        if env.git(&["branch", "--show-current"]) == "work\n" {
+            env.ok(&["switch", "work"]);
+            assert_eq!(state(), before, "{steps:?}");
+        }
+    }
+
+    for (name, steps) in [&UNFINISHED[0], &UNFINISHED[1], &UNFINISHED[4], &UNFINISHED[7]] {
+        for command in ["switch -c new", "checkout -b new"] {
+            let env = template.copy();
+            env.go(steps);
+            let commit = |env: &Env| {
+                env.ok(&["commit", "-m", "done"]);
+                env.git(&["log", "-1", "--format=%ae %T %P"])
+            };
+            let here = commit(&env.copy());
+            let notes = env.in_progress();
+            env.ok(&command.split(' ').collect::<Vec<_>>());
+            assert_eq!(env.in_progress(), notes, "{steps:?}, {command}");
+            assert_eq!(commit(&env), here, "{steps:?}, {command}");
+            assert_eq!(env.git(&["branch", "--show-current"]), "new\n");
+            assert_eq!(here.split_whitespace().count(), if *name == "merging" { 4 } else { 3 }, "{here}");
+        }
+    }
+}
+
+/// `checkout` says what it ended.
+#[test]
+fn checkout_says_what_it_ended() {
+    require_git!();
+    let template = branches_env();
+    let cases = [
+        (0, "v checkout near", "the merge is over"),
+        (3, "v checkout near", "the cherry-pick is over"),
+        (6, "v checkout near", "the revert is over"),
+        // The rebase goes on.
+        (8, "v checkout other", ""),
+    ];
+    for (state, command, expected) in cases {
+        let (_, steps) = UNFINISHED[state];
+        let env = template.copy();
+        env.go(steps);
+        let before = env.everything(true);
+        let out = env.run(command);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{steps:?}: {said}");
+        match expected {
+            "" => assert_eq!(said, "", "{steps:?}"),
+            _ => assert!(said.contains(expected) && said.contains("veyra undo"), "{steps:?}: {said}"),
+        }
+        env.ok(&["undo"]);
+        assert_eq!(env.everything(true), before, "{steps:?}");
     }
 }
 

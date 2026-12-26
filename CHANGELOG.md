@@ -52,6 +52,19 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 - `remote remove` removes all settings of the remote now if the config has them in several places.
 - **Fixed: if a remote has several push URLs, `push` only went to the first one, and didn't say so.** Git pushes to all of them.
   Veyra still doesn't, but now it names the ones that it leaves out (with `--json`, in `not_pushed_to`).
+- **Fixed: `stash` during a merge silently lost the merged changes.** This is in every version up to 1.3.38. After
+  `git merge --no-commit s`, or a merge whose conflicts were resolved but not committed yet, `stash` put the changes away and
+  left the merge in progress. So the next commit was recorded as the merge of `s`, without any of its changes. From then on,
+  `merge s` said "Already up to date", and they never arrived. After a cherry-pick or revert, the next commit got the message
+  and author of the other one. Now `stash` ends what is in progress, as in Git, and says so. `stash pop` gives the changes
+  back, and `undo` goes back to the merge.
+  If this happened to you: the commit has two parents, but nothing of the merged branch. If the stash entry still exists
+  (`veyra stash list`), `veyra stash pop` brings the changes back, and you can commit them. Otherwise
+  `git cherry-pick "<commit>^1..<commit>^2"` does.
+- **Fixed: `switch` and `checkout` took a merge in progress along,** so the next commit on the other branch became the merge.
+  As in Git, `switch` now refuses during a merge, cherry-pick, revert, rebase or `am`, and names the ways out. `checkout` ends
+  the merge, cherry-pick or revert, keeps its changes staged, and says so, and so do the steps of `bisect`. A new branch at the
+  same commit (`switch -c new`, `checkout -b new`) still goes on with it.
 
 ## 1.3.38
 

@@ -22,6 +22,7 @@ pub fn run(ctx: &Ctx, command: StashCommand) -> Result<()> {
     let repo = ctx.repo()?;
     match command {
         StashCommand::Push { message, include_untracked, keep_index } => {
+            let concluding = repo.concluded_by_commit();
             let saved = journal(ctx, &repo, "stash", true, || {
                 let w = repo.stash_push(message.as_deref(), include_untracked, keep_index)?;
                 let summary = match w {
@@ -31,9 +32,12 @@ pub fn run(ctx: &Ctx, command: StashCommand) -> Result<()> {
                 Ok((w, summary))
             })?;
             match saved {
-                Some(_) => {
-                    let entry = repo.stash_entry(None)?;
-                    anstream::println!("Saved working directory and index state {}", entry.message);
+                Some(id) => {
+                    // (The changes that a merge had put aside may be on top of it.)
+                    let entries = repo.stash_list()?;
+                    let message = entries.into_iter().find(|e| e.commit == id).map(|e| e.message).unwrap_or_default();
+                    anstream::println!("Saved working directory and index state {message}");
+                    super::report_ended(&repo, concluding, "and its changes are in the stash");
                 }
                 None => anstream::println!("No local changes to save"),
             }

@@ -15,6 +15,7 @@ mod tools;
 
 use anyhow::Result;
 use veyra_core::Repo;
+use veyra_core::progress::Stopped;
 use veyra_core::worktree::{PathReading, Pathspec};
 use veyra_ops::{OpLog, StashChange};
 
@@ -256,6 +257,15 @@ fn in_the_stash(what: &str) {
     anstream::eprintln!(
         "{what}\nYour changes are safe in the stash.\nYou can run \"veyra stash pop\" or \"veyra stash drop\" at any time."
     );
+}
+
+/// Say so if the command ended the merge, cherry-pick or revert `before`, which the next commit would have concluded.
+/// `changes` says where its changes are now.
+pub(crate) fn report_ended(repo: &Repo, before: Option<Stopped>, changes: &str) {
+    if let Some(ended) = before.filter(|_| repo.concluded_by_commit().is_none()) {
+        ui::warn(&format!("the {} is over, {changes}", ended.name()));
+        ui::hint("`veyra undo` goes back to it");
+    }
 }
 
 /// Did the command overwrite or delete files that `veyra undo` can't bring back?
