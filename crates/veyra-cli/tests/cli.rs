@@ -1466,6 +1466,7 @@ fn one_wrong_name_stops_the_whole_push_like_git() {
         (&[], &[], "push origin feature nosuch", &["'nosuch'"]),
         (&[], &[], "push origin feature nosuch:x", &["'nosuch'"]),
         (&[], &[], "push origin feature refs/heads/nosuch", &["'refs/heads/nosuch'"]),
+        (&[], &[], "push origin feature main..theirs:x", &["'main..theirs"]),
         (&[], &[], "push origin feature theirs:a..b", &["'theirs:a..b'"]),
         (&[], &[], "push origin feature theirs:refs/heads/", &["'theirs:refs/heads/'"]),
         (&[], &[], "push origin feature theirs:@", &["'theirs:@'"]),
@@ -1563,6 +1564,139 @@ fn agent_mode_asks_before_a_push_deletes_or_forces() {
         let push = push_in_copy(&env, true, &[], &[], &format!("VEYRA_AGENT=1 {command}"));
         assert!(push.ok && push.changed, "{command}: {}", push.said);
     }
+}
+
+/// A short name is looked up on the side that it is for. `push --delete origin x` didn't find the tag `x`, `HEAD:x` made a
+/// branch next to it, and `feature:heads/main` made a branch `heads/main`.
+#[test]
+fn push_looks_names_up_like_git() {
+    require_git!();
+    // On the remote.
+    const TAG_X: &[&str] = &["-C ../origin update-ref refs/tags/x main"];
+    const BOTH_X: &[&str] = &[TAG_X[0], "-C ../origin update-ref refs/heads/x main"];
+    const FOO_X: &[&str] = &["-C ../origin update-ref refs/foo/x main"];
+    const TRACKED_X: &[&str] = &["-C ../origin update-ref refs/remotes/x main"];
+    // A branch there, and a tag here.
+    const V1: &[&str] = &["tag v1 feature", "-C ../origin update-ref refs/heads/v1 main"];
+    const PUBLISHED: &[&str] = &["tag v1 main", "push -q origin v1", "tag v2 main"];
+    // A branch and a tag here.
+    const BOTH_HERE: &[&str] = &["branch x main", "tag x feature"];
+    const DETACHED: &[&str] = &["switch -q --detach"];
+    let env = feature_from_main();
+    env.steps(&["notes add -m n main"]);
+    let cases: &[(&[&str], &str)] = &[
+        (TAG_X, "push origin HEAD:x"),
+        (TAG_X, "push origin feature theirs:x"),
+        (TAG_X, "push origin +HEAD:x"),
+        (TAG_X, "push --force origin feature:x"),
+        (TAG_X, "push --delete origin x"),
+        (TAG_X, "push origin :x"),
+        (BOTH_X, "push --delete origin heads/x"),
+        (BOTH_X, "push --delete origin tags/x"),
+        (BOTH_X, "push origin feature:heads/x"),
+        (BOTH_X, "push origin +feature:tags/x"),
+        (&[], "push origin feature:heads/main"),
+        (&[], "push origin feature:heads/new"),
+        (FOO_X, "push origin feature:foo/x"),
+        (FOO_X, "push origin feature:x"),
+        (FOO_X, "push --delete origin foo/x"),
+        (&["-C ../origin update-ref refs/x main"], "push origin feature:x"),
+        (TRACKED_X, "push origin feature:x"),
+        (TRACKED_X, "push --delete origin x"),
+        (&[TRACKED_X[0], BOTH_X[1]], "push origin feature:x"),
+        (&["-C ../origin update-ref refs/remotes/x/HEAD main"], "push origin feature:x"),
+        (&["-C ../origin update-ref refs/tags/feature main"], "push origin feature"),
+        (&["-C ../origin update-ref refs/tags/feature main"], "push origin feature:feature"),
+        // A new ref is of the same kind as the source.
+        (&["tag v1"], "push origin v1:v2"),
+        (&["tag v1"], "push origin v1:main"),
+        (V1, "push origin v1"),
+        (V1, "push origin v1:v1"),
+        (V1, "push --tags"),
+        (PUBLISHED, "push --tags origin +feature:v1"),
+        (PUBLISHED, "push --tags origin feature:v1"),
+        (PUBLISHED, "push --tags origin :v1"),
+        (&["tag v1 main"], "push --tags origin feature:v1"),
+        // What is pushed.
+        (BOTH_HERE, "push origin heads/x"),
+        (BOTH_HERE, "push origin tags/x"),
+        (BOTH_HERE, "push origin refs/heads/x"),
+        (BOTH_HERE, "push origin tags/x:y"),
+        (&["tag feature main"], "push origin HEAD"),
+        (&["branch x main", "update-ref refs/x feature"], "push origin x"),
+        (&["branch x main", "update-ref refs/remotes/x feature"], "push origin x"),
+        (&[], "push origin notes/commits"),
+        (&["symbolic-ref refs/heads/alias refs/heads/theirs"], "push origin alias"),
+        (&["symbolic-ref refs/heads/alias refs/heads/theirs"], "push origin alias:x"),
+        (&[], "push origin @"),
+        (&[], "push origin @:new"),
+        (&[], "push origin feature~0:main"),
+        (&[], "push origin feature~1:refs/heads/new"),
+        (&[], "push origin HEAD:a.txt:refs/tags/a"),
+        (&["update-ref refs/stash feature"], "push origin stash:refs/heads/new"),
+        (DETACHED, "push origin HEAD:main"),
+        (DETACHED, "push origin @:refs/heads/new"),
+    ];
+    assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
+
+    // On purpose: Git makes a remote-tracking branch on the remote of this.
+    let [git, veyra] = [false, true].map(|veyra| push_in_copy(&env, veyra, &[], &[], "push origin origin/main"));
+    assert!(git.ok && git.published.contains("origin remotes/origin/main"), "{}\n{}", git.said, git.published);
+    assert!(!veyra.ok && !veyra.changed && veyra.said.contains("origin/main:refs/heads/<name>"), "{}", veyra.said);
+}
+
+/// A name that is a branch and a tag was taken for the branch: `push --delete origin x` deleted it, and `HEAD:x` moved it.
+#[test]
+fn a_name_for_several_refs_stops_the_push_like_git() {
+    require_git!();
+    const BOTH_X: &[&str] = &["-C ../origin update-ref refs/tags/x main", "-C ../origin update-ref refs/heads/x main"];
+    const THERE: &[&str] = &["'x' is more than one ref on 'origin'", "refs/tags/x or refs/heads/x"];
+    const BOTH_HERE: &[&str] = &["branch x main", "tag x feature"];
+    const HERE: &[&str] = &["'x' is more than one ref here", "refs/tags/x or refs/heads/x"];
+    const DETACHED: &[&str] = &["switch -q --detach"];
+    let env = feature_from_main();
+    let cases: &[Refusal] = &[
+        (BOTH_X, &[], "push --delete origin x", THERE),
+        (BOTH_X, &[], "push --delete origin main x", THERE),
+        (BOTH_X, &[], "push origin theirs :x", THERE),
+        (BOTH_X, &[], "push origin HEAD:x", THERE),
+        (BOTH_X, &[], "push --force origin feature:x", THERE),
+        (BOTH_X, &[], "push --force-with-lease origin feature:x", THERE),
+        (BOTH_X, &[], "push --dry-run --delete origin x", THERE),
+        (BOTH_X, &["remote.origin.push=HEAD:x"], "push", THERE),
+        (
+            &["-C ../origin update-ref refs/foo/x main", "-C ../origin update-ref refs/heads/foo/x main"],
+            &[],
+            "push --delete origin foo/x",
+            &["refs/foo/x or refs/heads/foo/x"],
+        ),
+        (BOTH_HERE, &[], "push origin x", HERE),
+        (BOTH_HERE, &[], "push origin feature x", HERE),
+        (BOTH_HERE, &[], "push origin x:y", HERE),
+        (BOTH_HERE, &[], "push origin x:refs/heads/y", HERE),
+        (BOTH_HERE, &["remote.origin.push=x"], "push", HERE),
+        (&["branch x main", "tag x main"], &[], "push origin x", HERE),
+        (
+            &["branch foo/x main", "update-ref refs/foo/x main"],
+            &[],
+            "push origin foo/x",
+            &["refs/foo/x or refs/heads/foo/x"],
+        ),
+        // It isn't clear what a new ref should be.
+        (&[], &[], "push origin feature~0:new", &["'feature~0' is neither", "refs/heads/new or refs/tags/new"]),
+        (&[], &[], "push origin theirs origin/main:new", &["'origin/main' is neither"]),
+        (DETACHED, &[], "push origin HEAD:new", &["'HEAD' is neither", "refs/heads/new or refs/tags/new"]),
+        (DETACHED, &[], "push origin @", &["HEAD is detached"]),
+        (&["update-ref refs/stash feature"], &[], "push origin stash:new", &["'stash' is neither"]),
+        (&["update-ref refs/stash feature"], &[], "push origin stash", &["'stash' is not a branch or tag"]),
+        (&[], &[], "push origin feature~0", &["'feature~0' is not a branch or tag"]),
+        // Where the case of file names doesn't matter, there is a file for this. But the remote may tell the names apart.
+        (&[], &[], "push origin MAIN", &["'MAIN'"]),
+        (&[], &[], "push origin MAIN:new", &["'MAIN'"]),
+        (&["switch -q --orphan new"], &[], "push origin HEAD", &["'new' has no commits"]),
+        (&["switch -q --orphan new"], &[], "push origin HEAD:x", &["'new' has no commits"]),
+    ];
+    assert_all(cases, |refusal| push_isnt_refused_like_git(&env, refusal));
 }
 
 #[test]

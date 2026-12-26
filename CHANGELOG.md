@@ -17,6 +17,16 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   that refspec comes from `remote.<name>.push`, and with `sync --push`. The message names what is lost, with its commit, and
   says that it can't be undone. If nothing changes, as with `--dry-run`, `push --force` isn't asked about any more.
   `veyra explain` called `git push --delete` safe, too.
+- **Fixed: `push` could change or delete the wrong one if a branch and a tag have the same name.** With both on the remote,
+  `push --delete origin x` deleted the branch `x`, and `push origin HEAD:x` moved it. With only a tag `x` there, the first one
+  didn't find it, and the second made a branch `x`. `push origin feature:heads/main` made a branch called `heads/main` instead
+  of moving `main`. And with both here, `push origin x` pushed the branch. Now a short name means what the remote has under
+  it, as in Git. If that is more than one ref, nothing is pushed, and the message has the full names to choose from. A name
+  that the remote doesn't have yet becomes a branch or a tag, like its source. If the source is neither, but a commit id, for
+  example, Veyra always made a branch. Now, like Git, it wants to know: `push origin 1a2b3c:refs/heads/new`.
+- **Fixed: on Windows, `push origin MAIN` made a second branch `MAIN` on the remote** if the branch is called `main`. The same
+  goes for macOS. It is refused now, as in Git.
+- The source in a refspec can have a colon, too, as in Git: `veyra push origin ':/fix login:refs/heads/x'`.
 
 ## 1.3.38
 

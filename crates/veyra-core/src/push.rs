@@ -28,7 +28,7 @@ use gix::protocol::transport::client::{MessageKind, WriteMode};
 use crate::Repo;
 
 /// One ref to update on the remote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PushSpec {
     /// Local source, resolved to an object (`None` deletes `dst`).
     pub src: Option<ObjectId>,
@@ -36,10 +36,25 @@ pub struct PushSpec {
     pub src_ref: Option<String>,
     /// Display name of the source (e.g. `main`).
     pub src_label: String,
-    /// The remote ref: its full name, or a short one as it was given.
+    /// The remote ref: its full name, or a short one as it was given. What that means depends on the refs that are there.
     pub dst: String,
     /// Allow updates that aren't a fast-forward, and tags that move (`+refspec` or `--force`).
     pub force: bool,
+    /// One of all tags (`--tags`). If another one is for the same remote ref, that one counts.
+    pub implied: bool,
+}
+
+impl PushSpec {
+    /// Push the local ref `full`, which points to `id`, to `dst`.
+    pub fn of_ref(full: &str, id: ObjectId, dst: &str) -> PushSpec {
+        PushSpec {
+            src: Some(id),
+            src_ref: Some(full.to_owned()),
+            src_label: crate::refs::shorten(full).to_owned(),
+            dst: dst.to_owned(),
+            ..Default::default()
+        }
+    }
 }
 
 /// How to push.
@@ -69,6 +84,8 @@ pub enum RefStatus {
 #[derive(Debug, Clone)]
 pub struct RefResult {
     pub dst: String,
+    /// The local ref that the source is, if it is one ([`PushSpec::src_ref`]).
+    pub src_ref: Option<String>,
     pub src_label: String,
     pub old: Option<ObjectId>,
     pub new: Option<ObjectId>,
@@ -422,11 +439,12 @@ impl Repo {
             quiet: has_cap("quiet"),
             outcome: PushOutcome { remote: remote_name.to_owned(), url: url_display, ..Default::default() },
         };
-        for (spec, dst) in specs.iter().zip(destinations(specs, &remote_refs, remote_name)?) {
+        for (spec, dst) in destinations(specs, &remote_refs, remote_name)? {
             let old = remote_refs.get(&dst).copied();
             let fetched = tracking_ref(remote_name, &dst).map(|t| self.ref_target(&t)).transpose()?.flatten();
             let mut result = RefResult {
                 dst,
+                src_ref: spec.src_ref.clone(),
                 src_label: spec.src_label.clone(),
                 old,
                 new: spec.src,
@@ -611,22 +629,67 @@ impl PushPlan<'_> {
 
 /// The refs that `specs` change on `remote`, which has the refs `there`.
 ///
-/// What a push does on a remote can't be undone. So if one of the names is wrong, nothing is pushed at all, as in Git.
-fn destinations(specs: &[PushSpec], there: &BTreeMap<String, ObjectId>, remote: &str) -> Result<Vec<String>> {
+/// What a push does on a remote can't be undone. So if one of the names is wrong, or could mean several refs, nothing is pushed
+/// at all, as in Git.
+fn destinations<'s>(
+    specs: &'s [PushSpec],
+    there: &BTreeMap<String, ObjectId>,
+    remote: &str,
+) -> Result<Vec<(&'s PushSpec, String)>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for spec in specs {
-        let dst = full_remote_name(&spec.dst, spec.src_ref.as_deref());
-        // (Git only looks up short names. A full one that isn't there has nothing to delete.)
-        if spec.src.is_none() && dst != spec.dst && !there.contains_key(&dst) {
-            bail!("there is no '{}' to delete on '{remote}', so nothing was changed there", spec.dst);
-        }
-        if !seen.insert(dst.clone()) {
+        let name = &spec.dst;
+        let dst = match &refs_named(name, |full| Ok(there.contains_key(full)))?[..] {
+            [full] => full.clone(),
+            // A full name is clear, also if there is nothing to delete.
+            [] if name.starts_with("refs/") => name.clone(),
+            [] if spec.src.is_none() => {
+                bail!("there is no '{name}' to delete on '{remote}', so nothing was changed there")
+            }
+            // It gets to be there what the source is here.
+            [] => match spec.src_ref.as_deref().unwrap_or_default() {
+                src if src.starts_with("refs/heads/") => format!("refs/heads/{name}"),
+                src if src.starts_with("refs/tags/") => format!("refs/tags/{name}"),
+                _ => bail!(
+                    "there is no '{name}' on '{remote}' yet, and '{}' is neither a branch nor a tag, so nothing was \
+                     changed there\n  hint: say what it should be: refs/heads/{name} or refs/tags/{name}",
+                    spec.src_label
+                ),
+            },
+            several => bail!(
+                "'{name}' is more than one ref on '{remote}', so nothing was changed there\n  \
+                 hint: say which one is meant: {}",
+                several.join(" or ")
+            ),
+        };
+        if seen.insert(dst.clone()) {
+            out.push((spec, dst));
+        } else if !spec.implied {
             bail!("'{dst}' is given twice, so nothing was changed on '{remote}'");
         }
-        out.push(dst);
     }
     Ok(out)
+}
+
+/// The refs that `name` can mean, of those that exist: as in Git, `x` is `refs/x`, `refs/tags/x` or `refs/heads/x`, and only if
+/// there is none of them, a remote-tracking ref.
+fn refs_named(name: &str, exists: impl Fn(&str) -> Result<bool>) -> Result<Vec<String>> {
+    if name.starts_with("refs/") {
+        return Ok(if exists(name)? { vec![name.to_owned()] } else { Vec::new() });
+    }
+    let mut found = Vec::new();
+    for full in [format!("refs/{name}"), format!("refs/tags/{name}"), format!("refs/heads/{name}")] {
+        if exists(&full)? {
+            found.push(full);
+        }
+    }
+    for full in [format!("refs/remotes/{name}"), format!("refs/remotes/{name}/HEAD")] {
+        if found.is_empty() && exists(&full)? {
+            found.push(full);
+        }
+    }
+    Ok(found)
 }
 
 /// `refs/heads/x` on remote `origin` is tracked locally as `refs/remotes/origin/x`.
@@ -640,7 +703,8 @@ pub fn parse_refspec(repo: &Repo, refspec: &str) -> Result<PushSpec> {
         Some(s) => (true, s),
         None => (false, refspec),
     };
-    let (src, dst) = match spec.split_once(':') {
+    // (The source can have a colon, too: `HEAD:a.txt`.)
+    let (src, dst) = match spec.rsplit_once(':') {
         Some((s, d)) => (s, Some(d)),
         None => (spec, None),
     };
@@ -657,48 +721,61 @@ pub fn parse_refspec(repo: &Repo, refspec: &str) -> Result<PushSpec> {
         }
         None => {}
     }
-    if src.is_empty() {
-        let dst = dst.unwrap_or_default().to_owned();
-        return Ok(PushSpec { src: None, src_ref: None, src_label: String::new(), dst, force });
-    }
-    let src_ref = if src == "HEAD" {
-        match repo.head_state()? {
-            crate::HeadState::Branch { name, .. } => Some(name.to_str_lossy().into_owned()),
-            crate::HeadState::Detached(_) if dst.is_none() => {
-                bail!("HEAD is detached; name the destination, e.g. HEAD:refs/heads/topic")
-            }
-            crate::HeadState::Detached(_) => None,
+    let source = if src.is_empty() { PushSpec::default() } else { source(repo, src)? };
+    let dst = match dst {
+        Some(dst) => dst.to_owned(),
+        None if !source.dst.is_empty() => source.dst.clone(),
+        None if source.src_label == "HEAD" => {
+            bail!("HEAD is detached; name the destination, e.g. HEAD:refs/heads/topic")
         }
-    } else if repo.ref_target(&format!("refs/heads/{src}"))?.is_some() {
-        Some(format!("refs/heads/{src}"))
-    } else if repo.ref_target(&format!("refs/tags/{src}"))?.is_some() {
-        Some(format!("refs/tags/{src}"))
-    } else if src.starts_with("refs/") {
-        Some(src.to_owned())
-    } else {
-        None
+        None => bail!("'{src}' is not a branch or tag; give a destination like {src}:refs/heads/<name>"),
     };
-    let dst = match (dst, &src_ref) {
-        (Some(dst), _) => dst.to_owned(),
-        (None, Some(full)) => full.clone(),
-        // A commit-ish (e.g. a hash) requires an explicit destination.
-        (None, None) => bail!("'{src}' is not a branch or tag; give a destination like {src}:refs/heads/<name>"),
-    };
-    let name = src_ref.as_deref().unwrap_or(src);
-    let id = repo.rev_parse(name)?;
-    Ok(PushSpec { src: Some(id), src_label: crate::refs::shorten(name).to_owned(), src_ref, dst, force })
+    Ok(PushSpec { dst, force, ..source })
 }
 
-/// Expand a short destination like `main` into `refs/heads/main` (or `refs/tags/x` when the
-/// source is a tag).
-fn full_remote_name(dst: &str, src_ref: Option<&str>) -> String {
-    if dst.starts_with("refs/") {
-        dst.to_owned()
-    } else if src_ref.is_some_and(|src| src.starts_with("refs/tags/")) {
-        format!("refs/tags/{dst}")
-    } else {
-        format!("refs/heads/{dst}")
+/// What `src`, the source of a refspec, is here. `dst` is the ref of the same name, if that says where to push it.
+fn source(repo: &Repo, src: &str) -> Result<PushSpec> {
+    if src == "HEAD" || src == "@" {
+        return match repo.head_state()? {
+            crate::HeadState::Detached(id) => {
+                Ok(PushSpec { src: Some(id), src_label: "HEAD".into(), ..Default::default() })
+            }
+            crate::HeadState::Branch { name, target } => {
+                let full = name.to_str_lossy();
+                let Some(id) = target else {
+                    bail!("'{}' has no commits yet, so there is nothing to push", crate::refs::shorten(&full));
+                };
+                Ok(PushSpec::of_ref(&full, id, &full))
+            }
+        };
     }
+    let is_name = gix::validate::reference::name_partial(src.into()).is_ok();
+    let found = if is_name { refs_named(src, |full| Ok(local_ref(repo, full)?.is_some()))? } else { Vec::new() };
+    match &found[..] {
+        [] => Ok(PushSpec { src: Some(repo.rev_parse(src)?), src_label: src.to_owned(), ..Default::default() }),
+        [full] => {
+            let (id, leads_to) = local_ref(repo, full)?.with_context(|| format!("'{full}' is gone"))?;
+            // (Git would push `origin/main` as `refs/remotes/origin/main`, which is hardly ever what is meant.)
+            let is_clear = src.starts_with("refs/") || !full.starts_with("refs/remotes/");
+            Ok(PushSpec::of_ref(full, id, if is_clear { &leads_to } else { "" }))
+        }
+        several => bail!("'{src}' is more than one ref here\n  hint: say which one is meant: {}", several.join(" or ")),
+    }
+}
+
+/// The local ref `full`: its object, and its name, or for a symbolic one the name of the ref that it leads to.
+fn local_ref(repo: &Repo, full: &str) -> Result<Option<(ObjectId, String)>> {
+    // (`refs/stash` and others of one level aren't pushed by their names.)
+    let Some((kind, _)) = full.strip_prefix("refs/").and_then(|rest| rest.split_once('/')) else { return Ok(None) };
+    let Some(mut found) = repo.git.try_find_reference(full)? else { return Ok(None) };
+    // Where the case of file names doesn't matter, `refs/heads/MAIN` also finds the file of `refs/heads/main`. But on the
+    // remote it would be another branch.
+    let refs = repo.git.references()?;
+    if !refs.prefixed(format!("refs/{kind}/").as_str())?.flatten().any(|r| r.name().as_bstr() == full) {
+        return Ok(None);
+    }
+    let id = found.follow_to_object()?.detach();
+    Ok(Some((id, found.name().as_bstr().to_str_lossy().into_owned())))
 }
 
 #[cfg(test)]
@@ -736,23 +813,92 @@ mod tests {
         assert_eq!(read("+HEAD:x").unwrap(), (main, "x".into(), true));
     }
 
-    /// `destinations` of `<source ref>:<destination>` (nothing before the colon deletes), on a remote with these refs.
+    /// The source is one ref here, or something else that has an object. Without a colon it goes to the same name.
+    #[test]
+    fn a_source_is_one_local_ref_or_an_expression() {
+        let fx = Fixture::new();
+        let [old, new] = ["one\n", "two\n"].map(|text| {
+            fx.commit(&[("a", text)]);
+            fx.repo.rev_parse("HEAD").unwrap()
+        });
+        for (name, id) in [
+            ("refs/heads/topic", old),
+            ("refs/heads/both", old),
+            ("refs/tags/both", new),
+            ("refs/tags/v1", old),
+            ("refs/foo/x", old),
+            ("refs/remotes/origin/main", old),
+            ("refs/remotes/origin/topic", new),
+            ("refs/remotes/topic", new),
+            ("refs/stash", new),
+            ("refs/topic", new),
+        ] {
+            fx.repo.set_ref(name, id, None, "").unwrap();
+        }
+        let read = |refspec: &str| match parse_refspec(&fx.repo, refspec) {
+            Ok(s) => Ok((s.src_ref.unwrap_or_default(), s.dst, s.src.unwrap())),
+            Err(err) => Err(err.to_string()),
+        };
+        for (refspec, src_ref, dst, id) in [
+            ("main", "refs/heads/main", "refs/heads/main", new),
+            ("@", "refs/heads/main", "refs/heads/main", new),
+            ("@:x", "refs/heads/main", "x", new),
+            ("topic", "refs/heads/topic", "refs/heads/topic", old),
+            ("heads/topic", "refs/heads/topic", "refs/heads/topic", old),
+            ("heads/both", "refs/heads/both", "refs/heads/both", old),
+            ("tags/both", "refs/tags/both", "refs/tags/both", new),
+            ("refs/heads/both", "refs/heads/both", "refs/heads/both", old),
+            ("v1", "refs/tags/v1", "refs/tags/v1", old),
+            ("v1:v2", "refs/tags/v1", "v2", old),
+            ("foo/x", "refs/foo/x", "refs/foo/x", old),
+            ("origin/topic:x", "refs/remotes/origin/topic", "x", new),
+            ("refs/remotes/origin/main", "refs/remotes/origin/main", "refs/remotes/origin/main", old),
+            // No refs, but there is an object.
+            ("main~1:x", "", "x", old),
+            ("stash:x", "", "x", new),
+            (&format!("{old}:refs/heads/x"), "", "refs/heads/x", old),
+        ] {
+            assert_eq!(read(refspec).unwrap(), (src_ref.to_owned(), dst.to_owned(), id), "{refspec}");
+        }
+        let blob = fx.repo.rev_parse("HEAD:a").unwrap();
+        assert_eq!(read("HEAD:a:refs/tags/a").unwrap(), (String::new(), "refs/tags/a".into(), blob));
+        for (refspec, says) in [
+            ("both", "'both' is more than one ref here"),
+            ("both", "refs/tags/both or refs/heads/both"),
+            ("both:x", "'both' is more than one ref here"),
+            ("nosuch", "unknown revision 'nosuch'"),
+            ("refs/heads/nosuch:x", "unknown revision 'refs/heads/nosuch'"),
+            ("main~9:x", "unknown revision 'main~9'"),
+            ("main~1", "'main~1' is not a branch or tag; give a destination"),
+            ("stash", "'stash' is not a branch or tag; give a destination"),
+            ("origin/main", "'origin/main' is not a branch or tag; give a destination"),
+            // On Windows and macOS, this finds the file of `main`.
+            ("MAIN", "'MAIN'"),
+            ("refs/heads/MAIN", "'refs/heads/MAIN'"),
+        ] {
+            let err = read(refspec).unwrap_err();
+            assert!(err.contains(says), "{refspec}: {err}");
+        }
+    }
+
+    /// `destinations` of `<source>:<destination>` on a remote with these refs. The source is a ref with its full name, something
+    /// else (`HEAD~1`), or empty to delete.
     fn dsts(there: &[&str], specs: &[&str]) -> Result<String, String> {
         let id = ObjectId::null(gix::hash::Kind::Sha1);
         let there = there.iter().map(|name| ((*name).to_owned(), id)).collect();
         let spec = |spec: &&str| {
             let (src, dst) = spec.split_once(':').unwrap();
-            let src_ref = (!src.is_empty()).then(|| src.to_owned());
             PushSpec {
-                src: src_ref.as_ref().map(|_| id),
-                src_ref,
+                src: (!src.is_empty()).then_some(id),
+                src_ref: src.starts_with("refs/").then(|| src.to_owned()),
                 src_label: src.into(),
                 dst: dst.into(),
-                force: false,
+                ..Default::default()
             }
         };
         let specs: Vec<_> = specs.iter().map(spec).collect();
-        destinations(&specs, &there, "origin").map(|dsts| dsts.join(" ")).map_err(|err| err.to_string())
+        let dsts = destinations(&specs, &there, "origin").map_err(|err| err.to_string())?;
+        Ok(dsts.into_iter().map(|(_, dst)| dst).collect::<Vec<_>>().join(" "))
     }
 
     #[test]
@@ -769,6 +915,61 @@ mod tests {
         ] {
             let err = dsts(THERE, specs).unwrap_err();
             assert!(err.starts_with(why) && err.contains("nothing was changed"), "{specs:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_short_destination_is_what_the_remote_has() {
+        const THERE: &[&str] = &[
+            "HEAD",
+            "refs/heads/main",
+            "refs/heads/both",
+            "refs/tags/both",
+            "refs/tags/v1",
+            "refs/heads/a/b",
+            "refs/foo/x",
+            "refs/one",
+            "refs/remotes/main",
+            "refs/remotes/up/main",
+            "refs/remotes/far/HEAD",
+        ];
+        for (spec, dst) in [
+            ("refs/heads/x:main", "refs/heads/main"),
+            ("refs/tags/x:main", "refs/heads/main"),
+            ("HEAD~1:main", "refs/heads/main"),
+            ("refs/heads/x:heads/main", "refs/heads/main"),
+            ("refs/heads/x:v1", "refs/tags/v1"),
+            (":v1", "refs/tags/v1"),
+            (":tags/both", "refs/tags/both"),
+            (":heads/both", "refs/heads/both"),
+            (":refs/heads/both", "refs/heads/both"),
+            ("refs/heads/x:foo/x", "refs/foo/x"),
+            (":one", "refs/one"),
+            // Only if nothing else has the name.
+            (":up/main", "refs/remotes/up/main"),
+            (":far", "refs/remotes/far/HEAD"),
+            // They aren't there yet.
+            ("refs/heads/x:new", "refs/heads/new"),
+            ("refs/tags/x:new", "refs/tags/new"),
+            ("refs/heads/x:b", "refs/heads/b"),
+            ("refs/heads/x:heads/new", "refs/heads/heads/new"),
+            ("refs/heads/x:HEAD", "refs/heads/HEAD"),
+            ("HEAD~1:refs/heads/new", "refs/heads/new"),
+            ("refs/heads/x:refs/for/main", "refs/for/main"),
+        ] {
+            assert_eq!(dsts(THERE, &[spec]).unwrap(), dst, "{spec}");
+        }
+        for (spec, says) in [
+            ("refs/heads/x:both", "'both' is more than one ref on 'origin', so nothing was changed there"),
+            (":both", "hint: say which one is meant: refs/tags/both or refs/heads/both"),
+            ("HEAD~1:new", "there is no 'new' on 'origin' yet, and 'HEAD~1' is neither a branch nor a tag"),
+            ("HEAD~1:new", "hint: say what it should be: refs/heads/new or refs/tags/new"),
+            ("refs/remotes/origin/x:new", "is neither a branch nor a tag"),
+            (":HEAD", "there is no 'HEAD' to delete"),
+            (":b", "there is no 'b' to delete"),
+        ] {
+            let err = dsts(THERE, &["refs/heads/x:other", spec]).unwrap_err();
+            assert!(err.contains(says), "{spec}: {err}");
         }
     }
 

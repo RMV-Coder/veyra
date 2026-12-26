@@ -219,8 +219,7 @@ fn default_specs(repo: &Repo, remote: &str, branch: Option<&str>, force: bool) -
         ),
     };
     let dst = if to.starts_with("refs/") { to } else { format!("refs/heads/{to}") };
-    let src_ref = Some(format!("refs/heads/{branch}"));
-    Ok(vec![PushSpec { src: Some(tip), src_ref, src_label: branch.to_owned(), dst, force }])
+    Ok(vec![PushSpec { force, ..PushSpec::of_ref(&format!("refs/heads/{branch}"), tip, &dst) }])
 }
 
 /// The remote that `push` goes to with these arguments on this `branch`, and what it sends there.
@@ -268,10 +267,7 @@ fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(S
     if args.tags {
         for (name, id) in repo.tags()? {
             let full = format!("refs/tags/{name}");
-            if !specs.iter().any(|s| s.dst == full) {
-                let src_ref = Some(full.clone());
-                specs.push(PushSpec { src: Some(id), src_ref, src_label: name, dst: full, force: args.force });
-            }
+            specs.push(PushSpec { force: args.force, implied: true, ..PushSpec::of_ref(&full, id, &full) });
         }
     }
     Ok((remote, specs))
