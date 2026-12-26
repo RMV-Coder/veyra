@@ -1,7 +1,4 @@
-//! Remotes: configuration, fetch and clone (through gitoxide's protocol implementation).
-//!
-//! Push is not implemented yet: gitoxide does not provide it, and Veyra will build it on
-//! `gix-protocol` in Phase 2 (see docs/ROADMAP.md).
+//! Remotes: configuration, fetch and clone (through gitoxide's protocol implementation). Push is in [`crate::push`].
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -98,6 +95,23 @@ impl Repo {
         Ok(())
     }
 
+    /// The configured remote `name`.
+    pub(crate) fn find_remote(&self, name: &str) -> Result<gix::Remote<'_>> {
+        use gix::refspec::parse::Operation;
+        self.git.find_remote(name).map_err(|err| {
+            // gitoxide reads all refspecs of the remote, but doesn't say which one is wrong.
+            for (key, operation) in [("fetch", Operation::Fetch), ("push", Operation::Push)] {
+                let setting = format!("remote.{name}.{key}");
+                for refspec in self.config_strings(&setting) {
+                    if let Err(err) = gix::refspec::parse(refspec.as_str().into(), operation) {
+                        return anyhow!("{setting} is '{refspec}', which isn't a valid refspec: {err}");
+                    }
+                }
+            }
+            anyhow!("no such remote '{name}': {err}")
+        })
+    }
+
     /// Fetch from `remote` (or the default remote) using its configured refspecs.
     pub fn fetch(&self, remote: Option<&str>) -> Result<FetchSummary> {
         self.fetch_with(remote, Depth::Unchanged)
@@ -113,12 +127,10 @@ impl Repo {
             let updated_refs = self.fetch_partial(&promisor)?;
             return Ok(FetchSummary { remote: promisor, updated_refs });
         }
-        let remote = match remote {
-            Some(name) => self.git.find_remote(name).map_err(|e| anyhow!("no such remote '{name}': {e}"))?,
-            None => self
-                .git
-                .find_default_remote(gix::remote::Direction::Fetch)
-                .ok_or_else(|| anyhow!("no remote configured\n  hint: veyra remote add origin <url>"))??,
+        let default = self.git.remote_default_name(gix::remote::Direction::Fetch).map(|name| name.to_string());
+        let remote = match remote.or(default.as_deref()) {
+            Some(name) => self.find_remote(name)?,
+            None => bail!("no remote configured\n  hint: veyra remote add origin <url>"),
         };
         let name =
             remote.name().map(|n| n.as_bstr().to_str_lossy().into_owned()).unwrap_or_else(|| "(anonymous)".into());
@@ -152,8 +164,9 @@ impl Repo {
     /// The refs a remote advertises (`git ls-remote`): `(name, id, peeled id of a tag)`.
     /// `remote` is a configured remote's name or a URL.
     pub fn remote_refs(&self, remote: &str) -> Result<Vec<RemoteRef>> {
-        let handle = match self.git.find_remote(remote) {
+        let handle = match self.find_remote(remote) {
             Ok(r) => r,
+            Err(err) if self.git.remote_names().iter().any(|name| name == remote) => return Err(err),
             Err(_) => {
                 self.git.remote_at(remote).map_err(|e| anyhow!("'{remote}' is neither a remote nor a URL: {e}"))?
             }

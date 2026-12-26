@@ -453,7 +453,7 @@ impl Repo {
     pub fn plan_push(&self, remote_name: &str, specs: &[PushSpec], options: &PushOptions) -> Result<PushPlan<'_>> {
         use gix::protocol::transport::client::blocking_io::connect;
 
-        let remote = self.git.find_remote(remote_name).map_err(|e| anyhow!("no such remote '{remote_name}': {e}"))?;
+        let remote = self.find_remote(remote_name)?;
         let url = remote
             .url(gix::remote::Direction::Push)
             .ok_or_else(|| anyhow!("remote '{remote_name}' has no URL"))?

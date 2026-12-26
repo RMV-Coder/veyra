@@ -102,7 +102,7 @@ impl Repo {
     }
 
     fn remote_url(&self, name: &str) -> Result<gix::Url> {
-        let remote = self.git.find_remote(name).map_err(|e| anyhow!("no such remote '{name}': {e}"))?;
+        let remote = self.find_remote(name)?;
         Ok(remote.url(gix::remote::Direction::Fetch).ok_or_else(|| anyhow!("remote '{name}' has no URL"))?.to_owned())
     }
 

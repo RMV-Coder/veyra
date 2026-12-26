@@ -1920,6 +1920,28 @@ fn push_remembers_what_the_remote_has_already_like_git() {
     assert_all(cases, |(before, command)| push_differs_from_git(&env, before, &[], command));
 }
 
+/// With a refspec in the config that isn't valid, everything with the remote fails, as in Git. It said that there is no such
+/// remote.
+#[test]
+fn an_invalid_refspec_in_the_config_is_named() {
+    require_git!();
+    let env = feature_from_main();
+    for (setting, value) in [("remote.origin.push", "feature:"), ("remote.origin.fetch", "main:a..b")] {
+        env.git(&["config", "--add", setting, value]);
+        for command in ["fetch", "fetch origin", "push origin HEAD", "pull origin main", "ls-remote origin"] {
+            let args: Vec<_> = command.split(' ').collect();
+            assert!(!git_cmd(&env, &args).output().unwrap().status.success(), "{command}");
+            env.veyra(&args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(format!("{setting} is '{value}'")))
+                .stderr(predicate::str::contains("no such remote").not());
+        }
+        env.git(&["config", "--unset", setting, value]);
+    }
+    env.veyra(&["fetch", "nosuch"]).assert().failure().stderr(predicate::str::contains("no such remote 'nosuch'"));
+}
+
 #[test]
 fn undo_refuses_to_silently_unpublish_pushed_commits() {
     require_git!();

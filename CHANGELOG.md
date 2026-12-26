@@ -41,6 +41,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   that isn't pushed at all, Veyra warns. As before, a lease also counts together with `--force`.
 - **Fixed: `push` left the remote-tracking branch as it was if the remote had the commit already,** because somebody else had
   pushed it, for example. `origin/topic` is updated now, as in Git.
+- **Fixed: "no such remote 'origin'" if a refspec in the config isn't valid.** `fetch`, `pull`, `push` and `ls-remote` now name
+  the setting, such as `remote.origin.push`, and its value.
 
 ## 1.3.38
 
