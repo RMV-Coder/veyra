@@ -3,6 +3,11 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.4.1
+
+- **Fixed:** the tests pass with Git 2.55, too, where `git show <commit> -- <path>` also shows commits that don't change the path (Git
+  2.56 took that back). For this reason 1.4.0 was tagged but has no binaries: this is the first release with what it lists below.
+
 ## 1.4.0
 
 The options of Git that daily work needs most, 35 command lines that Veyra refused until now. The suite runs each of them with
