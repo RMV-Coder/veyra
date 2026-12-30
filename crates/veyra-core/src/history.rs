@@ -25,7 +25,7 @@ pub struct DescribeOptions {
 
 /// Commits reachable from `tip` but not from any of `hidden`.
 fn count_between(repo: &Repo, tip: ObjectId, hidden: &[ObjectId]) -> Result<usize> {
-    Ok(repo.git.rev_walk([tip]).with_hidden(hidden.iter().copied()).all()?.count())
+    Ok(repo.commits_since(&[tip], hidden)?.len())
 }
 
 impl Repo {
@@ -355,13 +355,7 @@ impl Repo {
                 bail!("good commit {} is not an ancestor of the bad commit {}", crate::short(g), crate::short(&bad));
             }
         }
-        let candidates: Vec<ObjectId> = self
-            .git
-            .rev_walk([bad])
-            .with_hidden(good.iter().copied())
-            .all()?
-            .map(|i| i.map(|i| i.id))
-            .collect::<Result<_, _>>()?;
+        let candidates = self.commits_since(&[bad], &good)?;
         let testable: Vec<ObjectId> = candidates.iter().copied().filter(|c| *c != bad && !skip.contains(c)).collect();
         if testable.is_empty() {
             let rest: Vec<ObjectId> = candidates.iter().copied().filter(|c| *c != bad && skip.contains(c)).collect();
@@ -371,8 +365,22 @@ impl Repo {
         let n = candidates.len();
         let mut best = (0usize, testable[testable.len() / 2]);
         if n <= 2000 {
+            let numbers: HashMap<ObjectId, usize> = candidates.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+            let mut parents: Vec<Vec<usize>> = Vec::with_capacity(n);
+            for c in &candidates {
+                parents.push(self.commit_info(*c)?.parents.iter().filter_map(|p| numbers.get(p).copied()).collect());
+            }
+            // For which commit each candidate was last counted.
+            let mut counted = vec![usize::MAX; n];
             for c in &testable {
-                let reach = count_between(self, *c, &good)?;
+                let start = numbers[c];
+                let (mut reach, mut todo) = (0, vec![start]);
+                while let Some(i) = todo.pop() {
+                    if std::mem::replace(&mut counted[i], start) != start {
+                        reach += 1;
+                        todo.extend(&parents[i]);
+                    }
+                }
                 let score = reach.min(n - reach);
                 if score > best.0 {
                     best = (score, *c);

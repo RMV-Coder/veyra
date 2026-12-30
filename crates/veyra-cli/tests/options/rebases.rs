@@ -4,8 +4,7 @@ use super::*;
 
 /// `main` (checked out) has three commits more than `base`, `side` has two in `b`, and `conf` changed `a`, too.
 fn rebase_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.steps(&["a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc side", "b=1", "commit -qam one", "b=2", "commit -qam two"]);
     env.steps(&["switch -qc conf base", "a=conf", "commit -qam conf"]);
@@ -25,8 +24,7 @@ fn rebase_env() -> Env {
 /// `topic` (checked out) began at `up`, its upstream, which has dropped `old` since, and got `new`. `mine` is its only commit
 /// of its own.
 fn forced_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.steps(&["a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc up", "a=old", "commit -qam old", "switch -qc topic", "b=mine", "commit -qam mine"]);
     env.steps(&["switch -q up", "reset -q --hard HEAD~1", "k=new", "commit -qam new", "switch -q topic"]);
@@ -36,8 +34,8 @@ fn forced_env() -> Env {
 
 /// The same with a remote: `../o.git` was force-pushed, but that isn't fetched yet.
 fn forced_remote_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false", "init -q --bare ../o.git"]);
+    let env = new_env();
+    env.steps(&["init -q --bare ../o.git"]);
     env.steps(&["remote add origin ../o.git", "a=base", "b=base", "k=base", "add .", "commit -qm base"]);
     env.steps(&["a=old", "commit -qam old", "push -q -u origin main", "b=mine", "commit -qam mine"]);
     env.steps(&["switch -qc new HEAD~2", "k=new", "commit -qam new", "push -q -f ../o.git new:main"]);
@@ -143,6 +141,37 @@ fn rebase_leaves_out_what_the_upstream_dropped() {
         env.go(before);
         env.go(&["v sync"]);
         assert_eq!(env.git(&["log", "--format=%s"]), "mine\nold\nnew\nbase\n", "{before:?}");
+    }
+}
+
+/// Commits often have the same second, after a rebase for example, and a clock can be wrong. What is replayed doesn't depend on
+/// that.
+#[test]
+fn rebase_goes_by_the_history_and_not_by_the_time() {
+    require_git!();
+    for times in [[0, 0, 0, 0, 0, 0], [5, 4, 6, 7, 8, 9], [9, 1, 2, 3, 4, 5]] {
+        let env = new_env();
+        let mut times = times.into_iter();
+        let mut commit = |steps: &[&str], file: &str, message: &str| {
+            env.steps(steps);
+            env.steps(&[file, "add ."]);
+            let time = format!("{} +0000", 1_700_000_000 + times.next().unwrap());
+            let out = git_cmd(&env, &["commit", "-qm", message]).env("GIT_COMMITTER_DATE", time).output().unwrap();
+            assert!(out.status.success(), "{}", said(&out));
+        };
+        commit(&["a=base"], "b=base", "base");
+        commit(&["switch -qc side"], "b=1", "one");
+        commit(&[], "b=2", "two");
+        commit(&["switch -q main"], "a=main", "main");
+        commit(&[], "n=n", "n");
+        commit(&[], "k=k", "k");
+        let env = without_examples(env);
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "rebase side"),
+            (&["merge -q --no-edit side"], "rebase side"),
+            (&["switch -q side"], "rebase main"),
+        ];
+        in_parallel(cases, |(before, line)| wrong(&env, before, line));
     }
 }
 
@@ -299,8 +328,8 @@ fn rebase_quit_leaves_head() {
 /// `main` (checked out) and `../o.git` both have a commit that the other one doesn't have. `behind` only lacks that one, `same`
 /// lacks nothing, `ahead` has more, `clash` conflicts, and `free` has no upstream. Nothing is fetched yet.
 fn pull_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false", "init -q --bare ../o.git"]);
+    let env = new_env();
+    env.steps(&["init -q --bare ../o.git"]);
     env.steps(&["remote add origin ../o.git", "a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc side", "b=side", "commit -qam side", "switch -qc third base", "c=c", "add c"]);
     env.steps(&["commit -qm third", "switch -q main", "a=one", "commit -qam one", "push -q origin main"]);

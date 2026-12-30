@@ -305,16 +305,7 @@ impl Repo {
 impl Repo {
     /// How many commits `a` has that `b` doesn't (ahead), and vice versa (behind).
     pub fn ahead_behind(&self, a: ObjectId, b: ObjectId) -> Result<(usize, usize)> {
-        let count = |from: ObjectId, hide: ObjectId| -> Result<usize> {
-            let walk = self.git.rev_walk([from]).with_hidden([hide]).all()?;
-            let mut n = 0;
-            for info in walk {
-                info.map_err(|e| anyhow!("history traversal failed: {e}"))?;
-                n += 1;
-            }
-            Ok(n)
-        };
-        Ok((count(a, b)?, count(b, a)?))
+        Ok((self.commits_since(&[a], &[b])?.len(), self.commits_since(&[b], &[a])?.len()))
     }
 }
 

@@ -823,11 +823,10 @@ impl Repo {
         let head = self.head_commit_id()?.context("cannot rebase an unborn branch")?;
         let mut parents: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         let mut children: HashMap<ObjectId, usize> = HashMap::new();
-        for info in self.git.rev_walk([head]).with_hidden(upstreams.iter().copied()).all()? {
-            let info = info.map_err(|e| anyhow!("history traversal failed: {e}"))?;
-            let of_it: Vec<ObjectId> = info.parent_ids().map(|id| id.detach()).collect();
+        for id in self.commits_since(&[head], upstreams)? {
+            let of_it = self.commit_info(id)?.parents;
             of_it.iter().for_each(|id| *children.entry(*id).or_default() += 1);
-            parents.insert(info.id, of_it);
+            parents.insert(id, of_it);
         }
         // Newest first: a commit comes after all of its children, and what led to the last parent comes first.
         let mut out = Vec::new();

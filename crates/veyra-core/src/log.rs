@@ -184,6 +184,16 @@ impl Repo {
         Ok(entries)
     }
 
+    /// The commits that can be reached from `tips`, but not from `hidden`, the newest first.
+    ///
+    /// Where one commit too many would be wrong, `with_hidden` of gitoxide isn't enough: it can miss that a commit is hidden if
+    /// that one is as new as what came after it, or newer. After a rebase, many commits have the same second.
+    pub fn commits_since(&self, tips: &[ObjectId], hidden: &[ObjectId]) -> Result<Vec<ObjectId>> {
+        let revisions = Revisions { tips: tips.to_vec(), hidden: hidden.to_vec(), ..Default::default() };
+        let entries = self.log_query(&LogQuery { revisions, ..Default::default() })?;
+        Ok(entries.into_iter().map(|entry| entry.id).collect())
+    }
+
     /// The history of `tips`, the newest commit first. `limit` caps the count.
     pub fn log(&self, tips: &[ObjectId], limit: Option<usize>) -> Result<Vec<CommitInfo>> {
         let revisions = Revisions { tips: tips.to_vec(), ..Default::default() };
@@ -666,6 +676,34 @@ mod tests {
             history.log(LogQuery { revisions: history.revisions(&[other], &[80]), ..Default::default() }),
             [other]
         );
+    }
+
+    /// What is on both sides is on neither, also if it is as new as what came after it, or newer.
+    #[test]
+    fn what_both_sides_have_does_not_depend_on_the_time() {
+        for (base_time, times) in
+            [(0, [0; 6]), (5, [4, 6, 7, 8, 9, 10]), (9, [1, 2, 3, 4, 5, 6]), (0, [1, 2, 3, 4, 5, 6])]
+        {
+            // base - one - two (side) - merge (HEAD)
+            //     \ x - y - z ----------/
+            let mut history = History::new();
+            let base = history.commit(base_time, &[], &[]);
+            let one = history.commit(times[0], &[base], &[]);
+            let side = history.commit(times[1], &[one], &[]);
+            let x = history.commit(times[2], &[base], &[]);
+            let y = history.commit(times[3], &[x], &[]);
+            let z = history.commit(times[4], &[y], &[]);
+            let merge = history.commit(times[5], &[z, side], &[]);
+            let (repo, id) = (&history.repo, |n: usize| history.commits[n]);
+            std::fs::write(repo.git_dir().join("HEAD"), format!("{}\n", id(merge))).unwrap();
+
+            let numbers = |ids: Vec<ObjectId>| ids.into_iter().map(|id| history.number(id)).collect::<Vec<_>>();
+            let what = format!("{base_time} {times:?}");
+            assert_eq!(numbers(repo.commits_to_replay(&[id(side)]).unwrap()), [x, y, z], "{what}");
+            assert_eq!(repo.ahead_behind(id(merge), id(side)).unwrap(), (4, 0), "{what}");
+            assert_eq!(repo.ahead_behind(id(z), id(side)).unwrap(), (3, 2), "{what}");
+            assert_eq!(repo.release_entries(id(merge), Some(id(side))).unwrap().len(), 3, "{what}");
+        }
     }
 
     #[test]

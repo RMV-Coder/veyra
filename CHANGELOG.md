@@ -66,6 +66,10 @@ Git and with Veyra and compares what is left behind. Two commands do something e
   to merge.
 - A merge of several branches of which one has all commits of the current branch doesn't name the latter as a parent of its
   own any more, as in Git.
+- If a commit that is on both sides had the same second as what came after it, which is common after a rebase, or a later one,
+  it could count as missing on the other side: `rebase` replayed it again, and the numbers of commits ahead and behind,
+  `describe`, `bisect` and the notes of a release were wrong.
+- `bisect` took long to choose the next commit in a range of many hundred commits.
 - A rebase keeps the commits that don't have to change instead of writing them again, and replays both sides of a merge one
   after the other, as in Git, and not mixed by date.
 

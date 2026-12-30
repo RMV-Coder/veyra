@@ -117,10 +117,9 @@ impl Repo {
 
     /// Commits in `tip` since `base` (all of history when `None`), classified.
     pub fn release_entries(&self, tip: ObjectId, base: Option<ObjectId>) -> Result<Vec<NoteEntry>> {
-        let walk = self.git.rev_walk([tip]).with_hidden(base).all()?;
         let mut out = Vec::new();
-        for info in walk {
-            let c = self.commit_info(info?.id)?;
+        for id in self.commits_since(&[tip], base.as_slice())? {
+            let c = self.commit_info(id)?;
             if c.parents.len() > 1 {
                 continue; // merge commits repeat what they merge
             }
@@ -287,11 +286,9 @@ impl Repo {
             Some(p) => self.previous_tag(p)?.map(|(_, id)| id),
             None => None,
         };
-        let walk = self.git.rev_walk([commit]).with_hidden(base).all()?;
         let (mut commits, mut good, mut unsigned) = (0, 0, 0);
         let mut bad = Vec::new();
-        for info in walk {
-            let id = info?.id;
+        for id in self.commits_since(&[commit], base.as_slice())? {
             commits += 1;
             match self.verify_commit(id)?.outcome {
                 Some(o) if o.valid => good += 1,
