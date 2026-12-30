@@ -50,10 +50,19 @@ fn arguments(line: &str) -> Vec<String> {
     args
 }
 
+/// A new repository that gets copied, with everything next to it. Git's maintenance goes on in the background after a commit or
+/// a push, with files that come and go, so there is none.
+fn new_env() -> Env {
+    let env = Env::new();
+    for setting in ["gc.auto 0", "maintenance.auto false", "receive.autogc false"] {
+        env.steps(&[&format!("config --global {setting}")]);
+    }
+    env
+}
+
 /// The repository in which the lines run, with `../remote.git`, `../x.patch`, a changed, a new and an ignored file.
 fn lines_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.write("a.txt", "one\ntwo\nthree\n");
     env.write(".gitignore", "ignored.txt\nout/\n");
     env.steps(&["b.txt=b", "dir/c.txt=c", "add .", "commit -qm one"]);
@@ -142,7 +151,8 @@ impl Env {
         // Where this is differs from copy to copy, and a clone next to it knows where the original of the copy was. In
         // settings, a backslash is written twice.
         for tmp in [self._tmp.path().canonicalize().unwrap(), self._tmp.path().to_owned()] {
-            let parent = tmp.parent().unwrap().to_string_lossy().into_owned();
+            // (On Windows, the first one is the long form of a name like `RUNNER~1`, with something in front of it.)
+            let parent = tmp.parent().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned();
             for separator in ["\\\\", "/", "\\"] {
                 let start = format!("{}{separator}.tmp", parent.replace('\\', separator));
                 while let Some(at) = out.find(&start) {
@@ -167,8 +177,10 @@ impl Env {
         let mut section = String::new();
         let mut settings = Vec::new();
         for line in read("config").lines().map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ")) {
-            // For a new repository, Git notes that links aren't possible, and Veyra how names are written.
-            if line.is_empty() || line.starts_with("symlinks =") || line.starts_with("precomposeunicode =") {
+            // For a new repository, Git notes that links aren't possible, and Veyra how names are written and that upper and
+            // lower case differ, which is the default.
+            let only_noted = ["symlinks =", "precomposeunicode =", "ignorecase = false"];
+            if line.is_empty() || only_noted.iter().any(|setting| line.starts_with(setting)) {
                 continue;
             }
             match line.starts_with('[') {

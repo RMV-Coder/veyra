@@ -11662,13 +11662,18 @@ fn in_parallel<T: Sync>(cases: &[T], check: impl Fn(&T) -> Vec<String> + Sync) {
     assert!(wrong.is_empty(), "{} in {} cases:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
 }
 
-/// The lines that differ, if any do.
+/// The lines that differ, if any do. That includes a line that is there more often on one side.
 fn different(what: String, veyra: &str, git: &str) -> Option<String> {
     let only = |a: &str, b: &str| {
-        a.lines()
-            .filter(|line| !b.lines().any(|other| other == *line))
-            .map(|l| format!("\n    {l}"))
-            .collect::<String>()
+        let mut others: Vec<&str> = b.lines().collect();
+        let mut found = String::new();
+        for line in a.lines() {
+            match others.iter().position(|other| *other == line) {
+                Some(i) => drop(others.swap_remove(i)),
+                None => found.push_str(&format!("\n    {line}")),
+            }
+        }
+        found
     };
     (veyra != git).then(|| format!("{what}\n  veyra:{}\n  git:{}", only(veyra, git), only(git, veyra)))
 }

@@ -6,8 +6,7 @@ use super::*;
 /// commit, `rewritten` has another one instead, `gone` was deleted and `new` was made. There are new tags on new commits (`v2`,
 /// `onside`) and on known ones (`old`, `oldnote`), `moved` is somewhere else, and `light` was deleted.
 fn fetch_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.steps(&["a=one", "add a", "commit -qm one", "a=two", "commit -qam two"]);
     env.steps(&["tag -a v1 -m v1", "tag light", "tag moved", "branch side", "branch gone", "branch x"]);
     env.steps(&["switch -qc rewritten", "r=r", "add r", "commit -qm r", "switch -q main"]);

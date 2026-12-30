@@ -5,8 +5,7 @@ use super::*;
 /// `main` changed `a` after `base`, `side` changed `b` (merges cleanly), `conf` changed `a` in another way. `ahead` is one
 /// commit further than `main`. In `../o.git`, `main` is one commit (`k`) further than was fetched, and `gone` doesn't exist.
 fn daily_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.steps(&["a=base", "b=base", "k=base", "d/x=base", "d/y=base", ".gitignore=ignored"]);
     env.steps(&["add .", "commit -qm base", "switch -qc side", "b=side", "commit -qam side"]);
     env.steps(&["switch -qc conf main", "a=conf", "commit -qam conf"]);
@@ -322,6 +321,10 @@ fn orig_head_is_where_head_was() {
     assert_eq!(env.git(&["-C", "../w", "rev-parse", "ORIG_HEAD"]), env.git(&["rev-parse", "side@{1}"]));
 }
 
+/// What the standard for patterns leaves open. On macOS, Git uses the library of the system, which reads these in its own way.
+/// Veyra reads them on every system as Git does on the others.
+const OPEN_PATTERNS: [&str; 7] = [r"\(ab\) \1", r"(ab) \1", r"\<foo\>", r"\bfoo", r"\d", "main() {", r"^\w$"];
+
 /// Git's basic patterns are the default. Options and settings choose another kind.
 #[test]
 fn grep_reads_patterns_as_git_does() {
@@ -360,7 +363,11 @@ fn grep_reads_patterns_as_git_does() {
         "(?<=x)a",
         r"^\w$",
     ];
+    assert!(OPEN_PATTERNS.iter().all(|pattern| patterns.contains(pattern)));
     for pattern in patterns {
+        if cfg!(target_os = "macos") && OPEN_PATTERNS.contains(&pattern) {
+            continue;
+        }
         lines.extend(["", "-E", "-F", "-P", "-w", "-w -E", "-i", "-i -P"].map(|kind| format!("{kind}\t{pattern}")));
     }
     // The last one wins.

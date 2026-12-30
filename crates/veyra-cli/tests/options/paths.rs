@@ -4,8 +4,7 @@ use super::*;
 
 /// `a`, `b`, `k`, `d/x` and `d/y` are tracked, and `side` has one more. In `main`, some of them are edited, but not staged.
 fn paths_env() -> Env {
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "config maintenance.auto false"]);
+    let env = new_env();
     env.steps(&[
         "a=base",
         "b=base",
@@ -117,8 +116,8 @@ fn commit_with_paths_is_what_git_commits() {
     in_parallel(cases, |(before, line)| wrong(&template, before, line));
 
     // Before the first commit.
-    let env = Env::new();
-    env.steps(&["config gc.auto 0", "a=a", "b=b", "add a b", "a=edited"]);
+    let env = new_env();
+    env.steps(&["a=a", "b=b", "add a b", "a=edited"]);
     let env = without_examples(env);
     in_parallel(&["commit -m x a", "commit -m x -i a", "commit -m x nothing"], |line| wrong(&env, &[], line));
 }

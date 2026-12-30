@@ -126,6 +126,8 @@ error before anything happens. `archive` takes magic in the top directory of the
 The last option counts, then the setting, then `grep.extendedRegexp=true`. Each line of a pattern is one of its own.
 
 `\w`, `\b`, `[[:alpha:]]`, `.` and `-i` know the letters of all languages on every system; with Git, that depends on the locale.
+On macOS, Git uses the system's own library, which reads `\d`, and `\w`, `\b`, `\<` and `\1` after `-E`, in another way. Veyra
+reads them there as Git does on Linux and Windows.
 A pattern that Git's own library would refuse on some systems, such as `a**`, works. If a pattern has so many ways to match
 that it would take forever, `grep` stops with an error. With `-w`, Git only tries the longest match at each place, and
 Veyra the others, too.
