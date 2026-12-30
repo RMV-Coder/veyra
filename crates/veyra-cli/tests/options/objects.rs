@@ -114,6 +114,9 @@ fn show_lists_what_is_in_a_folder() {
 fn show_takes_several_objects_and_paths() {
     require_git!();
     let env = objects_env();
+    // Git 2.55 also shows commits that change nothing in the paths. Its release notes for 2.56 call that a mistake ("restore
+    // pathspec filtering"), and no other version does it. So there, the lines for that can't be compared.
+    let leaves_out_the_others = env.git(&["show", "-s", "--format=%s", "HEAD", "--", "nothing"]).is_empty();
     let lines = [
         "show",
         "show @",
@@ -133,24 +136,13 @@ fn show_takes_several_objects_and_paths() {
         "show light..twice",
         "show ..side",
         "show twice ^HEAD~1",
-        // Only commits that change something there.
         "show -- a",
-        "show HEAD -- b",
         "show side -- b",
         "show side b",
-        "show side twice conf -- b",
-        "show --stat side twice conf -- b",
         "show light..twice -- b",
         "show side HEAD:a -- b",
-        "show HEAD -- side",
-        "show :!a",
-        "show side :!b",
-        "show HEAD -- nothing",
-        "show HEAD d",
         "show HEAD *",
-        "show HEAD :!a",
         "show light d a",
-        "@d show HEAD x",
         "@d show HEAD ../a",
         // Without `--`, paths have to exist, and names don't come after them.
         "show HEAD nothing",
@@ -162,11 +154,30 @@ fn show_takes_several_objects_and_paths() {
         "show nothing..side",
     ];
     in_parallel(&lines, |line| prints_something_else(&env, line));
+    // Only commits that change something there.
+    let lines = [
+        "show HEAD -- b",
+        "show side twice conf -- b",
+        "show --stat side twice conf -- b",
+        "show HEAD -- side",
+        "show :!a",
+        "show side :!b",
+        "show HEAD -- nothing",
+        "show HEAD d",
+        "show HEAD :!a",
+        "@d show HEAD x",
+    ];
+    if leaves_out_the_others {
+        in_parallel(&lines, |line| prints_something_else(&env, line));
+    }
 
     // A name that is also a file.
     env.steps(&["side=file"]);
-    let lines = ["show side", "show side --", "show -- side", "show HEAD side", "show side -- b", "show side~0"];
+    let lines = ["show side", "show side --", "show HEAD side", "show side -- b", "show side~0"];
     in_parallel(&lines, |line| prints_something_else(&env, line));
+    if leaves_out_the_others {
+        in_parallel(&["show -- side"], |line| prints_something_else(&env, line));
+    }
 
     // The first commit of a shallow clone has parents that aren't there.
     env.steps(&["clone -q --bare . ../o.git"]);
