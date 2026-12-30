@@ -18,6 +18,7 @@ use gix::bstr::{BString, ByteSlice};
 use serde::Serialize;
 
 use crate::Repo;
+use crate::conflicts::IndexConflicts;
 use crate::semantic::{AutoResolution, ResolutionMethod};
 
 const MARKER_LEN: usize = 7;
@@ -211,12 +212,19 @@ impl Repo {
 
     /// The conflicted operation is being concluded: record how each remembered conflict was
     /// resolved. Returns the number of recorded resolutions.
+    ///
+    /// Files that are still in conflict, because only others were committed, are remembered until later.
     pub(crate) fn rerere_record(&self) -> Result<usize> {
         let entries = self.read_merge_rr();
         if entries.is_empty() || !self.rerere_enabled() {
             self.clear_merge_rr()?;
             return Ok(0);
         }
+        let conflicts = match self.has_index_of_its_own() {
+            true => IndexConflicts::of(&*self.load_index_of_worktree()?),
+            false => IndexConflicts::default(),
+        };
+        let (open, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, path)| conflicts.contains(path));
         let mut recorded = 0;
         let mut notes = Vec::new();
         for (id, path) in &entries {
@@ -237,7 +245,7 @@ impl Repo {
                 notes: Vec::new(),
             });
         }
-        self.clear_merge_rr()?;
+        self.write_merge_rr(&open)?;
         self.auto_resolutions.lock().unwrap_or_else(|e| e.into_inner()).extend(notes);
         Ok(recorded)
     }

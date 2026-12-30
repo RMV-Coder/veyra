@@ -1,15 +1,18 @@
-//! remote, fetch, pull, push.
+//! remote, fetch, push, sync.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use veyra_core::Repo;
-use veyra_core::merge::MergeOutcome;
+use veyra_core::fetch::{FetchRequest, FetchSummary};
+use veyra_core::merge::FastForward;
+use veyra_core::pick::RebaseOptions;
 use veyra_core::push::{Expected, Lease, PushOptions, PushOutcome, PushSpec, RefResult, RefStatus};
 
 use super::journal;
 use super::repo::quoted;
-use crate::cli::{PushArgs, RemoteArgs, RemoteCommand};
-use crate::{Ctx, ui};
+use crate::Ctx;
+use crate::cli::{FetchArgs, PushArgs, RemoteArgs, RemoteCommand};
+use crate::ui::{self, say};
 
 pub fn remote(ctx: &Ctx, args: RemoteArgs) -> Result<()> {
     let repo = ctx.repo()?;
@@ -57,32 +60,77 @@ fn list(ctx: &Ctx, repo: &Repo, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn fetch(ctx: &Ctx, remote: Option<String>) -> Result<()> {
-    fetch_with(ctx, remote, None, false)
+pub fn fetch(ctx: &Ctx, args: FetchArgs) -> Result<()> {
+    fetch_and_report(ctx, &ctx.repo()?, &args).map(drop)
 }
 
-pub fn fetch_with(ctx: &Ctx, remote: Option<String>, depth: Option<u32>, unshallow: bool) -> Result<()> {
+/// Fetch, and say what that did. It is an error if a ref could not be updated.
+pub(super) fn fetch_and_report(ctx: &Ctx, repo: &Repo, args: &FetchArgs) -> Result<FetchSummary> {
     use veyra_core::remote::Depth;
-    let repo = ctx.repo()?;
-    let depth = match (depth, unshallow) {
+    let depth = match (args.depth, args.unshallow) {
         (Some(n), _) => Depth::Last(n),
         (None, true) => Depth::Unshallow,
         (None, false) => Depth::Unchanged,
     };
-    let summary = journal(ctx, &repo, "fetch", false, || {
-        let s = repo.fetch_with(remote.as_deref(), depth)?;
-        let text = format!("fetch {}: {} ref(s) updated", s.remote, s.updated_refs.len());
+    let prune = (args.prune || args.no_prune).then_some(args.prune);
+    let confirm = |refs: &[String]| {
+        let refs: Vec<&str> = refs.iter().map(|name| veyra_core::refs::shorten(name)).collect();
+        ctx.confirm(
+            &format!("this fetch, which deletes or overwrites {},", refs.join(", ")),
+            "(nothing was updated; afterwards, `veyra undo` could still bring them back)",
+        )
+    };
+    let request =
+        FetchRequest { remote: args.remote.as_deref(), specs: &args.refspecs, depth, prune, confirm: Some(&confirm) };
+    let summary = journal(ctx, repo, "fetch", false, || {
+        let s = repo.fetch_request(&request)?;
+        let mut text = format!("fetch {}: {} ref(s) updated", s.remote, s.updated_refs.len());
+        if !s.pruned.is_empty() {
+            text += &format!(", {} deleted", s.pruned.len());
+        }
         Ok((s, text))
     })?;
-    if summary.updated_refs.is_empty() {
-        anstream::println!("{}: already up to date", summary.remote);
-    } else {
-        anstream::println!("From {}", summary.remote);
-        for (name, mode) in &summary.updated_refs {
-            anstream::println!("  {mode:<12} {}", veyra_core::refs::shorten(name));
+    report_fetch(&summary)?;
+    Ok(summary)
+}
+
+fn report_fetch(summary: &FetchSummary) -> Result<()> {
+    use veyra_core::refs::shorten;
+    let mut lines: Vec<String> =
+        summary.pruned.iter().map(|name| format!("  {:<12} {}", "deleted", shorten(name))).collect();
+    lines.extend(summary.updated_refs.iter().map(|(name, how)| format!("  {how:<12} {}", shorten(name))));
+    lines.extend(summary.only_noted.iter().map(|head| format!("  {:<12} {}", "FETCH_HEAD", head.description)));
+    if !lines.is_empty() {
+        say!("From {}", summary.remote);
+        lines.iter().for_each(|line| say!("{line}"));
+    } else if summary.rejected.is_empty() {
+        say!("{}: already up to date", summary.remote);
+    }
+
+    for (name, target) in &summary.dangling {
+        ui::warn(&format!("'{}' still stands for '{}', which is gone now", shorten(name), shorten(target)));
+    }
+    if let Some(branch) = &summary.other_default {
+        ui::warn(&format!(
+            "the default branch of '{0}' is '{branch}' now, but '{0}/HEAD' is another one",
+            summary.remote
+        ));
+        ui::hint(&format!("`git remote set-head {} {branch}` changes that", quoted(&summary.remote)));
+    }
+    if !summary.unusable.is_empty() {
+        ui::warn(&format!(
+            "these refs of '{}' were left out, because no ref can have such a name here: {}",
+            summary.remote,
+            summary.unusable.join(", ")
+        ));
+    }
+    for rejected in &summary.rejected {
+        anstream::eprintln!("{} '{}': {}", ui::red("not updated:"), shorten(&rejected.name), rejected.reason);
+        if let Some(hint) = &rejected.hint {
+            ui::hint(hint);
         }
     }
-    Ok(())
+    if summary.rejected.is_empty() { Ok(()) } else { Err(crate::Reported.into()) }
 }
 
 pub fn backfill(ctx: &Ctx) -> Result<()> {
@@ -93,49 +141,6 @@ pub fn backfill(ctx: &Ctx) -> Result<()> {
     }
     let n = repo.backfill()?;
     anstream::println!("Downloaded {} for the current commit.", super::plural(n, "missing object"));
-    Ok(())
-}
-
-pub fn pull(ctx: &Ctx, remote: Option<String>, branch: Option<String>, ff_only: bool) -> Result<()> {
-    let repo = ctx.repo()?;
-    let current = repo.head_state()?.branch_short().map(str::to_owned).context("cannot pull with a detached HEAD")?;
-    let remote_name = match remote {
-        Some(r) => r,
-        None => repo.config_get(&format!("branch.{current}.remote")).unwrap_or_else(|| "origin".into()),
-    };
-    let upstream_branch = match branch {
-        Some(b) => b,
-        None => repo
-            .config_get(&format!("branch.{current}.merge"))
-            .map(|m| m.trim_start_matches("refs/heads/").to_owned())
-            .unwrap_or_else(|| current.clone()),
-    };
-    fetch(ctx, Some(remote_name.clone()))?;
-    let tracking = format!("refs/remotes/{remote_name}/{upstream_branch}");
-    let theirs = repo
-        .ref_target(&tracking)?
-        .with_context(|| format!("'{remote_name}/{upstream_branch}' does not exist after fetching"))?;
-    let label = format!("{remote_name}/{upstream_branch}");
-    let outcome = journal(ctx, &repo, "pull", true, || {
-        let o = repo.merge(theirs, &label, ff_only, false, None)?;
-        Ok((o, format!("pull {label}")))
-    })?;
-    super::report_auto_resolutions(&repo);
-    match outcome {
-        MergeOutcome::AlreadyUpToDate => anstream::println!("Already up to date."),
-        MergeOutcome::FastForward { to, .. } => {
-            anstream::println!("Fast-forwarded {current} to {}", veyra_core::short(&to))
-        }
-        MergeOutcome::Merged { commit } => {
-            anstream::println!("Merged {label} into {current} ({})", veyra_core::short(&commit))
-        }
-        MergeOutcome::Conflicts { paths } => {
-            for p in &paths {
-                anstream::println!("CONFLICT: {p}");
-            }
-            bail!("pull stopped with conflicts; resolve and `veyra commit`, or `veyra merge --abort`");
-        }
-    }
     Ok(())
 }
 
@@ -357,8 +362,12 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
             })).collect::<Vec<_>>(),
         }));
     } else {
-        anstream::println!("To {}", outcome.url);
-        for r in &outcome.results {
+        // With `-q`, only what went wrong.
+        let shown: Vec<_> = outcome.results.iter().filter(|r| !ui::is_quiet() || !r.is_success()).collect();
+        if !ui::is_quiet() || !shown.is_empty() {
+            anstream::println!("To {}", outcome.url);
+        }
+        for r in shown {
             let dst = veyra_core::refs::shorten(&r.dst);
             let arrow = if r.src_label.is_empty() { dst.to_owned() } else { format!("{} -> {dst}", r.src_label) };
             let short = |o: Option<veyra_core::ObjectId>| o.map(|o| veyra_core::short(&o)).unwrap_or_default();
@@ -384,9 +393,9 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
             anstream::println!("{line}");
         }
         if args.dry_run {
-            anstream::println!("{}", ui::dim("(dry run: nothing was sent)"));
+            say!("{}", ui::dim("(dry run: nothing was sent)"));
         } else if outcome.objects_sent > 0 {
-            anstream::println!(
+            say!(
                 "{}",
                 ui::dim(&format!(
                     "{} objects ({} as deltas), {} sent",
@@ -416,7 +425,11 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
             veyra_core::config::set_in_file(&config, &format!("branch.{ours}.remote"), &remote_name)?;
             veyra_core::config::set_in_file(&config, &format!("branch.{ours}.merge"), &result.dst)?;
             let done = format!("branch '{ours}' set up to track '{remote_name}/{theirs}'.");
-            if ctx.json { anstream::eprintln!("{done}") } else { anstream::println!("{done}") }
+            match ctx.json {
+                true if !ui::is_quiet() => anstream::eprintln!("{done}"),
+                true => {}
+                false => say!("{done}"),
+            }
         }
     }
     if !outcome.all_succeeded() {
@@ -450,9 +463,11 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
     }
     let merge = repo.config_get(&format!("branch.{branch}.merge")).unwrap_or_else(|| format!("refs/heads/{branch}"));
     let upstream_branch = merge.trim_start_matches("refs/heads/").to_owned();
-    fetch(ctx, Some(remote.clone()))?;
     let tracking = format!("refs/remotes/{remote}/{upstream_branch}");
     let ours = repo.head_commit_id()?.context("the branch has no commits")?;
+    // (The fetch may be what makes the upstream drop commits.)
+    let fork_point = repo.fork_point(&tracking, ours)?;
+    fetch(ctx, FetchArgs { remote: Some(remote.clone()), ..Default::default() })?;
     match repo.ref_target(&tracking)? {
         None => anstream::println!("{remote}/{upstream_branch} doesn't exist yet."),
         Some(theirs) => {
@@ -469,12 +484,13 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
                 let label = format!("{remote}/{upstream_branch}");
                 if ahead == 0 {
                     journal(ctx, &repo, "sync", true, || {
-                        repo.merge(theirs, &label, true, false, None)?;
+                        repo.merge(theirs, &label, FastForward::Only)?;
                         Ok(((), format!("sync: fast-forward to {label}")))
                     })?;
                     anstream::println!("Fast-forwarded {branch} to {label} ({}).", veyra_core::short(&theirs));
                 } else {
-                    super::sequence::rebase(ctx, Some(tracking.clone()), None, false, false, false, false)?;
+                    let options = RebaseOptions { fork_point, ..Default::default() };
+                    super::sequence::start_rebase(ctx, &repo, &label, theirs, options)?;
                 }
             }
         }

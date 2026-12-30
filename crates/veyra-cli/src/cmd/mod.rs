@@ -5,6 +5,8 @@ mod analysis;
 mod branch;
 mod gitx;
 mod history;
+mod lstree;
+mod pull;
 mod remote;
 mod repo;
 mod safety;
@@ -66,9 +68,12 @@ pub fn message_from_parts(parts: Vec<crate::cli::MessagePart>, comment: Option<&
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     use Command::*;
+    ui::set_quiet(command.is_quiet());
     match command {
-        Init { directory, initial_branch, object_format } => repo::init(ctx, directory, initial_branch, object_format),
-        Clone { url, directory, scope, sparse, depth, filter } => {
+        Init { directory, initial_branch, object_format, quiet: _ } => {
+            repo::init(ctx, directory, initial_branch, object_format)
+        }
+        Clone { url, directory, scope, sparse, depth, filter, quiet: _ } => {
             repo::clone(ctx, &url, directory, scope, sparse, depth, filter)
         }
         Status { short, porcelain } => {
@@ -78,7 +83,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             repo::status(ctx, short || porcelain.is_some())
         }
         Add { paths, patch: true, .. } => repo::add_patch(ctx, paths),
-        Add { paths, all, update, force, patch: false } => repo::add(ctx, paths, all, update, force),
+        Add { paths, all, update, force, intent_to_add, patch: false } => {
+            repo::add(ctx, paths, all, update, force, intent_to_add)
+        }
         Rm(args) => repo::rm(ctx, args),
         Mv { source, destination, force } => repo::mv(ctx, &source, &destination, force),
         Restore(args) => repo::restore(ctx, args),
@@ -86,13 +93,13 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Unstage { paths } => repo::restore(ctx, crate::cli::RestoreArgs { paths, staged: true, ..Default::default() }),
         Commit(args) => repo::commit(ctx, args),
         Log(args) => history::log(ctx, args),
-        Show { revision, stat } => history::show(ctx, revision, stat),
+        Show(args) => history::show(ctx, args),
         Diff(args) => history::diff(ctx, args),
         Blame { file, rev, lines } => history::blame(ctx, &file, rev, lines),
-        Clean { force, dry_run, d, paths } => repo::clean(ctx, force, dry_run, d, paths),
+        Clean { force, dry_run, d, quiet: _, paths } => repo::clean(ctx, force, dry_run, d, paths),
         Branch(args) => branch::branch(ctx, args),
-        Switch { branch, create, detach, force } => branch::switch(ctx, branch, create, detach, force),
-        Checkout { target, more, new_branch, force, paths } => {
+        Switch { branch, create, detach, force, quiet: _ } => branch::switch(ctx, branch, create, detach, force),
+        Checkout { target, more, new_branch, force, quiet: _, paths } => {
             branch::checkout(ctx, target, more, new_branch, force, paths)
         }
         Merge { command: Some(crate::cli::MergeCommand::Resolutions { command }), .. } | Rerere { command } => {
@@ -103,43 +110,63 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             revisions,
             strategy,
             strategy_option,
-            ff_only,
+            ff,
             no_ff,
+            ff_only,
+            squash,
+            no_squash: _,
+            autostash,
+            no_autostash,
+            no_edit: _,
             message,
             file,
             abort,
             continue_,
+            quit,
             assist,
+            quiet: _,
         } => {
+            use veyra_core::merge::{FastForward, MergeOptions};
+            if quit {
+                return branch::merge_quit(ctx);
+            }
             // Like git, every -m and -F is a paragraph, in command-line order.
             let message = message_from_parts(crate::cli::message_parts(&["merge"], message, file), None)?;
             if message.as_deref() == Some("") {
                 anyhow::bail!("empty merge message; nothing merged");
             }
-            let options = branch::merge_options(strategy.as_deref(), &strategy_option, ff_only, no_ff, message)?;
+            let (strategy, favor) = branch::merge_strategy(strategy.as_deref(), &strategy_option)?;
+            let options = MergeOptions {
+                ff: [(ff, FastForward::Allow), (no_ff, FastForward::Never), (ff_only, FastForward::Only)]
+                    .into_iter()
+                    .find_map(|(is_given, ff)| is_given.then_some(ff)),
+                message: message.map(|message| veyra_core::commit::clean_message(&message, None)),
+                strategy,
+                favor,
+                squash,
+                autostash: (autostash || no_autostash).then_some(autostash),
+            };
             branch::merge(ctx, revisions, options, abort, continue_, assist)
         }
-        Reset { soft, mixed: _, hard, target, more, paths } => branch::reset(ctx, soft, hard, target, more, paths),
+        Reset { soft, mixed: _, hard, quiet: _, target, more, paths } => {
+            branch::reset(ctx, soft, hard, target, more, paths)
+        }
         Tag(args) => branch::tag(ctx, args),
         CherryPick(args) => sequence::pick(ctx, veyra_core::pick::PickKind::CherryPick, args),
         Revert(args) => sequence::pick(ctx, veyra_core::pick::PickKind::Revert, args),
-        Rebase { upstream, onto, interactive, continue_, skip, abort } => {
-            sequence::rebase(ctx, upstream, onto, interactive, continue_, skip, abort)
-        }
+        Rebase(args) => sequence::rebase(ctx, args),
         Remote(args) => remote::remote(ctx, args),
-        Fetch { remote, depth, unshallow } => remote::fetch_with(ctx, remote, depth, unshallow),
+        Fetch(args) => remote::fetch(ctx, args),
         Backfill => remote::backfill(ctx),
-        Pull { remote, branch, ff_only } => remote::pull(ctx, remote, branch, ff_only),
+        Pull(args) => pull::pull(ctx, args),
         Push(args) => remote::push(ctx, args),
         Sync { push } => remote::sync(ctx, push),
         Undo { op, force, dry_run, what } => safety::undo(ctx, op, force, dry_run, what),
         Redo { force } => safety::redo(ctx, force),
         Op(args) => safety::op(ctx, args.command),
         Stash(args) => stash::stash(ctx, args),
-        Shelve { message, include_untracked } => {
-            stash::run(ctx, crate::cli::StashCommand::Push { message, include_untracked, keep_index: false })
-        }
-        Unshelve { entry } => stash::run(ctx, crate::cli::StashCommand::Pop { entry, index: false }),
+        Shelve { message, include_untracked } => stash::push(ctx, message, include_untracked, false, Vec::new()),
+        Unshelve { entry } => stash::run(ctx, crate::cli::StashCommand::Pop { entry, index: false, quiet: false }),
         Checkpoint(args) => safety::checkpoint(ctx, args),
         Explain { command } => crate::explain::run(ctx, &command),
         Doctor { full } => tools::doctor(ctx, full),
@@ -161,6 +188,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         CatFile { kind, size, pretty, object } => tools::cat_file(ctx, kind, size, pretty, &object),
         HashObject { write, files } => tools::hash_object(ctx, write, files),
         LsFiles { stage } => tools::ls_files(ctx, stage),
+        LsTree(args) => lstree::ls_tree(ctx, args),
         ShowRef => tools::show_ref(ctx),
         LsRemote { remote, heads, tags } => gitx::ls_remote(ctx, remote, heads, tags),
         WriteTree => gitx::write_tree(ctx),
@@ -229,6 +257,7 @@ pub(crate) fn report_autostashes(repo: &Repo) {
     use veyra_core::autostash::Autostash;
     for what in repo.take_autostashes() {
         match what {
+            Autostash::Created(commit) => anstream::println!("Created autostash: {}", veyra_core::short(&commit)),
             Autostash::Applied => anstream::eprintln!("Applied autostash."),
             Autostash::Conflicts(paths) => {
                 in_the_stash("Applying autostash resulted in conflicts.");
@@ -320,9 +349,9 @@ fn list(paths: &[String]) -> String {
     veyra_core::saving::list(&paths.iter().map(|p| p.as_str().into()).collect::<Vec<_>>())
 }
 
-/// A hint that `veyra undo` brings everything back, if that is so.
+/// After something that went well: a hint that `veyra undo` brings everything back, if that is so.
 pub(crate) fn undo_hint(text: &str) {
-    if !LOST_FILES.load(std::sync::atomic::Ordering::Relaxed) {
+    if !ui::is_quiet() && !LOST_FILES.load(std::sync::atomic::Ordering::Relaxed) {
         ui::hint(text);
     }
 }
@@ -360,6 +389,11 @@ pub(crate) fn path_from(dir: &str, path: &str) -> String {
     let common = path.split('/').take(above).zip(&dirs).take_while(|(a, b)| a == *b).count();
     let rest: Vec<&str> = path.split('/').skip(common).collect();
     "../".repeat(dirs.len() - common) + &rest.join("/")
+}
+
+/// `name`, or for `-`, the branch or commit that was checked out before.
+pub(crate) fn dash(repo: &Repo, name: String) -> Result<String> {
+    if name == "-" { repo.previous_checkout() } else { Ok(name) }
 }
 
 /// The paths to work on: those on the command line, or those in the file given with `--pathspec-from-file`.

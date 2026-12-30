@@ -10,6 +10,7 @@
 //! Conflicts are written exactly like Git (markers in files, stages in the index) together with
 //! `CHERRY_PICK_HEAD` / `REVERT_HEAD` and `MERGE_MSG`, so other tools understand the state.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,6 +18,7 @@ use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::tree::EntryKind;
 
+use crate::autostash::Autostash;
 use crate::commit::CommitRequest;
 use crate::progress::Stopped;
 use crate::{HeadState, Repo};
@@ -67,6 +69,10 @@ pub struct PickOptions {
     pub record_origin: bool,
     /// For merge commits: which parent (1-based) is the mainline.
     pub mainline: Option<usize>,
+    /// Just move on to a commit that comes right after HEAD.
+    pub allow_ff: bool,
+    /// Don't open an editor for the message. (Veyra never does, but Git may go on with the series.)
+    pub no_edit: bool,
 }
 
 /// What to do with one commit during a rebase (the verbs of `git rebase -i`).
@@ -316,6 +322,19 @@ pub enum RebaseOutcome {
     },
 }
 
+/// How to rebase, for [`Repo::rebase`].
+#[derive(Debug, Clone, Default)]
+pub struct RebaseOptions {
+    /// Replay the commits there, and not on the upstream.
+    pub onto: Option<ObjectId>,
+    /// Commits up to this one were part of the upstream once, so they aren't replayed (see [`Repo::fork_point`]).
+    pub fork_point: Option<ObjectId>,
+    /// The edited list of steps, for `rebase -i`.
+    pub plan: Option<Vec<RebaseStep>>,
+    /// Put uncommitted changes aside, and bring them back at the end.
+    pub autostash: bool,
+}
+
 /// Edits a commit message during `reword` and `squash` (the CLI opens an editor): called with
 /// the template and the comment string that marks the lines to explain it (and that are
 /// stripped from the result).
@@ -432,7 +451,7 @@ impl Repo {
 
     /// Cherry-pick or revert `commit` onto HEAD.
     pub fn pick(&self, kind: PickKind, commit: ObjectId, options: &PickOptions) -> Result<PickOutcome> {
-        if self.merge_head()?.is_some() || self.pick_in_progress()?.is_some() {
+        if !options.no_commit && (self.merge_head()?.is_some() || self.pick_in_progress()?.is_some()) {
             bail!(
                 "another merge, cherry-pick or revert is in progress\n  hint: finish it with `veyra commit`, or abort it"
             );
@@ -440,11 +459,21 @@ impl Repo {
         self.refuse_conflicts("replay a commit")?;
         let head = self.head_commit_id()?.context("cannot replay onto an unborn branch")?;
         let index = self.flat_index()?;
-        if index != self.flat_head()? {
+        // `-n` adds to what is staged.
+        if !options.no_commit && index != self.flat_head()? {
             bail!("your index has staged changes; commit or unstage them first");
         }
         let info = self.commit_info(commit)?;
         let parent = self.pick_parent(commit, options.mainline)?;
+        if options.allow_ff
+            && kind == PickKind::CherryPick
+            && parent == Some(head)
+            && !(options.no_commit || options.record_origin)
+        {
+            self.checkout_tree(info.tree, false)?;
+            self.update_head_target(commit, Some(head), "cherry-pick: fast-forward")?;
+            return Ok(PickOutcome::Committed(commit));
+        }
         let parent_tree = match parent {
             Some(p) => self.commit_tree_id(p)?,
             None => self.empty_tree_id(),
@@ -453,11 +482,12 @@ impl Repo {
             PickKind::CherryPick => (parent_tree, info.tree),
             PickKind::Revert => (info.tree, parent_tree),
         };
-        let ours = self.commit_tree_id(head)?;
+        let ours = if options.no_commit { self.write_flat(&index)? } else { self.commit_tree_id(head)? };
 
         let short = crate::short(&commit);
         let head_label = self.head_label()?;
-        let their_label = format!("{short} ({})", info.summary());
+        let of_parent = if kind == PickKind::Revert { "parent of " } else { "" };
+        let their_label = format!("{of_parent}{short} ({})", info.summary());
         let labels = gix::merge::blob::builtin_driver::text::Labels {
             ancestor: Some(if kind == PickKind::CherryPick {
                 "parent of picked commit".into()
@@ -503,16 +533,19 @@ impl Repo {
             // Read before anything is written: an invalid setting stops the pick here.
             let comment = self.comment_string()?;
             let paths = self.write_conflicted_result(&outcome, &index, merged, &resolved)?;
-            self.set_pick_in_progress(kind, commit)?;
-            let mut msg = message.clone();
-            msg.push_str(&crate::merge::conflict_list(comment.fixed(), &paths));
-            std::fs::write(self.git_dir().join("MERGE_MSG"), msg)?;
+            let list = crate::merge::conflict_list(comment.fixed(), &paths);
+            self.prepare_commit_of(kind, commit, &(message + &list), options)?;
             return Ok(PickOutcome::Conflicts(paths));
+        }
+        if merged != ours {
+            self.checkout_from(&index, merged, false)?;
+        }
+        if options.no_commit {
+            self.prepare_commit_of(kind, commit, &message, options)?;
         }
         if merged == ours {
             return Ok(PickOutcome::Empty);
         }
-        self.checkout_tree(merged, false)?;
         if options.no_commit {
             return Ok(PickOutcome::Applied);
         }
@@ -524,10 +557,28 @@ impl Repo {
         Ok(PickOutcome::Committed(id))
     }
 
+    /// Leave the message of `commit` for the next commit, and what that concludes. As in Git, a commit after
+    /// `cherry-pick -n` is one like any other, with an author of its own.
+    fn prepare_commit_of(&self, kind: PickKind, commit: ObjectId, message: &str, options: &PickOptions) -> Result<()> {
+        if kind == PickKind::Revert || !options.no_commit {
+            self.set_pick_in_progress(kind, commit)?;
+        }
+        std::fs::write(self.git_dir().join("MERGE_MSG"), message).context("could not write MERGE_MSG")
+    }
+
+    /// Forget a cherry-pick or revert that stopped, and the rest of its series. As in Git, that goes for a merge and its
+    /// message, too. Commits, index and files stay as they are.
+    pub fn pick_quit(&self) -> Result<()> {
+        self.clear_stopped_state()?;
+        self.clear_sequencer()?;
+        self.end_merge_autostash(false)
+    }
+
     /// Commit the resolution of a stopped cherry-pick or revert. `message_override` is a message
     /// already prepared by `commit`; without one, `MERGE_MSG` is cleaned of comments (lines
-    /// starting with the configured comment string, as Git's `cherry-pick --continue` does).
-    pub fn continue_pick(&self, message_override: Option<String>) -> Result<ObjectId> {
+    /// starting with the configured comment string, as Git's `cherry-pick --continue` does). A revert that changes nothing
+    /// is only committed with `allow_empty`.
+    pub fn continue_pick(&self, message_override: Option<String>, allow_empty: bool) -> Result<ObjectId> {
         let (kind, commit) = self.pick_in_progress()?.context("no cherry-pick or revert in progress")?;
         let index = self.load_index()?;
         if index.entries().iter().any(|e| e.stage_raw() != 0) {
@@ -544,7 +595,15 @@ impl Repo {
             PickKind::CherryPick => Some(self.git.find_commit(commit)?.author()?.to_owned()?),
             PickKind::Revert => None,
         };
-        let id = self.commit(&CommitRequest { message, author, allow_empty: true, ..Default::default() })?;
+        // (`revert -n` isn't known to change anything.)
+        let allow_empty = allow_empty || kind == PickKind::CherryPick;
+        if !allow_empty && self.flat_index()? == self.flat_head()? {
+            bail!(
+                "nothing to commit: this revert changes nothing\n  \
+                 hint: `veyra revert --skip` leaves it out, and `veyra commit --allow-empty` commits it all the same"
+            );
+        }
+        let id = self.commit(&CommitRequest { message, author, allow_empty, ..Default::default() })?;
         self.rerere_record()?;
         self.clear_pick_state()?;
         Ok(id)
@@ -719,6 +778,10 @@ impl Repo {
     pub fn clear_rebase_state(&self) -> Result<()> {
         self.clear_rebase_stop()?;
         self.end_autostash(&self.rebase_dir().join("autostash"), true)?;
+        self.remove_rebase_dir()
+    }
+
+    fn remove_rebase_dir(&self) -> Result<()> {
         match std::fs::remove_dir_all(self.rebase_dir()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -727,33 +790,78 @@ impl Repo {
         remove_if_exists(&self.legacy_rebase_state_path())
     }
 
-    /// Commits on HEAD that are not on `upstream`, oldest first, excluding merges (like `git rebase`).
-    pub fn commits_to_replay(&self, upstream: ObjectId) -> Result<Vec<ObjectId>> {
+    /// Forget a rebase that stopped. HEAD, index and files stay as they are, and what had been put aside goes into the stash
+    /// list.
+    pub fn rebase_quit(&self) -> Result<()> {
+        if !self.rebase_dir().exists() && !self.legacy_rebase_state_path().exists() {
+            let is_apply = matches!(self.stopped(), Some(Stopped::RebaseApply | Stopped::Am));
+            let hint = if is_apply {
+                "\n  hint: Git began this one, so `git rebase --quit` or `git am --quit` ends it"
+            } else {
+                ""
+            };
+            bail!("no rebase in progress{hint}");
+        }
+        self.end_autostash(&self.rebase_dir().join("autostash"), false)?;
+        self.remove_rebase_dir()
+    }
+
+    /// Commits on HEAD that are in the history of none of the `upstreams`, oldest first, excluding merges. As with
+    /// `git rebase`, that is one side of a merge after the other, whatever their dates are.
+    pub fn commits_to_replay(&self, upstreams: &[ObjectId]) -> Result<Vec<ObjectId>> {
+        let is_merge = |parents: &usize| *parents > 1;
+        Ok(self
+            .replay_order(upstreams)?
+            .into_iter()
+            .filter(|(_, parents)| !is_merge(parents))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// The commits on HEAD that are in the history of none of the `upstreams`, oldest first, and how many parents they have.
+    fn replay_order(&self, upstreams: &[ObjectId]) -> Result<Vec<(ObjectId, usize)>> {
         let head = self.head_commit_id()?.context("cannot rebase an unborn branch")?;
-        let walk = self
-            .git
-            .rev_walk([head])
-            .with_hidden([upstream])
-            .sorting(gix::revision::walk::Sorting::ByCommitTime(Default::default()))
-            .all()?;
-        let mut out = Vec::new();
-        for info in walk {
+        let mut parents: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+        let mut children: HashMap<ObjectId, usize> = HashMap::new();
+        for info in self.git.rev_walk([head]).with_hidden(upstreams.iter().copied()).all()? {
             let info = info.map_err(|e| anyhow!("history traversal failed: {e}"))?;
-            if info.parent_ids().count() <= 1 {
-                out.push(info.id);
+            let of_it: Vec<ObjectId> = info.parent_ids().map(|id| id.detach()).collect();
+            of_it.iter().for_each(|id| *children.entry(*id).or_default() += 1);
+            parents.insert(info.id, of_it);
+        }
+        // Newest first: a commit comes after all of its children, and what led to the last parent comes first.
+        let mut out = Vec::new();
+        let mut next = vec![head];
+        while let Some(id) = next.pop() {
+            let Some(of_it) = parents.get(&id) else { continue };
+            out.push((id, of_it.len()));
+            for parent in of_it {
+                let left = children.entry(*parent).or_default();
+                *left -= 1;
+                if *left == 0 {
+                    next.push(*parent);
+                }
             }
         }
         out.reverse();
         Ok(out)
     }
 
-    /// Start a rebase of the current branch onto `onto`, replaying commits not in `upstream`.
-    /// With `plan` (from an edited todo list) this is `rebase -i`.
+    /// Would the rebase change nothing? That is so if `todo` is all that HEAD has since `onto`, without any merges.
+    fn is_rebased(&self, head: ObjectId, onto: ObjectId, todo: &[RebaseStep]) -> Result<bool> {
+        if !self.is_ancestor(onto, head)? {
+            return Ok(false);
+        }
+        let since = self.replay_order(&[onto])?;
+        Ok(since.len() == todo.len()
+            && since.iter().zip(todo).all(|((id, parents), step)| *parents <= 1 && *id == step.commit))
+    }
+
+    /// Start a rebase of the current branch: replay its commits that aren't in `upstream`.
     pub fn rebase(
         &self,
         upstream: ObjectId,
-        onto: Option<ObjectId>,
-        plan: Option<Vec<RebaseStep>>,
+        options: &RebaseOptions,
         editor: MessageEditor<'_>,
     ) -> Result<RebaseOutcome> {
         if self.rebase_in_progress()?.is_some() {
@@ -765,25 +873,56 @@ impl Repo {
         if self.merge_head()?.is_some() || self.pick_in_progress()?.is_some() {
             bail!("a merge, cherry-pick or revert is in progress; finish or abort it first");
         }
-        let changes = self.worktree_changes()?;
-        if !changes.is_clean() || self.flat_index()? != self.flat_head()? {
-            bail!("cannot rebase: you have uncommitted changes\n  hint: commit them, or `veyra stash` them first");
+        let autostash = self.rebase_dir().join("autostash");
+        if autostash.exists() {
+            bail!(
+                "what an earlier rebase had put aside is still there\n  \
+                 hint: `veyra rebase --quit` puts it into the stash list"
+            );
+        }
+        let has_changes = self.has_uncommitted_changes()?;
+        if has_changes && !options.autostash {
+            bail!(
+                "cannot rebase: you have uncommitted changes\n  \
+                 hint: commit them, or `veyra stash` them first (`--autostash` does that, and brings them back at the end)"
+            );
         }
         let head = self.head_commit_id()?.context("cannot rebase an unborn branch")?;
-        let onto = onto.unwrap_or(upstream);
-        let interactive = plan.is_some();
-        let todo = match plan {
-            Some(p) => p,
-            None => self
-                .commits_to_replay(upstream)?
-                .into_iter()
-                .map(|commit| RebaseStep::new(RebaseAction::Pick, commit))
-                .collect(),
+        let onto = options.onto.unwrap_or(upstream);
+        let todo = match &options.plan {
+            Some(plan) => plan.clone(),
+            None => {
+                let upstreams: Vec<ObjectId> = [upstream].into_iter().chain(options.fork_point).collect();
+                let commits = self.commits_to_replay(&upstreams)?.into_iter();
+                commits.map(|commit| RebaseStep::new(RebaseAction::Pick, commit)).collect()
+            }
         };
-        // Already based on `onto`: nothing to replay (like git's "Current branch is up to date").
-        if !interactive && self.is_ancestor(onto, head)? && (onto == upstream || todo.is_empty()) {
+        if options.plan.is_none() && self.is_rebased(head, onto, &todo)? {
             return Ok(RebaseOutcome::UpToDate);
         }
+        let begin = || -> Result<RebaseState> {
+            if has_changes {
+                std::fs::create_dir_all(self.rebase_dir())?;
+                self.note_autostashes(self.stash_aside(&autostash)?.map(Autostash::Created));
+            }
+            self.begin_rebase(head, onto, todo, options.plan.is_some())
+        };
+        let state = begin().or_else(|err| {
+            self.end_autostash(&autostash, true)?;
+            self.remove_rebase_dir()?;
+            Err(err)
+        })?;
+        self.run_rebase(state, 0, 0, editor)
+    }
+
+    /// Detach HEAD at `onto`, and note what is to be done there.
+    fn begin_rebase(
+        &self,
+        head: ObjectId,
+        onto: ObjectId,
+        todo: Vec<RebaseStep>,
+        interactive: bool,
+    ) -> Result<RebaseState> {
         let branch = match self.head_state()? {
             HeadState::Branch { name, .. } => Some(name.to_str_lossy().into_owned()),
             HeadState::Detached(_) => None,
@@ -791,8 +930,7 @@ impl Repo {
         let moved = crate::flat::diff(&self.flat_head()?, &self.flat_from_commit(onto)?);
         self.refuse_to_lose(moved.iter().map(|c| &c.path))?;
         self.refuse_to_lose_replaying(todo.iter().map(|step| step.commit))?;
-        std::fs::write(self.git_dir().join("ORIG_HEAD"), format!("{head}\n"))?;
-        // Detach at `onto` and replay.
+        self.note_orig_head()?;
         self.checkout_tree(self.commit_tree_id(onto)?, false)?;
         self.set_head_detached(onto, &format!("rebase (start): checkout {}", crate::short(&onto)))?;
         let state = RebaseState {
@@ -806,7 +944,7 @@ impl Repo {
             amend: None,
         };
         self.save_rebase_state(&state)?;
-        self.run_rebase(state, 0, 0, editor)
+        Ok(state)
     }
 
     /// Fail if one of `commits`, which are to be picked or reverted one after the other, changes a file that would be
@@ -855,7 +993,9 @@ impl Repo {
                 }
                 _ => {}
             }
-            match self.pick(PickKind::CherryPick, step.commit, &PickOptions::default())? {
+            // A commit that is where it belongs stays the same one.
+            let options = PickOptions { allow_ff: true, ..Default::default() };
+            match self.pick(PickKind::CherryPick, step.commit, &options)? {
                 PickOutcome::Committed(_) => {
                     picked += 1;
                     self.after_rebase_pick(&step, editor)?;
@@ -970,11 +1110,20 @@ impl Repo {
 
     /// Abort a stopped cherry-pick or revert: back to HEAD, discarding the partial result. For a
     /// multi-commit sequence, back to where the whole sequence started (like `git cherry-pick --abort`).
-    pub fn abort_pick(&self) -> Result<()> {
+    ///
+    /// False if nothing was discarded: what stopped was committed by hand, so only the rest of the sequence is given up.
+    pub fn abort_pick(&self) -> Result<bool> {
         let start = self.sequencer_start();
-        if self.pick_in_progress()?.is_none() && start.is_none() {
-            bail!("no cherry-pick or revert in progress");
+        if self.pick_in_progress()?.is_none() {
+            if start.is_none() {
+                bail!("no cherry-pick or revert in progress");
+            }
+            if !self.at_sequence_stop()? {
+                self.clear_sequencer()?;
+                return Ok(false);
+            }
         }
+        self.note_orig_head()?;
         let head = self.head_commit_id()?.context("HEAD is unborn")?;
         match start {
             // Rewind only if HEAD is still where the sequence stopped, like Git.
@@ -985,7 +1134,8 @@ impl Repo {
             _ => self.checkout_tree_forced_to(head)?,
         }
         self.clear_sequencer()?;
-        self.clear_pick_state()
+        self.clear_pick_state()?;
+        Ok(true)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1019,8 +1169,47 @@ impl Repo {
         Ok(out)
     }
 
-    /// Record a stopped sequence: where it started and what is left (the stopped commit first).
-    pub fn save_sequencer(&self, start: ObjectId, todo: &[(PickKind, ObjectId)]) -> Result<()> {
+    /// The options of a stopped sequence, which count for the rest of it, too. Fails if Veyra can't follow them, so that
+    /// nothing is committed that isn't what was asked for.
+    pub fn sequencer_options(&self, command: &str) -> Result<PickOptions> {
+        let path = self.sequencer_dir().join("opts");
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PickOptions::default()),
+            Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+        };
+        let refuse = |key: &str| {
+            anyhow!(
+                "this was started with the option `{key}`, which Veyra can't follow yet\n  \
+                 hint: go on with `git {command}`"
+            )
+        };
+        let file = gix::config::File::try_from(text.to_str_lossy().as_ref())
+            .map_err(|e| anyhow!("could not read {}: {e}", path.display()))?;
+        let mut options = PickOptions::default();
+        for section in file.sections_by_name("options").into_iter().flatten() {
+            let body = section.body();
+            for key in body.value_names() {
+                let key = key.to_ascii_lowercase();
+                // (A key without a value is true.)
+                let value = body.value(&key).map_or_else(|| "true".into(), |value| value.to_str_lossy().into_owned());
+                let is_set = !matches!(value.to_ascii_lowercase().as_str(), "" | "false" | "no" | "off" | "0");
+                match key.as_str() {
+                    "no-commit" => options.no_commit = is_set,
+                    "record-origin" => options.record_origin = is_set,
+                    "allow-ff" => options.allow_ff = is_set,
+                    "mainline" => options.mainline = Some(value.parse().map_err(|_| refuse(&key))?),
+                    "edit" if !is_set => options.no_edit = true,
+                    _ if is_set => return Err(refuse(&key)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    /// Record a stopped sequence: where it started, what is left (the stopped commit first), and how to go on.
+    pub fn save_sequencer(&self, start: ObjectId, todo: &[(PickKind, ObjectId)], options: &PickOptions) -> Result<()> {
         let dir = self.sequencer_dir();
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("head"), format!("{start}\n"))?;
@@ -1036,7 +1225,22 @@ impl Repo {
             })
             .collect();
         std::fs::write(dir.join("todo"), todo)?;
-        Ok(())
+        let mainline = options.mainline.map(|parent| parent.to_string());
+        let options = [
+            ("no-commit", options.no_commit.then_some("true")),
+            ("edit", options.no_edit.then_some("false")),
+            ("record-origin", options.record_origin.then_some("true")),
+            ("mainline", mainline.as_deref()),
+            ("allow-ff", options.allow_ff.then_some("true")),
+        ];
+        let lines: String =
+            options.iter().filter_map(|(key, value)| Some(format!("\t{key} = {}\n", (*value)?))).collect();
+        let file = dir.join("opts");
+        if lines.is_empty() {
+            remove_if_exists(&file)
+        } else {
+            Ok(std::fs::write(file, format!("[options]\n{lines}"))?)
+        }
     }
 
     pub fn clear_sequencer(&self) -> Result<()> {
@@ -1147,7 +1351,10 @@ impl Repo {
             } else {
                 let dir = self.rebase_dir();
                 let original = self.commit_info(step.commit)?;
+                // Git adds the list of conflicts.
                 let message = std::fs::read_to_string(dir.join("message")).unwrap_or(original.message);
+                let comment = self.comment_string()?;
+                let message = crate::commit::without_conflict_list(&message, comment.fixed()).to_owned();
                 let author = std::fs::read_to_string(dir.join("author-script"))
                     .ok()
                     .and_then(|t| parse_author_script(&t))

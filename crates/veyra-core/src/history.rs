@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::Repo;
 use crate::checkout::{OnStopped, SwitchTarget};
 use crate::log::{LogQuery, Revisions};
+use crate::pattern::Pattern;
 
 /// How `describe` names a commit.
 #[derive(Debug, Clone, Default)]
@@ -110,7 +111,7 @@ impl Repo {
     /// Search tracked files for `pattern` (paths filtered by `spec`). Binary files are skipped.
     pub fn grep(
         &self,
-        pattern: &regex::Regex,
+        pattern: &Pattern,
         source: GrepSource,
         spec: &crate::worktree::Pathspec,
     ) -> Result<Vec<GrepMatch>> {
@@ -144,7 +145,8 @@ impl Repo {
             }
             for (i, line) in data.lines().enumerate() {
                 let text = line.to_str_lossy();
-                if pattern.is_match(&text) {
+                let is_match = pattern.is_match(&text).with_context(|| format!("line {} of {path}", i + 1))?;
+                if is_match {
                     out.push(GrepMatch { path: path.to_string(), line: i + 1, text: text.into_owned() });
                 }
             }

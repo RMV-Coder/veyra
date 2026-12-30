@@ -1,7 +1,30 @@
 //! Terminal output helpers. Colour is stripped automatically when not writing to a terminal
 //! (and honours `NO_COLOR`), courtesy of `anstream`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anstyle::{AnsiColor, Style};
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// `-q`: [`say!`] prints nothing from now on. Warnings, and what goes wrong, are printed always.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// `println!` for what `-q` leaves out.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        if !$crate::ui::is_quiet() {
+            anstream::println!($($arg)*);
+        }
+    };
+}
+pub(crate) use say;
 
 fn paint(style: Style, s: &str) -> String {
     format!("{style}{s}{style:#}")
@@ -24,6 +47,16 @@ pub fn bold(s: &str) -> String {
 }
 pub fn dim(s: &str) -> String {
     paint(Style::new().dimmed(), s)
+}
+
+/// Print `bytes` as they are, for programs. A Windows console only takes text: there, what isn't text is replaced.
+pub fn raw(bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout().lock();
+    if cfg!(windows) && out.is_terminal() {
+        return out.write_all(String::from_utf8_lossy(bytes).as_bytes());
+    }
+    out.write_all(bytes)
 }
 
 /// Print a value as pretty JSON.

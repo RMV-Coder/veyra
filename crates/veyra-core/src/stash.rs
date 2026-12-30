@@ -12,7 +12,7 @@
 //!
 //! The list of entries is the reflog of `refs/stash` (newest = `stash@{0}`), see [`StashLog`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ use gix::merge::tree::TreatAsUnresolved;
 use crate::Repo;
 use crate::flat::{self, FlatEntry, FlatTree};
 use crate::semantic::StructuralPass;
-use crate::worktree::AttributeSource;
+use crate::worktree::{AttributeSource, PathArg, Pathspec, TrackedDirectories};
 
 pub const STASH_REF: &str = "refs/stash";
 
@@ -36,6 +36,32 @@ pub struct StashEntry {
     pub commit: ObjectId,
     pub message: String,
     pub time: i64,
+}
+
+/// What [`Repo::stash_push`] puts away.
+#[derive(Debug, Default, Clone)]
+pub struct StashOptions<'a> {
+    pub message: Option<&'a str>,
+    /// Also untracked files.
+    pub include_untracked: bool,
+    /// Leave staged changes where they are, too.
+    pub keep_index: bool,
+    /// Only what changed in these files. (The entry has the whole index all the same, as in Git.)
+    pub paths: Option<Pathspec>,
+}
+
+/// A stash commit that was just made, and what is to become of the files whose changes it has.
+struct NewStash {
+    commit: ObjectId,
+    label: String,
+    /// The chosen files, as they are now and as they are to be.
+    files: FlatTree,
+    target_files: FlatTree,
+    /// The untracked ones among them.
+    untracked: FlatTree,
+    /// The index, as it is now and as it is to be.
+    index: FlatTree,
+    target_index: FlatTree,
 }
 
 /// What applying a stash did.
@@ -337,7 +363,7 @@ impl Repo {
         let author: gix::actor::Signature =
             self.git.author().ok_or_else(|| anyhow!("no author identity"))??.to_owned()?;
         let commit = gix::objs::Commit {
-            message: format!("{message}\n").as_str().into(),
+            message: message.into(),
             tree,
             author,
             committer,
@@ -351,14 +377,40 @@ impl Repo {
     /// Save local changes to a new stash entry and reset them away. Returns the stash commit,
     /// or `None` if there was nothing to save.
     ///
-    /// That ends a merge, cherry-pick or revert: the next commit would conclude it, without its changes. What the
-    /// merge had put aside gets an entry of its own.
-    pub fn stash_push(
-        &self,
-        message: Option<&str>,
-        include_untracked: bool,
-        keep_index: bool,
-    ) -> Result<Option<ObjectId>> {
+    /// Without chosen paths, that ends a merge, cherry-pick or revert: the next commit would conclude it, without its
+    /// changes. What the merge had put aside gets an entry of its own.
+    pub fn stash_push(&self, options: &StashOptions) -> Result<Option<ObjectId>> {
+        let Some(new) = self.make_stash(options)? else { return Ok(None) };
+        self.stash_store(new.commit, &new.label)?;
+        self.reset_what_is_in(&new)?;
+        if options.paths.is_none() {
+            self.note_orig_head()?;
+            self.clear_stopped_state()?;
+            self.end_merge_autostash(false)?;
+        }
+        Ok(Some(new.commit))
+    }
+
+    /// Put uncommitted changes aside, into a stash that only the file `note` names. Returns it, or `None` if there are none.
+    pub(crate) fn stash_aside(&self, note: &Path) -> Result<Option<ObjectId>> {
+        let options = StashOptions { message: Some("autostash"), ..Default::default() };
+        let Some(new) = self.make_stash(&options)? else { return Ok(None) };
+        std::fs::write(note, format!("{}\n", new.commit))
+            .with_context(|| format!("could not write {}", note.display()))?;
+        self.reset_what_is_in(&new)?;
+        Ok(Some(new.commit))
+    }
+
+    /// Take the changes that `new` has out of index and files.
+    fn reset_what_is_in(&self, new: &NewStash) -> Result<()> {
+        let stats = self.apply_worktree(&new.files, &new.target_files, &new.target_index)?;
+        let marks = self.index_marks()?.carried_in_move(&new.index, &new.target_index);
+        let marks = marks.without_intents(|path| new.untracked.contains_key(path));
+        self.write_index_with_marks(&new.target_index, &stats, &marks, &Default::default())
+    }
+
+    /// Save local changes in a stash commit that is in no list, or `None` if there are none. Nothing else changes.
+    fn make_stash(&self, options: &StashOptions) -> Result<Option<NewStash>> {
         self.require_identity()?;
         let head = self.head_commit_id()?.context("you do not have the initial commit yet")?;
         let index_file = self.load_index()?;
@@ -367,16 +419,55 @@ impl Repo {
         }
         let head_flat = self.flat_from_commit(head)?;
         let index = flat::flat_from_index_state(&index_file);
-        let mut snapshot = self.snapshot_to_stash(include_untracked)?;
+        let selects = |path: &BString| options.paths.as_ref().is_none_or(|paths| paths.matches(path.as_ref()));
+        let part = |tree: &FlatTree, selected: bool| -> FlatTree {
+            tree.iter()
+                .filter(|(path, _)| selects(path) == selected)
+                .map(|(path, entry)| (path.clone(), *entry))
+                .collect()
+        };
+        let mut target_index = index.clone();
+        if !options.keep_index {
+            let restored = part(&head_flat, true);
+            target_index = part(&index, false);
+            target_index.extend(restored.iter().map(|(path, entry)| (path.clone(), *entry)));
+            if options.paths.is_some() {
+                flat::refuse_file_and_directory(&target_index, restored.keys())?;
+            }
+        }
+
+        let mut snapshot = self.snapshot_to_stash(options.include_untracked)?;
         // Changes that the status doesn't show stay where they are.
-        let target_index = if keep_index { index.clone() } else { head_flat.clone() };
         self.keep_marked_changes(&snapshot.marked, &index, &target_index, &mut snapshot.flat, false)?;
-        let tracked: FlatTree =
-            snapshot.flat.iter().filter(|(p, _)| index.contains_key(*p)).map(|(p, e)| (p.clone(), *e)).collect();
-        let untracked: FlatTree =
-            snapshot.flat.iter().filter(|(p, _)| !index.contains_key(*p)).map(|(p, e)| (p.clone(), *e)).collect();
-        let has_untracked = include_untracked && !untracked.is_empty();
-        if tracked == head_flat && index == head_flat && !has_untracked {
+        let found = part(&snapshot.flat, true);
+        let (tracked, mut untracked): (FlatTree, FlatTree) =
+            found.iter().map(|(path, entry)| (path.clone(), *entry)).partition(|(path, _)| index.contains_key(path));
+        if !options.include_untracked {
+            untracked.clear();
+        } else if let Some(paths) = &options.paths {
+            let tracked_dirs = TrackedDirectories::of(index.keys());
+            untracked.retain(|path, _| !paths.leaves_out_untracked(path, &tracked_dirs, true));
+        }
+        // In the entry, all others are as they are staged.
+        let mut saved = part(&index, false);
+        saved.extend(tracked);
+
+        let differ = |old, new| flat::diff(old, new).iter().any(|change| selects(&change.path));
+        let has_changes = !untracked.is_empty() || differ(&head_flat, &index) || differ(&index, &saved);
+        if let Some(paths) = &options.paths {
+            // (With `-u`, Git only finds that out when it is too late.)
+            let is_known = |arg: &PathArg| {
+                arg.path.is_empty() || index.keys().chain(untracked.keys()).any(|path| arg.matches(path.as_ref()))
+            };
+            if let Some(arg) = paths.args.iter().find(|arg| !is_known(arg))
+                && (has_changes || !options.include_untracked)
+            {
+                let hint =
+                    if options.include_untracked { "" } else { "\n  hint: new files are only put away with `-u`" };
+                bail!("pathspec '{}' did not match any tracked file, so nothing was put away{hint}", arg.text);
+            }
+        }
+        if !has_changes {
             return Ok(None);
         }
 
@@ -386,39 +477,30 @@ impl Repo {
             crate::HeadState::Detached(_) => "(no branch)".into(),
         };
         let subject = format!("{} {}", crate::short(&head), info.summary());
-        let i = self.stash_commit(self.write_flat(&index)?, &[head], &format!("index on {branch}: {subject}"))?;
+        let i = self.stash_commit(self.write_flat(&index)?, &[head], &format!("index on {branch}: {subject}\n"))?;
         let mut parents = vec![head, i];
-        if has_untracked {
+        // (As with Git, it is there even if there are none.)
+        if options.include_untracked {
             let u = self.stash_commit(
                 self.write_flat(&untracked)?,
                 &[],
-                &format!("untracked files on {branch}: {subject}"),
+                &format!("untracked files on {branch}: {subject}\n"),
             )?;
             parents.push(u);
         }
-        let label = match message {
+        let label = match options.message {
             Some(m) => format!("On {branch}: {m}"),
             None => format!("WIP on {branch}: {subject}"),
         };
-        let w = self.stash_commit(self.write_flat(&tracked)?, &parents, &label)?;
+        // (No line break at the end, so that the entry has the same id as with Git.)
+        let commit = self.stash_commit(self.write_flat(&saved)?, &parents, &label)?;
 
-        self.stash_store(w, &label)?;
-
-        // Reset the changes away (keeping the index with --keep-index). Only tracked paths, plus
-        // untracked files that went into the stash, are touched; other untracked files stay.
-        let relevant: BTreeSet<&BString> = head_flat.keys().chain(index.keys()).collect();
-        let mut current: FlatTree =
-            snapshot.flat.iter().filter(|(p, _)| relevant.contains(p)).map(|(p, e)| (p.clone(), *e)).collect();
-        if has_untracked {
-            current.extend(untracked.iter().map(|(p, e)| (p.clone(), *e)));
-        }
-        let stats = self.apply_worktree(&current, &target_index, &target_index)?;
-        let marks = self.index_marks()?.carried_in_move(&index, &target_index);
-        let marks = marks.without_intents(|p| has_untracked && untracked.contains_key(p));
-        self.write_index_with_marks(&target_index, &stats, &marks, &Default::default())?;
-        self.clear_stopped_state()?;
-        self.end_merge_autostash(false)?;
-        Ok(Some(w))
+        // Only the tracked files are reset, and the untracked ones that went into the stash. Other untracked files stay.
+        let is_touched =
+            |path: &BString| head_flat.contains_key(path) || index.contains_key(path) || untracked.contains_key(path);
+        let files = found.into_iter().filter(|(path, _)| is_touched(path)).collect();
+        let target_files = part(&target_index, true);
+        Ok(Some(NewStash { commit, label, files, target_files, untracked, index, target_index }))
     }
 
     /// What is in the stash `commit`. Fails if it isn't one.
@@ -534,7 +616,11 @@ impl Repo {
         }
         // Changes come back unstaged, except new files (which would be untracked).
         let new_index = if restore_index {
-            self.with_stashed_index(&stash, ours)?
+            let index = self.with_stashed_index(&stash, ours)?;
+            if stash.index != stash.base {
+                self.note_orig_head()?;
+            }
+            index
         } else {
             let added = changes.iter().filter(|c| c.old.is_none()).filter_map(|c| Some((&c.path, c.new?)));
             flat::with_files(&index, added)
@@ -590,7 +676,6 @@ impl Repo {
 pub(crate) mod tests {
     use super::*;
     use crate::commit::CommitRequest;
-    use crate::worktree::Pathspec;
 
     /// A repository with a commit of the files `a` and `k`, which are both "base".
     pub(crate) struct Fixture {
@@ -626,16 +711,17 @@ pub(crate) mod tests {
             std::fs::read_to_string(self.dir.path().join(file)).unwrap()
         }
 
-        pub(crate) fn commit(&self, files: &[(&str, &str)]) {
+        pub(crate) fn commit(&self, files: &[(&str, &str)]) -> ObjectId {
             for (file, content) in files {
                 self.write(file, content);
             }
             self.repo.add(&Pathspec::all(), false).unwrap();
             self.repo.commit(&CommitRequest { message: "commit\n".into(), ..Default::default() }).unwrap();
+            self.repo.head_commit_id().unwrap().unwrap()
         }
 
         pub(crate) fn stash(&self, message: &str) -> ObjectId {
-            self.repo.stash_push(Some(message), false, false).unwrap().unwrap()
+            self.repo.stash_push(&StashOptions { message: Some(message), ..Default::default() }).unwrap().unwrap()
         }
 
         /// The messages of all entries, newest first.
@@ -669,16 +755,17 @@ pub(crate) mod tests {
         let notes = || fx.repo.progress().unwrap().into_keys().collect::<Vec<_>>();
         merge(&["a", "new"]);
         fx.stash("all");
-        assert_eq!((fx.read("a").as_str(), notes()), ("base\n", vec![]));
+        // (Where HEAD was is noted, as in Git.)
+        assert_eq!((fx.read("a").as_str(), notes()), ("base\n", vec!["ORIG_HEAD".into()]));
         // What stays in the index is no merge either.
         merge(&["a"]);
-        fx.repo.stash_push(None, false, true).unwrap().unwrap();
-        assert_eq!((fx.read("a").as_str(), notes()), ("merged\n", vec![]));
+        fx.repo.stash_push(&StashOptions { keep_index: true, ..Default::default() }).unwrap().unwrap();
+        assert_eq!((fx.read("a").as_str(), notes()), ("merged\n", vec!["ORIG_HEAD".into()]));
         fx.repo.reset(head, crate::checkout::ResetMode::Hard).unwrap();
         // There is nothing to put away, so it goes on.
         merge(&[]);
-        assert_eq!(fx.repo.stash_push(None, false, false).unwrap(), None);
-        assert_eq!(notes(), ["MERGE_HEAD", "MERGE_MSG", "SQUASH_MSG"]);
+        assert_eq!(fx.repo.stash_push(&StashOptions::default()).unwrap(), None);
+        assert_eq!(notes(), ["MERGE_HEAD", "MERGE_MSG", "ORIG_HEAD", "SQUASH_MSG"]);
     }
 
     #[test]

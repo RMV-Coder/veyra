@@ -823,7 +823,7 @@ fn log_names_the_part_of_a_range_that_is_unknown() {
     // Where a single revision is needed, a range is not an unknown one.
     for range in ["HEAD~1..HEAD", "HEAD~1...HEAD", "^HEAD"] {
         let message = format!("'{range}' is a range of commits, but a single revision is needed here");
-        env.veyra(&["show", range]).assert().code(1).stderr(predicate::str::contains(message));
+        env.veyra(&["rev-parse", range]).assert().code(1).stderr(predicate::str::contains(message));
     }
 }
 
@@ -7490,7 +7490,7 @@ fn index_marks_where_veyra_is_more_careful_than_git() {
     env.veyra(&["rm", "a"]).assert().failure().stderr(predicate::str::contains("local changes"));
     // A hidden change doesn't show in `status` and `diff`, as in Git.
     env.ok(&["checkout", "--", "c"]);
-    assert_eq!(env.ok(&["status", "--short"]), " M n\n");
+    assert_eq!(env.ok(&["status", "--short"]), " A n\n");
     assert!(!env.ok(&["diff"]).contains("mine"));
 }
 
@@ -13451,3 +13451,5 @@ fn autostashes_come_back_in_a_linked_worktree() {
     assert!(run(&["undo"]).contains("these stash entries stay"));
     assert_eq!((read().as_str(), list()), ("edited\n", entry));
 }
+
+mod options;

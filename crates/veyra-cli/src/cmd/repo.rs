@@ -5,13 +5,16 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::commit::CommitRequest;
-use veyra_core::index::RemoveOptions;
-use veyra_core::worktree::Pathspec;
-use veyra_core::{HeadState, Repo};
+use veyra_core::index::{RemoveOptions, Staging};
+use veyra_core::partial::PartialCommit;
+use veyra_core::progress::Stopped;
+use veyra_core::worktree::{Pathspec, WorktreeChanges};
+use veyra_core::{BString, HeadState, Repo};
 
 use super::{given_paths, journal, maybe_auto_checkpoint, pathspec, pathspec_from_here, plural};
+use crate::Ctx;
 use crate::cli::{CommitArgs, RestoreArgs, RmArgs};
-use crate::{Ctx, ui};
+use crate::ui::{self, say};
 
 pub fn init(
     ctx: &Ctx,
@@ -36,9 +39,9 @@ pub fn init(
     // Drop Windows' verbatim prefix (`\\?\`) for display.
     let git_dir = std::path::PathBuf::from(git_dir.to_string_lossy().trim_start_matches(r"\\?\"));
     if existed {
-        anstream::println!("Reinitialized existing repository in {}", git_dir.display());
+        say!("Reinitialized existing repository in {}", git_dir.display());
     } else {
-        anstream::println!("Initialized empty Veyra (Git-compatible) repository in {}", git_dir.display());
+        say!("Initialized empty Veyra (Git-compatible) repository in {}", git_dir.display());
     }
     Ok(())
 }
@@ -58,7 +61,9 @@ pub fn clone(
         std::path::PathBuf::from(trimmed.rsplit(['/', '\\', ':']).next().unwrap_or("repository"))
     });
     let path = if name.is_absolute() { name } else { ctx.cwd.join(name) };
-    anstream::eprintln!("Cloning into '{}'...", path.display());
+    if !ui::is_quiet() {
+        anstream::eprintln!("Cloning into '{}'...", path.display());
+    }
     let request = match (scope, sparse.is_empty()) {
         (Some(s), _) => Some(veyra_core::sparse::ScopeRequest::Named(s)),
         (None, false) => Some(veyra_core::sparse::ScopeRequest::Dirs(sparse)),
@@ -70,27 +75,27 @@ pub fn clone(
             veyra_core::promisor::validate_filter(&f)?;
             let (repo, dirs) = Repo::clone_partial(url, &path, &f, depth, req)?;
             if repo.is_partial() {
-                anstream::println!("Partial clone ({f}): missing objects are fetched when needed.");
+                say!("Partial clone ({f}): missing objects are fetched when needed.");
             } else {
                 ui::warn("the server doesn't support filters, so this is a full clone");
             }
             if let Some(d) = dirs {
-                anstream::println!("Sparse checkout of: {}", d.join(", "));
+                say!("Sparse checkout of: {}", d.join(", "));
             }
             repo
         }
         (None, Some(req)) => {
             let (repo, dirs) = Repo::clone_scoped_with(url, &path, req, shallow)?;
-            anstream::println!("Sparse checkout of: {}", dirs.join(", "));
+            say!("Sparse checkout of: {}", dirs.join(", "));
             repo
         }
         (None, None) => Repo::clone_from_with(url, &path, shallow)?,
     };
     if depth.is_some() {
-        anstream::println!("Shallow clone: the last {} of history.", plural(depth.unwrap_or(0) as usize, "commit"));
+        say!("Shallow clone: the last {} of history.", plural(depth.unwrap_or(0) as usize, "commit"));
     }
     let label = repo.head_label().unwrap_or_default();
-    anstream::println!("Cloned {} ({label})", veyra_core::remote::without_login(url));
+    say!("Cloned {} ({label})", veyra_core::remote::without_login(url));
     Ok(())
 }
 
@@ -103,6 +108,20 @@ fn status_letter(c: &veyra_core::PathChange) -> &'static str {
     }
 }
 
+/// The files that are only going to be added (`add -N`).
+fn only_intended(repo: &Repo) -> Result<BTreeSet<BString>> {
+    Ok(repo.index_marks()?.intents().map(|(path, _)| path.clone()).collect())
+}
+
+/// What `status` calls the changes in the files that aren't staged.
+fn unstaged_changes<'a>(
+    changes: &'a WorktreeChanges,
+    intended: &'a BTreeSet<BString>,
+) -> impl Iterator<Item = (&'static str, &'a BString)> {
+    let modified = changes.modified.iter().map(|p| (if intended.contains(p) { "new file:" } else { "modified:" }, p));
+    modified.chain(changes.deleted.iter().map(|p| ("deleted:", p)))
+}
+
 pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
     let repo = ctx.repo()?;
     maybe_auto_checkpoint(ctx, &repo);
@@ -110,6 +129,7 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
     let status = repo.status()?;
     let merge = repo.merge_head()?;
     let w = &status.worktree;
+    let intended = only_intended(&repo)?;
 
     if ctx.json {
         let staged: Vec<_> = status
@@ -117,7 +137,9 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
             .iter()
             .map(|c| json!({"path": c.path.to_string(), "status": c.status_letter().to_string()}))
             .collect();
-        let mut unstaged: Vec<_> = w.modified.iter().map(|p| json!({"path": p.to_string(), "status": "M"})).collect();
+        let letter = |p| if intended.contains(p) { "A" } else { "M" };
+        let mut unstaged: Vec<_> =
+            w.modified.iter().map(|p| json!({"path": p.to_string(), "status": letter(p)})).collect();
         unstaged.extend(w.deleted.iter().map(|p| json!({"path": p.to_string(), "status": "D"})));
         ui::json(&json!({
             "branch": head.branch_short(),
@@ -139,7 +161,7 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
             lines.entry(c.path.to_string()).or_insert((' ', ' ')).0 = c.status_letter();
         }
         for p in &w.modified {
-            lines.entry(p.to_string()).or_insert((' ', ' ')).1 = 'M';
+            lines.entry(p.to_string()).or_insert((' ', ' ')).1 = if intended.contains(p) { 'A' } else { 'M' };
         }
         for p in &w.deleted {
             lines.entry(p.to_string()).or_insert((' ', ' ')).1 = 'D';
@@ -182,8 +204,13 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
         let name = if kind == veyra_core::pick::PickKind::CherryPick { "cherry-pick" } else { "revert" };
         anstream::println!(
             "You are in the middle of a {name} of {}.
-  (fix conflicts, `veyra add` them, then `veyra {name} --continue`; or `veyra {name} --abort`)",
-            veyra_core::short(&commit)
+  ({}`veyra {name} --continue`; or `veyra {name} --abort`)",
+            veyra_core::short(&commit),
+            if w.conflicted.is_empty() {
+                "all conflicts are fixed: "
+            } else {
+                "fix conflicts, `veyra add` them, then "
+            }
         );
     } else if let Some(state) = repo.in_progress() {
         anstream::println!("A git operation is in progress: {state}");
@@ -204,13 +231,7 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
         printed = true;
     }
     let conflicted: BTreeSet<_> = w.conflicted.iter().collect();
-    let unstaged: Vec<_> = w
-        .modified
-        .iter()
-        .map(|p| ("modified:", p))
-        .chain(w.deleted.iter().map(|p| ("deleted:", p)))
-        .filter(|(_, p)| !conflicted.contains(p))
-        .collect();
+    let unstaged: Vec<_> = unstaged_changes(w, &intended).filter(|(_, p)| !conflicted.contains(p)).collect();
     if !unstaged.is_empty() {
         anstream::println!(
             "\nChanges not staged for commit:\n  (use \"veyra add <file>...\" to stage, \"veyra discard <file>...\" to discard{})",
@@ -238,24 +259,20 @@ pub fn status(ctx: &Ctx, short: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool) -> Result<()> {
+pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool, intent_only: bool) -> Result<()> {
     let repo = ctx.repo()?;
     if paths.is_empty() && !all && !update {
         bail!("nothing specified, nothing added\n  hint: maybe you wanted `veyra add .` or `veyra add -A`");
     }
     let outcome = journal(ctx, &repo, "add", false, || {
-        let out = if update {
-            repo.add_tracked(&pathspec(ctx, &repo, &paths)?)?
-        } else if all && paths.is_empty() {
-            repo.add_all()?
-        } else {
-            repo.add(&pathspec(ctx, &repo, &paths)?, force)?
-        };
+        // (Without paths, that is everything.)
+        let options = Staging { force, tracked_only: update, intent_only };
+        let out = repo.stage(&pathspec(ctx, &repo, &paths)?, options)?;
         let n = out.added.len() + out.modified.len() + out.removed.len();
         Ok((out, format!("stage {}", plural(n, "path"))))
     })?;
     for p in &outcome.added {
-        anstream::println!("{} {p}", ui::green("add"));
+        anstream::println!("{} {p}", ui::green(if intent_only { "intend to add" } else { "add" }));
     }
     for p in &outcome.modified {
         anstream::println!("{} {p}", ui::green("update"));
@@ -294,10 +311,8 @@ pub fn rm(ctx: &Ctx, args: RmArgs) -> Result<()> {
             Ok((removal, summary))
         })?;
     }
-    if !args.quiet {
-        for p in &removal.paths {
-            anstream::println!("rm '{p}'");
-        }
+    for p in &removal.paths {
+        say!("rm '{p}'");
     }
     // Everything else was removed above; like git, report these and fail.
     if !removal.outside.is_empty() {
@@ -343,7 +358,7 @@ pub fn restore(ctx: &Ctx, args: RestoreArgs) -> Result<()> {
         let summary = format!("{what} {}", plural(changed.len(), "path"));
         Ok((changed, summary))
     })?;
-    if args.quiet {
+    if ui::is_quiet() {
         return Ok(());
     }
     if changed.is_empty() {
@@ -390,20 +405,20 @@ pub fn checkout_paths(ctx: &Ctx, commit: &str, paths: &[String], force: bool) ->
         Ok((changed, summary))
     })?;
     if changed.is_empty() {
-        anstream::println!("nothing to restore");
+        say!("nothing to restore");
         return Ok(());
     }
     for p in &changed {
-        anstream::println!("restored {p}");
+        say!("restored {p}");
     }
     super::undo_hint("the previous contents were checkpointed; `veyra undo` brings them back");
     Ok(())
 }
 
-/// Compose the commit message from -m/-F, an editor, or a pending merge message. Also returns
-/// the comment string the message was cleaned of: `Some` only when it came from the editor
+/// Compose the commit message from -m/-F, an editor, or a message that was prepared (by a merge, for example). Also
+/// returns the comment string the message was cleaned of: `Some` only when it came from the editor
 /// (git's default clean-up is `strip` then, and `whitespace` otherwise).
-fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<(String, Option<String>)> {
+fn commit_message(repo: &Repo, args: &CommitArgs) -> Result<(String, Option<String>)> {
     if !args.message.is_empty() {
         return Ok((veyra_core::commit::clean_message(&args.message.join("\n\n"), None), None));
     }
@@ -420,16 +435,18 @@ fn commit_message(repo: &Repo, args: &CommitArgs, merging: bool) -> Result<(Stri
     };
     if args.no_edit {
         // Without an editor git cleans up whitespace only: a merge's conflict list stays.
-        let message = previous.context("--no-edit requires --amend (or a merge in progress)").or_else(|e| {
-            if merging {
-                repo.merge_message().map(|m| veyra_core::commit::clean_message(&m, None)).context("no merge message")
-            } else {
-                Err(e)
-            }
-        })?;
+        let prepared = || -> Result<Option<String>> {
+            let Some(message) = repo.prepared_message() else { return Ok(None) };
+            let comment = args.without_comments.then(|| repo.comment_string()?.for_message(&message)).transpose()?;
+            Ok(Some(veyra_core::commit::clean_message(&message, comment.as_deref())))
+        };
+        let message = previous.map_or_else(prepared, |message| Ok(Some(message)))?.context(
+            "--no-edit requires --amend (or a merge in progress, or what else has prepared a message, such as \
+             `merge --squash`)",
+        )?;
         return Ok((message, None));
     }
-    let template = previous.or_else(|| if merging { repo.merge_message() } else { None }).unwrap_or_default();
+    let template = previous.or_else(|| repo.prepared_message()).unwrap_or_default();
     // `core.commentChar=auto` picks a character the message doesn't start a line with.
     let comment = repo.comment_string()?.for_message(&template)?;
     let edited = edit_message(repo, &template, &comment)?;
@@ -456,6 +473,66 @@ pub(crate) fn rebase_message_editor(repo: &Repo) -> impl FnMut(&str, &str) -> Re
     move |template: &str, comment: &str| edit_message(repo, template, comment)
 }
 
+/// What `commit` is to take.
+enum Selection {
+    /// What is staged.
+    Staged,
+    /// All changes to tracked files (`-a`).
+    All,
+    /// What is staged, and what changed in these files (`-i`).
+    With(Pathspec),
+    /// What these files contain, and nothing else that is staged.
+    Only(Pathspec),
+}
+
+impl Selection {
+    fn of(ctx: &Ctx, repo: &Repo, args: &CommitArgs) -> Result<Selection> {
+        let has_paths = !args.paths.is_empty();
+        if args.all && (has_paths || args.only || args.include) {
+            bail!("-a takes every tracked file, so it doesn't go with named files, --only or --include");
+        }
+        if args.include && !has_paths {
+            bail!("--include needs the names of the files to commit together with what is staged");
+        }
+        // Without files, it is for changing a message, or for an empty commit, whatever is staged.
+        if args.only && !has_paths && !args.amend && !args.allow_empty {
+            bail!("--only needs the names of the files to commit");
+        }
+        Ok(match (args.all, args.only || has_paths) {
+            (true, _) => Selection::All,
+            (false, false) => Selection::Staged,
+            (false, true) if args.include => Selection::With(pathspec(ctx, repo, &args.paths)?),
+            (false, true) if has_paths => Selection::Only(pathspec(ctx, repo, &args.paths)?),
+            (false, true) => Selection::Only(Pathspec::literal([])),
+        })
+    }
+
+    /// For [`Selection::Only`], get the index ready to commit from.
+    fn separately(&self, repo: &Repo) -> Result<Option<PartialCommit>> {
+        let Selection::Only(spec) = self else { return Ok(None) };
+        if let Some(stopped @ (Stopped::Merge | Stopped::CherryPick)) = repo.concluded_by_commit() {
+            let name = stopped.name();
+            bail!(
+                "cannot commit only some files during a {name}: the next commit concludes it, with all that belongs to it\n  \
+                 hint: commit without naming files, or with `--include` to add these to what is staged"
+            );
+        }
+        Ok(Some(repo.partial_commit(spec)?))
+    }
+}
+
+/// What `--smart` shows to the AI, and what `commit` looks at before it commits: `repo`, or for chosen files, the
+/// repository as [`PartialCommit`] sees it.
+pub(crate) fn with_what_is_committed<T>(
+    ctx: &Ctx,
+    repo: &Repo,
+    args: &CommitArgs,
+    look: impl FnOnce(&Repo) -> Result<T>,
+) -> Result<T> {
+    let partial = Selection::of(ctx, repo, args)?.separately(repo)?;
+    look(partial.as_ref().map_or(repo, |partial| &partial.repo))
+}
+
 /// `commit --dry-run`: list what the commit would contain, in the layout of `git status`, and
 /// change nothing — no commit, no index update (not even for `-a`), no hooks, no editor, no
 /// journal entry. Like Git, exits 1 when there is nothing to commit.
@@ -476,27 +553,28 @@ fn commit_dry_run(ctx: &Ctx, args: &CommitArgs) -> Result<()> {
         Some(id) => repo.flat_from_tree(repo.commit_tree_id(id)?)?,
         None => Default::default(),
     };
-    let w = repo.worktree_changes()?;
-    let no_paths = Vec::new();
-    let (candidate, conflicted) = if args.all {
-        // `-a` stages tracked changes and resolves conflicts; here only in memory.
-        (repo.flat_index_with_tracked_changes()?, &no_paths)
-    } else {
-        (repo.flat_index()?, &w.conflicted)
+    let selection = Selection::of(ctx, &repo, args)?;
+    let partial = selection.separately(&repo)?;
+    let index = partial.as_ref().map_or(&repo, |partial| &partial.repo);
+    let w = index.worktree_changes()?;
+    // `-a` and `-i` stage tracked changes and resolve conflicts; here only in memory.
+    let candidate = match &selection {
+        Selection::All => repo.flat_index_with_tracked_changes(&Pathspec::all())?,
+        Selection::With(spec) => repo.flat_index_with_tracked_changes(spec)?,
+        Selection::Staged | Selection::Only(_) => index.flat_index()?,
     };
-    let unmerged: BTreeSet<_> = conflicted.iter().collect();
+    let is_taken = |path: &BString| match &selection {
+        Selection::All => true,
+        Selection::With(spec) => spec.matches(path.as_ref()),
+        Selection::Staged | Selection::Only(_) => false,
+    };
+    let conflicted: Vec<_> = w.conflicted.iter().filter(|p| !is_taken(p)).collect();
+    let unmerged: BTreeSet<_> = conflicted.iter().copied().collect();
     let staged: Vec<_> =
         veyra_core::flat::diff(&base, &candidate).into_iter().filter(|c| !unmerged.contains(&c.path)).collect();
-    let mut unstaged: Vec<_> = if args.all {
-        Vec::new()
-    } else {
-        w.modified
-            .iter()
-            .map(|p| ("modified:", p))
-            .chain(w.deleted.iter().map(|p| ("deleted:", p)))
-            .filter(|(_, p)| !unmerged.contains(p))
-            .collect()
-    };
+    let intended = only_intended(index)?;
+    let mut unstaged: Vec<_> =
+        unstaged_changes(&w, &intended).filter(|(_, p)| !unmerged.contains(p) && !is_taken(p)).collect();
     unstaged.sort_by(|a, b| a.1.cmp(b.1));
     // Git's rule: a staged change, or a merge with every conflict resolved, is something to commit.
     let committable = !staged.is_empty() || (merging && conflicted.is_empty());
@@ -526,7 +604,7 @@ fn commit_dry_run(ctx: &Ctx, args: &CommitArgs) -> Result<()> {
     }
     if !conflicted.is_empty() {
         anstream::println!("Unmerged paths:\n  (use \"veyra add <file>...\" to mark resolution)");
-        for p in conflicted {
+        for p in &conflicted {
             anstream::println!("\t{}", ui::red(&format!("both modified:   {p}")));
         }
         anstream::println!();
@@ -584,10 +662,13 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if merging && args.amend {
         bail!("you are in the middle of a merge, cherry-pick or revert; cannot amend");
     }
-
-    if !args.all {
+    let selection = Selection::of(ctx, &repo, &args)?;
+    if matches!(selection, Selection::Staged) {
         repo.refuse_conflicts("commit")?;
     }
+    // Hooks and checks look at the index that is committed.
+    let partial = selection.separately(&repo)?;
+    let index = partial.as_ref().map_or(&repo, |partial| &partial.repo);
 
     // Trailers: provenance and intent links (declared, never inferred).
     let mut trailers = Vec::new();
@@ -621,28 +702,36 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         repo.write_index_with_marks(&flat, &Default::default(), &original_marks, &Default::default())
     };
     let prepared = (|| -> Result<String> {
-        if args.all {
-            repo.add_tracked(&Pathspec::all())?;
+        match &selection {
+            Selection::All => _ = repo.add_tracked(&Pathspec::all())?,
+            Selection::With(spec) => {
+                repo.add_tracked(spec)?;
+                repo.refuse_conflicts("commit")?;
+            }
+            Selection::Staged | Selection::Only(_) => {}
         }
         if !args.no_verify {
-            repo.run_hook("pre-commit", &[], None)?;
-            super::tools::pre_commit_checks(&repo, args.allow_secrets)?;
+            index.run_hook("pre-commit", &[], None)?;
+            super::tools::pre_commit_checks(index, args.allow_secrets)?;
         }
         let (message, comment) = if args.smart {
-            (super::ai::propose_commit_message(ctx, &repo)?, None)
+            (super::ai::propose_commit_message(ctx, index)?, None)
         } else {
-            commit_message(&repo, &args, merging)?
+            commit_message(&repo, &args)?
         };
         // prepare-commit-msg and commit-msg may rewrite the message file, like in git.
         let msg_file = repo.git_dir().join("COMMIT_EDITMSG");
         std::fs::write(&msg_file, &message)?;
         let msg_path = msg_file.to_string_lossy().into_owned();
+        let is_there = |name: &str| repo.git_dir().join(name).exists();
         let source = if !args.message.is_empty() || args.file.is_some() || args.smart {
             "message"
-        } else if merging {
-            "merge"
         } else if args.amend {
             "commit"
+        } else if is_there("SQUASH_MSG") {
+            "squash"
+        } else if merging || is_there("MERGE_MSG") {
+            "merge"
         } else {
             "template"
         };
@@ -653,9 +742,9 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         {
             hook_args.push(h.as_str());
         }
-        repo.run_hook("prepare-commit-msg", &hook_args, None)?;
+        index.run_hook("prepare-commit-msg", &hook_args, None)?;
         if !args.no_verify {
-            repo.run_hook("commit-msg", &[msg_path.as_str()], None)?;
+            index.run_hook("commit-msg", &[msg_path.as_str()], None)?;
         }
         // A message from the editor is cleaned of the same comment lines again after the hooks.
         let message = veyra_core::commit::clean_message(&std::fs::read_to_string(&msg_file)?, comment.as_deref());
@@ -664,15 +753,15 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         }
         Ok(message)
     })();
-    let message = match prepared {
-        Ok(m) => m,
-        Err(err) => {
-            if args.all {
-                let _ = restore_index(&repo);
-            }
-            return Err(err);
+    let previous_head = repo.head_commit_id()?;
+    // Whatever goes wrong, what was staged for this commit isn't afterwards.
+    let undo_staging = |err: anyhow::Error| {
+        if !matches!(selection, Selection::Staged) && repo.head_commit_id().is_ok_and(|head| head == previous_head) {
+            let _ = restore_index(&repo);
         }
+        err
     };
+    let message = prepared.map_err(undo_staging)?;
     let sign = if args.gpg_sign {
         veyra_core::sign::SignMode::Always
     } else if args.no_gpg_sign {
@@ -683,19 +772,28 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     let request =
         CommitRequest { message, amend: args.amend, allow_empty: args.allow_empty, trailers, author: None, sign };
     let parent_tree = repo.head_tree_id()?;
-    let previous_head = repo.head_commit_id()?;
-    let id = if picking {
+    let stopped = repo.concluded_by_commit();
+    let ends_series = repo.at_sequence_stop()? && repo.sequencer_todo().is_ok_and(|todo| todo.len() == 1);
+    let committed = if let Some(partial) = &partial {
+        partial.commit(&repo, &request)
+    } else if picking {
         // Finishing a stopped cherry-pick/revert keeps the original author, like git.
-        repo.continue_pick(Some(veyra_core::commit::add_trailers(&request.message, &request.trailers)))?
+        let message = veyra_core::commit::add_trailers(&request.message, &request.trailers);
+        repo.continue_pick(Some(message), args.allow_empty)
     } else if merging {
-        repo.commit_merge(&request)?
+        repo.commit_merge(&request)
     } else {
-        repo.commit(&request)?
+        repo.commit(&request)
     };
+    let id = committed.map_err(undo_staging)?;
     let info = repo.commit_info(id)?;
     let changes = veyra_core::flat::diff(&repo.flat_from_tree(parent_tree)?, &repo.flat_from_tree(info.tree)?);
     let summary =
         format!("{} {} {}", if args.amend { "amend" } else { "commit" }, veyra_core::short(&id), info.summary());
+    // The last commit of a series was the one that stopped.
+    if ends_series && let Err(err) = repo.clear_sequencer() {
+        ui::warn(&format!("could not remove what is left of the series: {err:#}"));
+    }
     // If this concludes a merge that had put changes aside, they come back.
     if let Err(err) = repo.end_merge_autostash(true) {
         ui::warn(&format!("the changes that --autostash had put aside could not be brought back: {err:#}"));
@@ -711,16 +809,19 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
         ui::warn(&err);
     }
 
-    if args.quiet {
+    if partial.is_some() {
+        super::report_ended(&repo, stopped, "and what else it changed is left as it is");
+    }
+    if ui::is_quiet() {
         // `-q`: like git, no summary after a successful commit.
-        super::report_auto_resolutions(&repo);
+        super::report_auto_resolutions(index);
         super::report_autostashes(&repo);
         return Ok(());
     }
     let branch = repo.head_label()?;
     let root = if info.parents.is_empty() { " (root-commit)" } else { "" };
     anstream::println!("[{branch}{root} {}] {}", veyra_core::short(&id), info.summary());
-    super::report_auto_resolutions(&repo);
+    super::report_auto_resolutions(index);
     let added = changes.iter().filter(|c| c.old.is_none()).count();
     let deleted = changes.iter().filter(|c| c.new.is_none()).count();
     let mut line = format!(" {} changed", plural(changes.len(), "file"));
@@ -757,7 +858,7 @@ pub fn clean(ctx: &Ctx, force: bool, dry_run: bool, dirs: bool, paths: Vec<Strin
         })?
     };
     for p in &removed {
-        anstream::println!("{} {p}", if dry_run { "Would remove" } else { "Removing" });
+        say!("{} {p}", if dry_run { "Would remove" } else { "Removing" });
     }
     if !dry_run && !removed.is_empty() {
         super::undo_hint("the files were checkpointed first; `veyra undo` brings them back");

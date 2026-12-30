@@ -33,6 +33,9 @@ fn report_lines(report: &ApplyReport) -> Vec<String> {
             out.push(format!("state    {} in progress, as it was then", change.now.join(" and ")));
         }
     }
+    if report.message_changed && report.in_progress.is_none() {
+        out.push("message  the one prepared for the next commit is as it was then".into());
+    }
     let stashes = |wanted: StashChange| {
         let messages = report.stashes.iter().filter(move |(change, _)| *change == wanted).map(|(_, message)| message);
         messages.collect::<Vec<_>>()

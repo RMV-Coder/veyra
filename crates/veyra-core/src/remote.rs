@@ -1,4 +1,5 @@
-//! Remotes: configuration, fetch and clone (through gitoxide's protocol implementation). Push is in [`crate::push`].
+//! Remotes: configuration and clone (through gitoxide's protocol implementation). Fetch is in [`crate::fetch`], and push
+//! in [`crate::push`].
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -10,9 +11,10 @@ use gix::bstr::ByteSlice;
 use crate::Repo;
 
 /// How a fetch or clone treats history depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Depth {
     /// Keep the shallow boundary where it is (a full repository stays full).
+    #[default]
     Unchanged,
     /// Have only the last `n` commits of each fetched branch (`--depth n`).
     Last(u32),
@@ -33,7 +35,7 @@ pub fn without_login(url: &str) -> String {
 }
 
 impl Depth {
-    fn shallow(self) -> Result<gix::remote::fetch::Shallow> {
+    pub(crate) fn shallow(self) -> Result<gix::remote::fetch::Shallow> {
         use gix::remote::fetch::Shallow;
         Ok(match self {
             Depth::Unchanged => Shallow::NoChange,
@@ -56,13 +58,6 @@ pub struct RemoteInfo {
     pub name: String,
     pub fetch_url: Option<String>,
     pub push_url: Option<String>,
-}
-
-/// Summary of a fetch.
-#[derive(Debug, Clone, Default)]
-pub struct FetchSummary {
-    pub remote: String,
-    pub updated_refs: Vec<(String, String)>,
 }
 
 static NEVER_INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -101,8 +96,11 @@ impl Repo {
             bail!("no such remote: '{name}'");
         }
         let prefix = format!("refs/remotes/{name}/");
-        let doomed: Vec<(String, Option<gix::ObjectId>)> =
-            self.all_refs()?.into_keys().filter(|r| r.starts_with(&prefix)).map(|r| (r, None)).collect();
+        let refs = self.read_refs()?;
+        let doomed: Vec<(String, Option<gix::ObjectId>)> = (refs.plain.into_keys().chain(refs.symbolic.into_keys()))
+            .filter(|r| r.starts_with(&prefix))
+            .map(|r| (r, None))
+            .collect();
         self.set_refs(&doomed, &format!("remote: remove {name}"))?;
         Ok(())
     }
@@ -124,66 +122,10 @@ impl Repo {
         })
     }
 
-    /// Fetch from `remote` (or the default remote) using its configured refspecs.
-    pub fn fetch(&self, remote: Option<&str>) -> Result<FetchSummary> {
-        self.fetch_with(remote, Depth::Unchanged)
-    }
-
-    /// Fetch, optionally changing the shallow boundary. In a partial clone the promisor remote
-    /// is fetched with its object filter, so the repository stays partial.
-    pub fn fetch_with(&self, remote: Option<&str>, depth: Depth) -> Result<FetchSummary> {
-        if depth == Depth::Unchanged
-            && let Some(promisor) = self.promisor_remote()
-            && remote.is_none_or(|r| r == promisor)
-        {
-            let updated_refs = self.fetch_partial(&promisor)?;
-            return Ok(FetchSummary { remote: promisor, updated_refs });
-        }
-        let default = self.git.remote_default_name(gix::remote::Direction::Fetch).map(|name| name.to_string());
-        let remote = match remote.or(default.as_deref()) {
-            Some(name) => self.find_remote(name)?,
-            None => bail!("no remote configured\n  hint: veyra remote add origin <url>"),
-        };
-        let name =
-            remote.name().map(|n| n.as_bstr().to_str_lossy().into_owned()).unwrap_or_else(|| "(anonymous)".into());
-        let connection = remote
-            .connect(gix::remote::Direction::Fetch)
-            .with_context(|| format!("could not connect to remote '{name}'"))?;
-        let outcome = connection
-            .prepare_fetch(gix::progress::Discard, Default::default())
-            .with_context(|| format!("could not negotiate with '{name}'"))?
-            .with_shallow(depth.shallow()?)
-            .receive(gix::progress::Discard, &NEVER_INTERRUPT)
-            .with_context(|| format!("fetch from '{name}' failed"))?;
-        let mut summary = FetchSummary { remote: name, updated_refs: Vec::new() };
-        let update_refs = match &outcome.status {
-            gix::remote::fetch::Status::Change { update_refs, .. } => Some(update_refs),
-            gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => Some(update_refs),
-        };
-        if let Some(update_refs) = update_refs {
-            for (update, edit) in update_refs.updates.iter().zip(&update_refs.edits) {
-                // Refs that were only checked are not updates: leave them out.
-                if matches!(update.mode, gix::remote::fetch::refs::update::Mode::NoChangeNeeded) {
-                    continue;
-                }
-                let mode = format!("{}", update.mode);
-                summary.updated_refs.push((edit.name.as_bstr().to_str_lossy().into_owned(), mode));
-            }
-        }
-        Ok(summary)
-    }
-
     /// The refs a remote advertises (`git ls-remote`): `(name, id, peeled id of a tag)`.
     /// `remote` is a configured remote's name or a URL.
     pub fn remote_refs(&self, remote: &str) -> Result<Vec<RemoteRef>> {
-        let handle = match self.find_remote(remote) {
-            Ok(r) => r,
-            Err(err) if self.git.remote_names().iter().any(|name| name == remote) => return Err(err),
-            Err(_) => self
-                .git
-                .remote_at(remote)
-                .map_err(|e| anyhow!("'{}' is neither a remote nor a URL: {e}", without_login(remote)))?,
-        };
+        let handle = self.with_absolute_path(self.remote_or_url(remote)?)?;
         let connection = handle
             .connect(gix::remote::Direction::Fetch)
             .with_context(|| format!("could not connect to '{}'", without_login(remote)))?;
@@ -226,7 +168,9 @@ impl Repo {
         let (repo, _) = prepare
             .fetch_only(gix::progress::Discard, &NEVER_INTERRUPT)
             .with_context(|| format!("could not fetch {}", without_login(url)))?;
-        Ok(Repo::from_gix(repo))
+        let repo = Repo::from_gix(repo);
+        repo.note_default_branch_of_clone()?;
+        Ok(repo)
     }
 
     /// Clone `url` into `path` and check out the default branch.
@@ -251,7 +195,9 @@ impl Repo {
         let (repo, _) = checkout
             .main_worktree(gix::progress::Discard, &NEVER_INTERRUPT)
             .context("could not check out the working tree")?;
-        Ok(Repo::from_gix(repo))
+        let repo = Repo::from_gix(repo);
+        repo.note_default_branch_of_clone()?;
+        Ok(repo)
     }
 }
 

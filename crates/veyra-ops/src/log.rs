@@ -73,6 +73,7 @@ impl Operation {
             && self.before.worktree == self.after.worktree
             && self.before.same_marks(&self.after)
             && self.before.same_except_marks(&self.after, repo)
+            && self.before.same_messages(&self.after, repo)
     }
 
     /// Can `veyra undo` target this operation?
@@ -526,6 +527,9 @@ fn describe_external(repo: &Repo, before: &View, after: &View) -> String {
         let names: Vec<&str> = changed.iter().take(3).map(|k| veyra_core::refs::shorten(k)).collect();
         let more = if changed.len() > 3 { format!(" +{}", changed.len() - 3) } else { String::new() };
         parts.push(format!("refs changed: {}{more}", names.join(", ")));
+    }
+    if changed.is_empty() && !before.same_symbolic_refs(after) {
+        parts.push("symbolic refs changed".into());
     }
     if !before.same_stashes(after) && before.refs.get(STASH_REF) == after.refs.get(STASH_REF) {
         parts.push("stash entries changed".into());

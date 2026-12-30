@@ -166,22 +166,15 @@ pub(crate) fn propose_commit_message(ctx: &Ctx, repo: &Repo) -> Result<String> {
 fn commit_args_like(args: &CommitArgs, message: String) -> CommitArgs {
     CommitArgs {
         message: vec![message],
-        file: None,
-        all: false,
-        amend: false,
         no_edit: true,
-        allow_empty: false,
         trailer: args.trailer.clone(),
-        assisted_by: None,
         intent: args.intent.clone(),
         allow_secrets: args.allow_secrets,
         no_verify: args.no_verify,
         quiet: args.quiet,
         gpg_sign: args.gpg_sign,
         no_gpg_sign: args.no_gpg_sign,
-        smart: false,
-        split: false,
-        dry_run: false,
+        ..Default::default()
     }
 }
 
@@ -257,7 +250,7 @@ pub fn run(ctx: &Ctx, command: AiCommand) -> Result<()> {
             Ok(())
         }
         AiCommand::Commit { split, dry_run } => {
-            let args = commit_args_like_empty(split, dry_run);
+            let args = CommitArgs { smart: !split, split, dry_run, ..Default::default() };
             if split { split_commit(ctx, args) } else { smart_commit(ctx, args) }
         }
         AiCommand::Explain { revision, staged, dry_run } => explain(ctx, revision, staged, dry_run),
@@ -268,46 +261,16 @@ pub fn run(ctx: &Ctx, command: AiCommand) -> Result<()> {
     }
 }
 
-fn commit_args_like_empty(split: bool, dry_run: bool) -> CommitArgs {
-    let mut a = commit_args_like(&empty_commit_args(), String::new());
-    a.message.clear();
-    a.no_edit = false;
-    a.smart = !split;
-    a.split = split;
-    a.dry_run = dry_run;
-    a
-}
-
-fn empty_commit_args() -> CommitArgs {
-    CommitArgs {
-        message: vec![],
-        file: None,
-        all: false,
-        amend: false,
-        no_edit: false,
-        allow_empty: false,
-        trailer: vec![],
-        assisted_by: None,
-        intent: vec![],
-        allow_secrets: false,
-        no_verify: false,
-        quiet: false,
-        gpg_sign: false,
-        no_gpg_sign: false,
-        smart: false,
-        split: false,
-        dry_run: false,
-    }
-}
-
 pub(crate) fn smart_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if args.dry_run {
         let repo = ctx.repo()?;
-        let head = repo.flat_head()?;
-        let index = repo.flat_staged(&head)?;
-        let request = tasks::commit_message(&diff_text(&repo, &head, &index)?, &recent_subjects(&repo)?);
-        send(&repo, &request, true)?;
-        return Ok(());
+        return super::repo::with_what_is_committed(ctx, &repo, &args, |repo| {
+            let head = repo.flat_head()?;
+            let index = repo.flat_staged(&head)?;
+            let request = tasks::commit_message(&diff_text(repo, &head, &index)?, &recent_subjects(repo)?);
+            send(repo, &request, true)?;
+            Ok(())
+        });
     }
     super::repo::commit(ctx, args)
 }

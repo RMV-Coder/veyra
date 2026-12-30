@@ -1,47 +1,78 @@
 //! stash / shelve / unshelve.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use serde_json::json;
 use veyra_core::diff::NewSide;
-use veyra_core::stash::StashApply;
+use veyra_core::stash::{StashApply, StashOptions};
 
 use super::{journal, plural};
 use crate::cli::{StashArgs, StashCommand};
-use crate::{Ctx, Reported, ui};
+use crate::ui::{self, say};
+use crate::{Ctx, Reported};
 
 pub fn stash(ctx: &Ctx, args: StashArgs) -> Result<()> {
-    let command = args.command.unwrap_or(StashCommand::Push {
-        message: args.message,
-        include_untracked: args.include_untracked,
-        keep_index: args.keep_index,
-    });
-    run(ctx, command)
+    match args.command {
+        Some(command) => run(ctx, command),
+        None => push(ctx, args.message, args.include_untracked, args.keep_index, args.paths),
+    }
+}
+
+/// Put changes away: all, or those in `paths`.
+pub fn push(
+    ctx: &Ctx,
+    message: Option<String>,
+    include_untracked: bool,
+    keep_index: bool,
+    paths: Vec<String>,
+) -> Result<()> {
+    let repo = ctx.repo()?;
+    let paths = if paths.is_empty() { None } else { Some(super::pathspec(ctx, &repo, &paths)?) };
+    let options = StashOptions { message: message.as_deref(), include_untracked, keep_index, paths };
+    let concluding = repo.concluded_by_commit();
+    let goes_on = options.paths.is_some() && concluding.is_some();
+    let staged = if goes_on { repo.staged_changes()? } else { Vec::new() };
+    let saved = journal(ctx, &repo, "stash", true, || {
+        let saved = repo.stash_push(&options)?;
+        let summary = match saved {
+            Some(id) => format!("stash {}", veyra_core::short(&id)),
+            None => "stash: nothing to save".into(),
+        };
+        Ok((saved, summary))
+    })?;
+    let Some(id) = saved else {
+        say!("No local changes to save");
+        return Ok(());
+    };
+    // (The changes that a merge had put aside may be on top of it.)
+    let entries = repo.stash_list()?;
+    let message = entries.into_iter().find(|e| e.commit == id).map(|e| e.message).unwrap_or_default();
+    say!("Saved working directory and index state {message}");
+    super::report_ended(&repo, concluding, "and its changes are in the stash");
+    // The next commit would count the other branch as merged, without what was put away here.
+    if let Some(stopped) = concluding.filter(|_| !staged.is_empty()) {
+        let left: BTreeSet<_> = repo.staged_changes()?.into_iter().map(|change| change.path).collect();
+        let gone: Vec<_> = staged.into_iter().map(|change| change.path).filter(|path| !left.contains(path)).collect();
+        if !gone.is_empty() {
+            let name = stopped.name();
+            let files = veyra_core::saving::list(&gone);
+            ui::warn(&format!("the {name} goes on without what was staged in these files:{files}"));
+            ui::hint(&format!(
+                "to have it in the {name}, `veyra stash pop --index` before you commit, or `veyra undo`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn run(ctx: &Ctx, command: StashCommand) -> Result<()> {
+    if let StashCommand::Push { message, include_untracked, keep_index, quiet: _, paths } = command {
+        return push(ctx, message, include_untracked, keep_index, paths);
+    }
     let repo = ctx.repo()?;
     match command {
-        StashCommand::Push { message, include_untracked, keep_index } => {
-            let concluding = repo.concluded_by_commit();
-            let saved = journal(ctx, &repo, "stash", true, || {
-                let w = repo.stash_push(message.as_deref(), include_untracked, keep_index)?;
-                let summary = match w {
-                    Some(id) => format!("stash {}", veyra_core::short(&id)),
-                    None => "stash: nothing to save".into(),
-                };
-                Ok((w, summary))
-            })?;
-            match saved {
-                Some(id) => {
-                    // (The changes that a merge had put aside may be on top of it.)
-                    let entries = repo.stash_list()?;
-                    let message = entries.into_iter().find(|e| e.commit == id).map(|e| e.message).unwrap_or_default();
-                    anstream::println!("Saved working directory and index state {message}");
-                    super::report_ended(&repo, concluding, "and its changes are in the stash");
-                }
-                None => anstream::println!("No local changes to save"),
-            }
-        }
+        StashCommand::Push { .. } => unreachable!("done above"),
         StashCommand::List => {
             let list = repo.stash_list()?;
             if ctx.json {
@@ -78,15 +109,15 @@ pub fn run(ctx: &Ctx, command: StashCommand) -> Result<()> {
                 anstream::println!(" {} changed", plural(diffs.len(), "file"));
             }
         }
-        StashCommand::Apply { entry, index } => apply(ctx, &repo, entry, index, false)?,
-        StashCommand::Pop { entry, index } => apply(ctx, &repo, entry, index, true)?,
-        StashCommand::Drop { entry } => {
+        StashCommand::Apply { entry, index, quiet: _ } => apply(ctx, &repo, entry, index, false)?,
+        StashCommand::Pop { entry, index, quiet: _ } => apply(ctx, &repo, entry, index, true)?,
+        StashCommand::Drop { entry, quiet: _ } => {
             let e = repo.stash_entry(entry.as_deref())?;
             journal(ctx, &repo, "stash-drop", false, || {
                 repo.stash_drop(&e)?;
                 Ok(((), format!("drop stash@{{{}}}", e.index)))
             })?;
-            anstream::println!("Dropped stash@{{{}}} ({})", e.index, veyra_core::short(&e.commit));
+            say!("Dropped stash@{{{}}} ({})", e.index, veyra_core::short(&e.commit));
         }
         StashCommand::Clear => {
             ctx.confirm_destructive("stash clear")?;
@@ -113,9 +144,9 @@ fn apply(ctx: &Ctx, repo: &veyra_core::Repo, entry: Option<String>, index: bool,
     super::report_auto_resolutions(repo);
     match outcome {
         StashApply::Applied { paths } => {
-            anstream::println!("Applied stash@{{{}}} ({}): {}", e.index, plural(paths, "path"), e.message);
+            say!("Applied stash@{{{}}} ({}): {}", e.index, plural(paths, "path"), e.message);
             if pop {
-                anstream::println!("Dropped stash@{{{}}} ({})", e.index, veyra_core::short(&e.commit));
+                say!("Dropped stash@{{{}}} ({})", e.index, veyra_core::short(&e.commit));
             }
         }
         StashApply::Conflicts(paths) => {

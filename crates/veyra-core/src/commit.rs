@@ -73,6 +73,15 @@ pub fn clean_message(message: &str, comment: Option<&str>) -> String {
     s
 }
 
+/// `message` without the list of conflicts that ends it if Git or Veyra stopped at one. Other lines that begin with `comment`
+/// stay: they are what the author wrote.
+pub(crate) fn without_conflict_list<'a>(message: &'a str, comment: &str) -> &'a str {
+    let Some((before, list)) = message.rsplit_once(&format!("\n{comment} Conflicts:\n")) else { return message };
+    let is_path =
+        |line: &str| line.trim().is_empty() || line.strip_prefix(comment).is_some_and(|l| l.starts_with('\t'));
+    if list.lines().all(is_path) { before } else { message }
+}
+
 /// What marks a comment line in a message, from `core.commentChar` / `core.commentString`
 /// (Git reads both keys the same way; the last one set wins).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +393,20 @@ mod tests {
         assert_eq!(auto_comment_char("a\n# x\nb\n# y\n"), Some(';'));
         assert_eq!(auto_comment_char("a\n# x\n  # y\n"), Some(';'));
         assert_eq!(auto_comment_char("cp\n# h\n; s\n\n# Conflicts:\n#\tc\n"), Some('@'));
+    }
+
+    #[test]
+    fn only_the_list_of_conflicts_is_left_out() {
+        for (message, expected) in [
+            ("a\n\n# Conflicts:\n#\tc.txt\n#\td e\n", "a\n"),
+            ("a\n# b\n\n# Conflicts:\n#\tc.txt\n", "a\n# b\n"),
+            ("a\n\n# Conflicts:\n# none, really\n", "a\n\n# Conflicts:\n# none, really\n"),
+            ("a\n\n# Conflicts:\n#\tc.txt\nb\n", "a\n\n# Conflicts:\n#\tc.txt\nb\n"),
+            ("a\n# b\n", "a\n# b\n"),
+        ] {
+            assert_eq!(without_conflict_list(message, "#"), expected, "{message:?}");
+        }
+        assert_eq!(without_conflict_list("a\n\n// Conflicts:\n//\tc\n", "//"), "a\n");
     }
 
     #[test]

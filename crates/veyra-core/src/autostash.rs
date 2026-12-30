@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
 
@@ -26,6 +26,8 @@ const NOTES: [&str; 3] = [MERGE_NOTE, "rebase-merge/autostash", "rebase-apply/au
 /// What became of changes that were put aside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Autostash {
+    /// They are in this commit now.
+    Created(ObjectId),
     /// They are in the files again.
     Applied,
     /// They are in the stash list, because they conflict with these files, which have conflict markers now.
@@ -64,6 +66,27 @@ impl Repo {
     /// Put changes that were put aside into the stash list, unless they are there already.
     pub fn store_autostash(&self, commit: ObjectId) -> Result<()> {
         if self.stash_log()?.contains(commit) { Ok(()) } else { self.stash_store(commit, "autostash") }
+    }
+
+    /// Put uncommitted changes aside before a merge. Returns if there were any.
+    pub(crate) fn begin_merge_autostash(&self) -> Result<bool> {
+        let note = self.git_dir().join(MERGE_NOTE);
+        if note.exists() {
+            bail!(
+                "what an earlier merge had put aside is still there, so there is no place for more\n  \
+                 hint: `veyra commit` brings it back, and `veyra merge --quit` puts it into the stash list"
+            );
+        }
+        match self.stash_aside(&note) {
+            Ok(commit) => {
+                self.note_autostashes(commit.map(Autostash::Created));
+                Ok(commit.is_some())
+            }
+            Err(err) => {
+                self.end_merge_autostash(true)?;
+                Err(err)
+            }
+        }
     }
 
     /// If a merge had put changes aside, bring them back: into the files, or with `apply` unset (because the merge was

@@ -76,6 +76,7 @@ impl LinkedWorktree {
                 || committed.is_none_or(|tree| tree != view.index_tree);
             view.worktree = Some(linked.write_flat(&files)?.to_string());
             view.refs.clear();
+            view.symbolic_refs = None;
             view.stash_log = None;
             view.ignored = None;
             view.skipped.clear();

@@ -192,6 +192,11 @@ impl Repo {
     }
 }
 
+/// Is `spec` short for a range, like `^A`, `A^@`, `A^!` and `A^-<n>`?
+pub(crate) fn is_shorthand(spec: &str) -> bool {
+    spec.starts_with('^') || spec.ends_with("^@") || spec.ends_with("^!") || split_parent_number(spec).is_some()
+}
+
 /// `A^-<n>` → (A, n), and `A^-` → (A, 1).
 fn split_parent_number(spec: &str) -> Option<(&str, usize)> {
     let (spec, n) = spec.rsplit_once("^-")?;

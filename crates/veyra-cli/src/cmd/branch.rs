@@ -5,14 +5,15 @@ use serde_json::json;
 use veyra_core::Repo;
 use veyra_core::checkout::{OnStopped, ResetMode, SwitchTarget};
 use veyra_core::magic::is_magic;
-use veyra_core::merge::MergeOutcome;
+use veyra_core::merge::{MergeHead, MergeOptions, MergeOutcome};
 use veyra_core::progress::Stopped;
 use veyra_core::refs::{branch_full_name, tag_full_name};
 use veyra_core::worktree::{Pathspec, has_wildcards};
 
 use super::{journal, pathspec, plural};
+use crate::Ctx;
 use crate::cli::{BranchArgs, BranchCommand, TagArgs, TagCommand};
-use crate::{Ctx, ui};
+use crate::ui::{self, say};
 
 pub fn branch(ctx: &Ctx, args: BranchArgs) -> Result<()> {
     let repo = ctx.repo()?;
@@ -120,7 +121,7 @@ fn create(ctx: &Ctx, repo: &Repo, name: &str, start: Option<&str>) -> Result<()>
         repo.set_ref(&full, target, Some(None), &format!("branch: Created from {}", start.unwrap_or("HEAD")))?;
         Ok(((), format!("create branch {name} at {}", veyra_core::short(&target))))
     })?;
-    anstream::println!("Created branch {} at {}", ui::green(name), veyra_core::short(&target));
+    say!("Created branch {} at {}", ui::green(name), veyra_core::short(&target));
     Ok(())
 }
 
@@ -145,7 +146,7 @@ fn delete(ctx: &Ctx, repo: &Repo, name: &str, force: bool) -> Result<()> {
         repo.delete_ref(&full, Some(target))?;
         Ok(((), format!("delete branch {name} (was {})", veyra_core::short(&target))))
     })?;
-    anstream::println!("Deleted branch {name} (was {}). `veyra undo` restores it.", veyra_core::short(&target));
+    say!("Deleted branch {name} (was {}). `veyra undo` restores it.", veyra_core::short(&target));
     Ok(())
 }
 
@@ -155,7 +156,7 @@ fn rename(ctx: &Ctx, repo: &Repo, old: &str, new: &str) -> Result<()> {
         repo.rename_branch(&old_full, &new_full)?;
         Ok(((), format!("rename branch {old} → {new}")))
     })?;
-    anstream::println!("Renamed branch {old} → {}", ui::green(new));
+    say!("Renamed branch {old} → {}", ui::green(new));
     Ok(())
 }
 
@@ -224,7 +225,7 @@ fn resolve_switch_target(repo: &Repo, name: &str) -> Result<SwitchTarget> {
         let config = repo.config_path(veyra_core::config::Scope::Local)?;
         veyra_core::config::set_in_file(&config, &format!("branch.{name}.remote"), remote_name)?;
         veyra_core::config::set_in_file(&config, &format!("branch.{name}.merge"), &full)?;
-        anstream::println!("branch '{name}' set up to track '{}'", remote.name);
+        say!("branch '{name}' set up to track '{}'", remote.name);
         return Ok(SwitchTarget::Branch(full));
     }
     bail!(
@@ -249,6 +250,7 @@ fn go_to(
     if force {
         ctx.confirm_destructive("switch --force")?;
     }
+    let branch = branch.map(|name| super::dash(&repo, name)).transpose()?;
     let concluding = repo.concluded_by_commit();
     if let Some(new) = create {
         let full = branch_full_name(&new)?;
@@ -284,16 +286,15 @@ fn go_to(
             }
             Ok(((), format!("create and switch to {new}")))
         })?;
-        anstream::println!("Switched to a new branch '{}'", ui::green(&new));
+        say!("Switched to a new branch '{}'", ui::green(&new));
         super::report_ended(&repo, concluding.filter(|_| !force), "but its changes are still staged");
         post_checkout(&repo, previous);
         return Ok(());
     }
     let name = branch.context("which branch? usage: veyra switch <branch> | -c <new> | --detach <commit>")?;
-    let name = if name == "-" { previous_branch(&repo)? } else { name };
     let head = repo.head_state()?;
     if !detach && head.commit().is_some() && head.branch_short() == Some(name.as_str()) {
-        anstream::println!("Already on '{name}'");
+        say!("Already on '{name}'");
         return Ok(());
     }
     refuse_first(&repo, force, stopped)?;
@@ -308,9 +309,9 @@ fn go_to(
     super::report_ended(&repo, concluding.filter(|_| !force), "but its changes are still staged");
     post_checkout(&repo, previous);
     if detach {
-        anstream::println!("HEAD is now at {} (detached)", name);
+        say!("HEAD is now at {} (detached)", name);
     } else {
-        anstream::println!("Switched to branch '{}'", ui::green(&name));
+        say!("Switched to branch '{}'", ui::green(&name));
     }
     Ok(())
 }
@@ -332,17 +333,6 @@ fn post_checkout(repo: &Repo, previous: Option<veyra_core::ObjectId>) {
     if let Some(err) = repo.run_post_hook("post-checkout", &[&old, &new, "1"]) {
         ui::warn(&err);
     }
-}
-
-/// `veyra switch -`: the branch checked out before the current one (from HEAD's reflog).
-fn previous_branch(repo: &Repo) -> Result<String> {
-    let head = repo.git().head()?;
-    let prior = head.prior_checked_out_branches()?.unwrap_or_default();
-    prior
-        .into_iter()
-        .map(|(name, _)| name.to_string())
-        .find(|n| Some(n.as_str()) != repo.head_state().ok().as_ref().and_then(|h| h.branch_short()))
-        .context("no previous branch")
 }
 
 /// Fail if `:/text`, which is a commit with that text in its message, also names tracked files as `:/path`.
@@ -369,7 +359,7 @@ fn split_commit_and_paths(
         bail!("unexpected argument '{}'\n  hint: paths go after `--`", more[0]);
     }
     let repo = ctx.repo()?;
-    let first = first.unwrap_or_default();
+    let first = super::dash(&repo, first.unwrap_or_default())?;
     if repo.rev_parse_tree(&first).is_ok() {
         refuse_commit_or_path(ctx, &repo, &first)?;
         if ctx.cwd.join(&first).symlink_metadata().is_ok() {
@@ -400,15 +390,15 @@ pub fn checkout(
     }
     if !paths.is_empty() {
         return match target {
-            Some(commit) => super::repo::checkout_paths(ctx, &commit, &paths, force),
+            Some(commit) => super::repo::checkout_paths(ctx, &super::dash(&ctx.repo()?, commit)?, &paths, force),
             None => super::repo::restore(ctx, crate::cli::RestoreArgs { paths, ..Default::default() }),
         };
     }
     if let Some(new) = new_branch {
         return go_to(ctx, target, Some(new), false, force, OnStopped::End);
     }
-    let target = target.context("usage: veyra checkout <branch> | -b <new> | -- <paths>")?;
     let repo = ctx.repo()?;
+    let target = super::dash(&repo, target.context("usage: veyra checkout <branch> | -b <new> | -- <paths>")?)?;
     // A name no branch can have (`src/[id]/page.tsx`) is an error here; it can still be a path.
     if repo.ref_target(&format!("refs/heads/{target}")).is_ok_and(|t| t.is_some()) {
         return go_to(ctx, Some(target), None, false, force, OnStopped::End);
@@ -425,15 +415,12 @@ pub fn checkout(
     go_to(ctx, Some(target), None, false, force, OnStopped::End)
 }
 
-/// Turn `-s` / `-X` / `--ff-only` / `--no-ff` / `-m` into merge options.
-pub fn merge_options(
+/// What `-s` and `-X` mean.
+pub fn merge_strategy(
     strategy: Option<&str>,
     strategy_options: &[String],
-    ff_only: bool,
-    no_ff: bool,
-    message: Option<String>,
-) -> Result<veyra_core::merge::MergeOptions> {
-    use veyra_core::merge::{Favor, MergeOptions, Strategy};
+) -> Result<(veyra_core::merge::Strategy, Option<veyra_core::merge::Favor>)> {
+    use veyra_core::merge::{Favor, Strategy};
     let mut strategy = match strategy {
         None | Some("ort" | "recursive") => Strategy::ThreeWay,
         Some("ours") => Strategy::Ours,
@@ -453,13 +440,29 @@ pub fn merge_options(
     if strategy == Strategy::Ours && favor.is_some() {
         bail!("-s ours keeps our tree entirely; -X ours/theirs doesn't apply");
     }
-    let message = message.map(|m| veyra_core::commit::clean_message(&m, None));
-    Ok(MergeOptions { ff_only, no_ff, message, strategy, favor })
+    Ok((strategy, favor))
+}
+
+/// `merge --quit`: files and index stay as they are, and the next commit is one like any other.
+pub fn merge_quit(ctx: &Ctx) -> Result<()> {
+    let repo = ctx.repo()?;
+    let was_merging = repo.merge_head()?.is_some();
+    journal(ctx, &repo, "merge-quit", false, || {
+        repo.merge_quit()?;
+        Ok(((), "merge --quit".to_owned()))
+    })?;
+    if was_merging {
+        say!("The merge is over; files and index stay as they are, and the next commit has one parent.");
+        super::undo_hint("`veyra undo` goes back to the merge");
+    } else {
+        say!("There was no merge to quit.");
+    }
+    Ok(())
 }
 
 pub fn merge(
     ctx: &Ctx,
-    revisions: Vec<String>,
+    mut revisions: Vec<String>,
     options: veyra_core::merge::MergeOptions,
     abort: bool,
     continue_: bool,
@@ -472,64 +475,87 @@ pub fn merge(
         super::warn_lost(&op);
         super::warn_kept(&kept);
         super::report_autostashes(&repo);
-        anstream::println!("Merge aborted; the repository is back to its state before the merge.");
+        say!("Merge aborted; the repository is back to its state before the merge.");
         return Ok(());
     }
     if continue_ {
+        if repo.concluded_by_commit().is_none() {
+            bail!("there is no merge in progress");
+        }
         return super::repo::commit(
             ctx,
             crate::cli::CommitArgs {
                 message: options.message.into_iter().collect(),
-                file: None,
-                all: false,
-                amend: false,
                 no_edit: true,
-                allow_empty: false,
-                trailer: vec![],
-                assisted_by: None,
-                intent: vec![],
-                allow_secrets: false,
-                no_verify: false,
-                quiet: false,
-                gpg_sign: false,
-                no_gpg_sign: false,
-                smart: false,
-                split: false,
-                dry_run: false,
+                without_comments: true,
+                ..Default::default()
             },
         );
     }
     if revisions.is_empty() {
-        bail!("usage: veyra merge <branch>... | --abort | --continue");
+        bail!("usage: veyra merge <branch>... | --abort | --continue | --quit");
     }
-    let heads: Vec<(veyra_core::ObjectId, String)> =
-        revisions.iter().map(|r| repo.rev_parse_commit(r).map(|id| (id, r.clone()))).collect::<Result<_>>()?;
-    let rev = revisions.join(", ");
-    let outcome = journal(ctx, &repo, "merge", true, || {
-        let outcome = repo.merge_with(&heads, &options)?;
-        let summary = match &outcome {
-            MergeOutcome::AlreadyUpToDate => format!("merge {rev}: already up to date"),
-            MergeOutcome::FastForward { to, .. } => format!("merge {rev}: fast-forward to {}", veyra_core::short(to)),
-            MergeOutcome::Merged { commit } => format!("merge {rev}: {}", veyra_core::short(commit)),
-            MergeOutcome::Conflicts { paths } => {
-                format!("merge {rev}: stopped with {}", plural(paths.len(), "conflict"))
-            }
+    if options.squash && options.message.is_some() {
+        ui::warn("--squash doesn't commit, so the message isn't used");
+        ui::hint("give it to `veyra commit`");
+    }
+    if let [name] = &mut revisions[..] {
+        *name = super::dash(&repo, std::mem::take(name))?;
+    }
+    let heads = repo.heads_to_merge(&revisions)?;
+    merge_heads(ctx, &repo, "merge", &revisions.join(", "), &heads, &options, assist)
+}
+
+/// Merge `heads`, which the command line calls `rev`, and say what that did. The `command` is `merge` or `pull`.
+pub(super) fn merge_heads(
+    ctx: &Ctx,
+    repo: &Repo,
+    command: &str,
+    rev: &str,
+    heads: &[MergeHead],
+    options: &MergeOptions,
+    assist: bool,
+) -> Result<()> {
+    let outcome = journal(ctx, repo, command, true, || {
+        let outcome = repo.merge_with(heads, options)?;
+        let what = match &outcome {
+            MergeOutcome::AlreadyUpToDate => "already up to date".to_owned(),
+            MergeOutcome::FastForward { to, .. } => format!("fast-forward to {}", veyra_core::short(to)),
+            MergeOutcome::Merged { commit } => veyra_core::short(commit),
+            MergeOutcome::Squashed => "squashed".to_owned(),
+            MergeOutcome::Conflicts { paths } => format!("stopped with {}", plural(paths.len(), "conflict")),
         };
-        Ok((outcome, summary))
+        Ok((outcome, format!("{command} {rev}: {what}")))
     })?;
-    super::report_auto_resolutions(&repo);
+    super::report_auto_resolutions(repo);
+    // As in Git, the hook is told if this was `--squash`.
+    let run_hook = || {
+        if let Some(err) = repo.run_post_hook("post-merge", &[if options.squash { "1" } else { "0" }]) {
+            ui::warn(&err);
+        }
+    };
     match outcome {
-        MergeOutcome::AlreadyUpToDate => anstream::println!("Already up to date."),
-        MergeOutcome::FastForward { from, to } => anstream::println!(
+        MergeOutcome::AlreadyUpToDate => {
+            say!("Already up to date.{}", if options.squash { " (nothing to squash)" } else { "" });
+            return Ok(());
+        }
+        MergeOutcome::Squashed => {
+            say!(
+                "Squashed {rev}: the changes are staged, and HEAD stays where it is.\n\
+                 `veyra commit` makes one commit of them, with a message that lists what was merged."
+            );
+        }
+        MergeOutcome::FastForward { from, to } => say!(
             "Updating {}..{}\nFast-forward",
             from.map(|f| veyra_core::short(&f)).unwrap_or_else(|| "(unborn)".into()),
             veyra_core::short(&to)
         ),
-        MergeOutcome::Merged { commit } => anstream::println!("Merge made: {}", veyra_core::short(&commit)),
+        MergeOutcome::Merged { commit } => say!("Merge made: {}", veyra_core::short(&commit)),
         MergeOutcome::Conflicts { paths } if paths.is_empty() => {
+            let back = if options.squash { "veyra undo" } else { "veyra merge --abort" };
             anstream::println!(
                 "Every conflict was resolved structurally and staged for review (veyra.structuralMerge=stage).\n\
-                 Check `veyra diff --staged`, then `veyra commit` (or `veyra merge --abort`)."
+                 Check `veyra diff --staged`, then `veyra commit` (or `{back}`)."
             );
             return Ok(());
         }
@@ -546,15 +572,18 @@ pub fn merge(
                     return Ok(());
                 }
             }
+            // (Without a merge to conclude, there is none to abort.)
+            let back = if options.squash { "`veyra undo`" } else { "`veyra merge --abort` (or `veyra undo`)" };
             anstream::println!(
-                "Automatic merge failed; fix conflicts, `veyra add` them, then `veyra commit`.\n`veyra merge --abort` (or `veyra undo`) returns to the state before the merge."
+                "Automatic merge failed; fix conflicts, `veyra add` them, then `veyra commit`.\n{back} returns to the state before the merge."
             );
+            if options.squash {
+                run_hook();
+            }
             return Err(crate::Reported.into());
         }
     }
-    if let Some(err) = repo.run_post_hook("post-merge", &["0"]) {
-        ui::warn(&err);
-    }
+    run_hook();
     Ok(())
 }
 
@@ -616,8 +645,8 @@ fn reset_paths(ctx: &Ctx, repo: &Repo, commit: Option<String>, paths: &[String])
     })?;
     for p in changed {
         match &other {
-            Some(commit) => anstream::println!("Staged {p} as in {commit}"),
-            None => anstream::println!("Unstaged {p}"),
+            Some(commit) => say!("Staged {p} as in {commit}"),
+            None => say!("Unstaged {p}"),
         }
     }
     Ok(())
@@ -659,16 +688,24 @@ pub fn reset(
     if mode == ResetMode::Hard {
         ctx.confirm_destructive("reset --hard")?;
     }
-    let spec = target.unwrap_or_else(|| "HEAD".into());
-    let commit = repo.rev_parse_commit(&spec)?;
+    // (Without commits, `reset` still takes back what is staged.)
+    let commit = match target {
+        None if repo.head_commit_id()?.is_none() => None,
+        target => Some(repo.rev_parse_commit(target.as_deref().unwrap_or("HEAD"))?),
+    };
+    let to = commit.map_or_else(|| "no commits".to_owned(), |commit| veyra_core::short(&commit));
     // (With the other modes, nothing of it is left in the index.)
     let concluding = repo.concluded_by_commit().filter(|_| mode == ResetMode::Soft);
     journal(ctx, &repo, "reset", mode == ResetMode::Hard, || {
+        repo.note_orig_head()?;
         repo.reset(commit, mode)?;
-        Ok(((), format!("reset --{} to {}", format!("{mode:?}").to_lowercase(), veyra_core::short(&commit))))
+        Ok(((), format!("reset --{} to {to}", format!("{mode:?}").to_lowercase())))
     })?;
-    let summary = repo.commit_info(commit)?.summary().to_owned();
-    anstream::println!("HEAD is now at {} {summary}", veyra_core::short(&commit));
+    match commit {
+        Some(commit) => say!("HEAD is now at {to} {}", repo.commit_info(commit)?.summary()),
+        None if mode == ResetMode::Soft => {}
+        None => say!("Nothing is staged anymore; there are no commits yet."),
+    }
     super::report_ended(&repo, concluding, "but its changes are still staged");
     if mode == ResetMode::Hard {
         super::undo_hint("local changes were checkpointed first; `veyra undo` brings them back");

@@ -36,6 +36,13 @@ pub struct WorktreeChanges {
     pub ignored: Vec<BString>,
 }
 
+impl Repo {
+    /// Is anything changed that Git tracks, staged or not?
+    pub fn has_uncommitted_changes(&self) -> Result<bool> {
+        Ok(!self.worktree_changes()?.is_clean() || self.flat_index()? != self.flat_head()?)
+    }
+}
+
 impl WorktreeChanges {
     pub fn is_clean(&self) -> bool {
         self.modified.is_empty() && self.deleted.is_empty() && self.conflicted.is_empty()
@@ -904,11 +911,19 @@ impl Repo {
     /// Load the index from disk (fresh, not cached), or an empty one if it doesn't exist.
     pub fn load_index(&self) -> Result<gix::index::File> {
         let path = self.index_path();
-        if path.exists() {
-            Ok(self.git.open_index().context("could not read the index")?)
-        } else {
+        if !path.exists() {
             Ok(gix::index::File::from_state(gix::index::State::new(self.git.object_hash()), path))
+        } else if self.has_index_of_its_own() {
+            gix::index::File::at(path, self.git.object_hash(), false, Default::default())
+                .map_err(|e| anyhow!("could not read the index: {e}"))
+        } else {
+            self.load_index_of_worktree()
         }
+    }
+
+    /// The index of the working tree, whichever one this is for. It has to be there.
+    pub(crate) fn load_index_of_worktree(&self) -> Result<gix::index::File> {
+        self.git.open_index().context("could not read the index")
     }
 
     /// The index's stage-0 entries as a flat tree. Files in conflict aren't in it. What compares it with a
@@ -949,9 +964,11 @@ impl Repo {
         self.workdir()?;
         let mut out = WorktreeChanges::default();
         let mut conflicted = BTreeSet::new();
-        let platform = self
-            .git
-            .status(gix::progress::Discard)?
+        let mut platform = self.git.status(gix::progress::Discard)?;
+        if self.has_index_of_its_own() {
+            platform = platform.index(self.load_index()?.into());
+        }
+        let platform = platform
             .untracked_files(gix::status::UntrackedFiles::Files)
             // (Without looking into the directories that are ignored.)
             .dirwalk_options(|options| options.emit_ignored(Some(gix::dir::walk::EmissionMode::Matching)))
@@ -1238,22 +1255,28 @@ impl Repo {
         Ok(Snapshot { tree, flat, skipped, excluded, ignored: changes.ignored, changed_vs_index: changed, marked })
     }
 
-    /// What `commit -a` would record, without touching the index: the index's entries with every
-    /// tracked file's working-tree change (modification, deletion, conflict) applied. The changed
-    /// files' blobs are written to the object database, as `git commit -a --dry-run` also does.
-    pub fn flat_index_with_tracked_changes(&self) -> Result<FlatTree> {
+    /// What `commit -a` would record, or `commit -i` with the files in `spec`, without touching the index: the index's
+    /// entries with the working-tree change (modification, deletion, conflict) of every selected tracked file applied.
+    /// The changed files' blobs are written to the object database, as `git commit -a --dry-run` also does.
+    pub fn flat_index_with_tracked_changes(&self, spec: &Pathspec) -> Result<FlatTree> {
         let changes = self.worktree_changes()?;
         let index = self.load_index()?;
+        let is_known =
+            |arg: &PathArg| arg.path.is_empty() || index.entries().iter().any(|entry| arg.matches(entry.path(&index)));
+        if let Some(arg) = spec.args.iter().find(|arg| !is_known(arg)) {
+            bail!("pathspec '{}' did not match any tracked file", arg.text);
+        }
         let mut flat = flat::flat_from_index_state(&index);
-        for path in &changes.deleted {
+        for path in changes.deleted.iter().filter(|path| spec.matches(path.as_ref())) {
             flat.remove(path);
         }
-        if changes.modified.is_empty() && changes.conflicted.is_empty() {
+        let changed = || changes.modified.iter().chain(&changes.conflicted).filter(|path| spec.matches(path.as_ref()));
+        if changed().next().is_none() {
             return Ok(flat);
         }
         let (mut pipeline, _) = self.git.filter_pipeline(None)?;
         let mut batch = crate::objects::BlobBatch::new(self);
-        for path in changes.modified.iter().chain(&changes.conflicted) {
+        for path in changed() {
             let previous = flat.get(path).map(|e| e.kind);
             match self.hash_worktree_file(&mut pipeline, &index, path.as_ref(), previous, Some(&mut batch))? {
                 Some((entry, _)) => {
@@ -1668,7 +1691,7 @@ fn governing_files<'p>(
 }
 
 /// Keep an existing index mode when the filesystem can't express it.
-fn adjust_kind(previous: Option<EntryKind>, found: EntryKind, caps: &gix::fs::Capabilities) -> EntryKind {
+pub(crate) fn adjust_kind(previous: Option<EntryKind>, found: EntryKind, caps: &gix::fs::Capabilities) -> EntryKind {
     match (previous, found) {
         (Some(EntryKind::BlobExecutable), EntryKind::Blob) if !caps.executable_bit => EntryKind::BlobExecutable,
         (Some(EntryKind::Link), EntryKind::Blob | EntryKind::BlobExecutable) if !caps.symlink => EntryKind::Link,

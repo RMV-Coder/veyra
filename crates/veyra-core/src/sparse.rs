@@ -72,7 +72,7 @@ impl Pattern {
 }
 
 /// Git's wildmatch in pathname mode: `*` and `?` stop at `/`, `**` crosses directories.
-fn wildmatch(p: &[u8], s: &[u8]) -> bool {
+pub(crate) fn wildmatch(p: &[u8], s: &[u8]) -> bool {
     match p.first() {
         None => s.is_empty(),
         Some(b'*') if p.starts_with(b"**") => {

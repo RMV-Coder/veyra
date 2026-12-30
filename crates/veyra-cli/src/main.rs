@@ -9,7 +9,7 @@ mod ui;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use veyra_core::Repo;
 
 /// Shared state for every command.
@@ -74,14 +74,15 @@ fn real_main() -> ExitCode {
     let mut argv: Vec<_> = std::env::args_os().collect();
     cli::expand_log_counts(&mut argv);
     let cli = cli::parse(argv);
+    if let Err(err) = apply_settings(&cli.config) {
+        anstream::eprintln!("{} {err:#}", ui::red("error:"));
+        return ExitCode::FAILURE;
+    }
     let cwd = match &cli.dir {
         Some(d) => d.clone(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let argv = std::iter::once("veyra".to_owned())
-        .chain(std::env::args().skip(1).map(|a| if a.contains(' ') { format!("{a:?}") } else { a }))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let argv = journal_line(std::env::args().skip(1), &cli.config);
     let ctx = Ctx {
         cwd,
         json: cli.json,
@@ -104,5 +105,58 @@ fn real_main() -> ExitCode {
             anstream::eprintln!("{} {msg}", ui::red("error:"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Let the settings given with `-c` count: for this process, and for the hooks and other programs that it runs. They come
+/// after those that are in the environment already, so they win.
+fn apply_settings(settings: &[String]) -> Result<()> {
+    if settings.is_empty() {
+        return Ok(());
+    }
+    let there = std::env::var("GIT_CONFIG_COUNT").ok().filter(|count| !count.is_empty());
+    let there: usize = match there {
+        Some(count) => count.parse().with_context(|| format!("GIT_CONFIG_COUNT is '{count}', which isn't a number"))?,
+        None => 0,
+    };
+    let mut variables = vec![("GIT_CONFIG_COUNT".to_owned(), (there + settings.len()).to_string())];
+    for (i, setting) in settings.iter().enumerate() {
+        // (Without a value, it is a switch, and on.)
+        let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
+        veyra_core::config::Key::parse(key).context("-c takes <key>=<value>")?;
+        variables.push((format!("GIT_CONFIG_KEY_{}", there + i), key.to_owned()));
+        variables.push((format!("GIT_CONFIG_VALUE_{}", there + i), value.to_owned()));
+    }
+    for (name, value) in variables {
+        // SAFETY: no other thread uses the environment now. Nothing is started yet, and `main` only waits for this thread.
+        unsafe { std::env::set_var(name, value) };
+    }
+    Ok(())
+}
+
+/// The command line, as it goes into the operation log. That stays on the disk, and the values of `settings`, which come
+/// from `-c`, can be secrets, so they aren't in it.
+fn journal_line(args: impl Iterator<Item = String>, settings: &[String]) -> String {
+    let values = || settings.iter().filter_map(|s| s.split_once('=').map(|(_, value)| (s, value)));
+    let shown = |arg: String| match values().find(|(setting, _)| arg.ends_with(*setting)) {
+        Some((_, value)) => format!("{}…", &arg[..arg.len() - value.len()]),
+        None if arg.contains(' ') => format!("{arg:?}"),
+        None => arg,
+    };
+    std::iter::once("veyra".to_owned()).chain(args.map(shown)).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_journal_has_no_values_of_settings() {
+        let line = |args: &[&str], settings: &[&str]| {
+            let settings: Vec<_> = settings.iter().map(|s| s.to_string()).collect();
+            super::journal_line(args.iter().map(|a| a.to_string()), &settings)
+        };
+        assert_eq!(line(&["commit", "-m", "two words"], &[]), "veyra commit -m \"two words\"");
+        assert_eq!(line(&["-c", "x.y=a b", "-c", "x.on", "log"], &["x.y=a b", "x.on"]), "veyra -c x.y=… -c x.on log");
+        assert_eq!(line(&["-cx.y=1", "-yc=x.y=2=3", "log"], &["x.y=1", "x.y=2=3"]), "veyra -cx.y=… -yc=x.y=… log");
+        assert_eq!(line(&["-C", "x.y=1", "-c", "x.y=1", "log"], &["x.y=1"]), "veyra -C x.y=… -c x.y=… log");
     }
 }

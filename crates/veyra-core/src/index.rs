@@ -27,6 +27,18 @@ pub struct AddOutcome {
     pub ignored: Vec<String>,
 }
 
+/// How [`Repo::stage`] works.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Staging {
+    /// Also stage ignored files, if they are named.
+    pub force: bool,
+    /// Leave new files alone.
+    pub tracked_only: bool,
+    /// Only note that the new files are going to be added, without their content, and stage no changes, like `git add -N`.
+    /// (As in Git, tracked files that are gone are staged as deleted all the same.)
+    pub intent_only: bool,
+}
+
 /// How [`Repo::remove`] works.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RemoveOptions {
@@ -152,6 +164,17 @@ impl Repo {
         self.write_index_checked(&mut index, base)
     }
 
+    /// Stage what these files were found to hold, or that they are gone (`None`). Everything else stays as it is, see
+    /// [`Self::put_index_entries`].
+    pub(crate) fn stage_as_found(&self, found: &BTreeMap<BString, Option<(FlatEntry, Stat)>>) -> Result<()> {
+        let mut index = self.load_index()?;
+        index.remove_entries(|_, path, _| found.get(path).is_some_and(Option::is_none));
+        let files = || found.iter().filter_map(|(path, found)| Some((path.clone(), (*found)?)));
+        let entries = files().map(|(path, (entry, _))| (path, entry)).collect();
+        let stats = files().map(|(path, (_, stat))| (path, stat)).collect();
+        self.put_index_entries(index, &entries, &stats)
+    }
+
     fn replace_entries(
         &self,
         old: &gix::index::File,
@@ -160,7 +183,32 @@ impl Repo {
         marks: &IndexMarks,
         conflicts: &IndexConflicts,
     ) -> Result<()> {
-        let base = old.checksum();
+        self.write_entries(old, old.checksum(), flat, fresh_stats, marks, conflicts)
+    }
+
+    /// Write an index with these entries, marks and conflicts, where there is none yet. Entries that are in `like` too
+    /// are taken from there, with what it knows about their files.
+    pub(crate) fn write_new_index(
+        &self,
+        like: &gix::index::File,
+        flat: &FlatTree,
+        fresh_stats: &BTreeMap<BString, Stat>,
+        marks: &IndexMarks,
+        conflicts: &IndexConflicts,
+    ) -> Result<()> {
+        self.write_entries(like, None, flat, fresh_stats, marks, conflicts)
+    }
+
+    /// `base` is the checksum of the index file that is replaced, see [`Self::write_index_checked`].
+    fn write_entries(
+        &self,
+        old: &gix::index::File,
+        base: Option<ObjectId>,
+        flat: &FlatTree,
+        fresh_stats: &BTreeMap<BString, Stat>,
+        marks: &IndexMarks,
+        conflicts: &IndexConflicts,
+    ) -> Result<()> {
         let mut old_entries: BTreeMap<&BStr, (&gix::index::Entry, FlatEntry)> = BTreeMap::new();
         for entry in old.entries() {
             if entry.stage_raw() != 0 {
@@ -303,15 +351,17 @@ impl Repo {
     /// Stage changes for the paths in `spec` (like `git add`, which also stages deletions).
     /// With `force`, explicitly named ignored files are added too.
     pub fn add(&self, spec: &Pathspec, force: bool) -> Result<AddOutcome> {
-        self.stage(spec, force, false)
+        self.stage(spec, Staging { force, ..Default::default() })
     }
 
     /// Stage changes and deletions of the tracked files that `spec` selects, and nothing else, like `git add -u`.
     pub fn add_tracked(&self, spec: &Pathspec) -> Result<AddOutcome> {
-        self.stage(spec, false, true)
+        self.stage(spec, Staging { tracked_only: true, ..Default::default() })
     }
 
-    fn stage(&self, spec: &Pathspec, force: bool, tracked_only: bool) -> Result<AddOutcome> {
+    /// Stage what `options` say for the paths that `spec` selects.
+    pub fn stage(&self, spec: &Pathspec, options: Staging) -> Result<AddOutcome> {
+        let Staging { force, tracked_only, intent_only } = options;
         let changes = self.worktree_changes()?;
         let mut index = self.load_index()?;
         let (mut pipeline, _) = self.git.filter_pipeline(None)?;
@@ -354,6 +404,9 @@ impl Repo {
         for (path, is_new) in candidates {
             note_match(path.as_ref());
             if !spec.matches(path.as_ref()) || is_new && spec.leaves_out_untracked(path, &tracked_dirs, false) {
+                continue;
+            }
+            if intent_only && !is_new {
                 continue;
             }
             let previous = index.entry_by_path(path.as_ref()).and_then(|e| FlatEntry::kind_from_index_mode(e.mode));
@@ -432,8 +485,14 @@ impl Repo {
             let path = path.to_owned();
             removal_set.contains(&path) || upsert_paths.contains(&path)
         });
+        let empty = ObjectId::empty_blob(self.object_hash());
         for (path, entry, stat, is_new) in &upserts {
-            index.dangerously_push_entry(*stat, entry.id, Flags::UPTODATE, entry.index_mode(), path.as_ref());
+            if intent_only {
+                let flags = Marks { intent_to_add: Some(entry.kind), ..Default::default() }.flags();
+                index.dangerously_push_entry(Stat::default(), empty, flags, entry.index_mode(), path.as_ref());
+            } else {
+                index.dangerously_push_entry(*stat, entry.id, Flags::UPTODATE, entry.index_mode(), path.as_ref());
+            }
             if *is_new {
                 outcome.added.push(path.clone());
             } else {
@@ -460,11 +519,6 @@ impl Repo {
         let rel = gix::path::from_bstr(path)?;
         let platform = stack.at_path(rel.as_ref(), Some(mode))?;
         Ok(platform.is_excluded())
-    }
-
-    /// Stage everything (tracked modifications, deletions, and new files) — `git add -A`.
-    pub fn add_all(&self) -> Result<AddOutcome> {
-        self.add(&Pathspec::all(), false)
     }
 
     /// What [`Self::remove`] would remove with these options, or why it would refuse to. Changes nothing.

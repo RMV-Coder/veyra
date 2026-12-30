@@ -30,6 +30,10 @@ pub struct View {
     pub head: HeadView,
     /// Every ref except `refs/veyra/*`, as hex ids.
     pub refs: BTreeMap<String, String>,
+    /// The refs that stand for another one, such as `refs/remotes/origin/HEAD`, with its name. Absent from records made
+    /// before Veyra 1.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbolic_refs: Option<BTreeMap<String, String>>,
     /// Id of a blob with the stash entries, as [`StashLog::to_bytes`] writes them. Empty if there are none, and absent
     /// from records made before Veyra 1.3.38: these only have the newest one, as `refs/stash`. Earlier versions still
     /// read that.
@@ -96,12 +100,18 @@ impl View {
     pub(crate) fn same_except_marks(&self, other: &View, repo: &Repo) -> bool {
         self.head == other.head
             && self.refs == other.refs
+            && self.same_symbolic_refs(other)
             && self.same_stashes(other)
             && self.index_tree == other.index_tree
             && self.merge_head == other.merge_head
             && (self.pick_head == other.pick_head || self.pick_head.is_none() || other.pick_head.is_none())
             && self.same_progress(other, repo)
             && self.same_conflicts(other, repo)
+    }
+
+    /// Do the same refs stand for others, as far as was recorded?
+    pub(crate) fn same_symbolic_refs(&self, other: &View) -> bool {
+        self.symbolic_refs == other.symbolic_refs || self.symbolic_refs.is_none() || other.symbolic_refs.is_none()
     }
 
     /// Are the stash entries the same, as far as was recorded?
@@ -126,6 +136,16 @@ impl View {
                 (Ok(Some(a)), Ok(Some(b))) => a == b,
                 (Ok(_), Ok(_)) => true,
                 _ => false,
+            }
+    }
+
+    /// Is the message that is prepared for the next commit the same, as far as was recorded?
+    pub(crate) fn same_messages(&self, other: &View, repo: &Repo) -> bool {
+        let messages = |view: &View| view.progress(repo).ok().flatten().map(|files| progress::messages(&files));
+        self.in_progress == other.in_progress
+            || match (messages(self), messages(other)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
             }
     }
 
@@ -272,7 +292,7 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
         HeadState::Branch { name, .. } => HeadView::Symbolic(name.to_str_lossy().into_owned()),
         HeadState::Detached(id) => HeadView::Detached(id.to_string()),
     };
-    let refs = repo.all_refs()?.into_iter().map(|(k, v)| (k, v.to_string())).collect();
+    let refs = repo.read_refs()?;
     // (No command is to fail because the list can't be read.)
     let stash_log = match repo.stash_log().ok() {
         Some(log) if log.is_empty() => Some(String::new()),
@@ -313,7 +333,8 @@ pub fn capture(repo: &Repo, snapshot: Option<&SnapshotOptions>) -> Result<Captur
     Ok(Captured {
         view: View {
             head,
-            refs,
+            refs: refs.plain.into_iter().map(|(name, id)| (name, id.to_string())).collect(),
+            symbolic_refs: Some(refs.symbolic),
             stash_log,
             index_tree,
             index_blob,

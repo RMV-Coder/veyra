@@ -29,6 +29,7 @@ const FILES: &[(&str, bool)] = &[
     ("REVERT_HEAD", true),
     ("REBASE_HEAD", false),
     ("ORIG_HEAD", false),
+    ("FETCH_HEAD", false),
     ("BISECT_START", true),
     ("BISECT_TERMS", true),
     ("BISECT_NAMES", true),
@@ -54,6 +55,11 @@ fn is_essential(path: &BStr) -> bool {
 /// The files without the notes that only go with what is in progress.
 pub fn essential(progress: &FlatTree) -> FlatTree {
     progress.iter().filter(|(path, _)| is_essential(path.as_ref())).map(|(p, e)| (p.clone(), *e)).collect()
+}
+
+/// Those that hold the message which is prepared for the next commit.
+pub fn messages(progress: &FlatTree) -> [Option<FlatEntry>; 2] {
+    ["MERGE_MSG", "SQUASH_MSG"].map(|file| progress.get(BStr::new(file)).copied())
 }
 
 /// What is in progress once the change `from → to` is made to `current`. `None` if that would end something that began
@@ -278,8 +284,8 @@ impl Repo {
         for (path, entry) in progress {
             let Ok(content) = self.read_blob(entry.id) else { continue };
             let name = path.rsplit(|b| *b == b'/').next().unwrap_or_default();
-            if path == "ORIG_HEAD" {
-                // Only a note of where a branch was.
+            if path == "ORIG_HEAD" || path == "FETCH_HEAD" {
+                // Only notes of where branches were.
             } else if path == "AUTO_MERGE" {
                 trees.extend(id(content.trim()));
             } else if matches!(name, b"git-rebase-todo" | b"done" | b"todo") {

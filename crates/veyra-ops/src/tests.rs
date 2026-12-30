@@ -5,6 +5,7 @@ use std::path::Path;
 use veyra_core::Repo;
 use veyra_core::checkout::SwitchTarget;
 use veyra_core::commit::CommitRequest;
+use veyra_core::stash::StashOptions;
 use veyra_core::worktree::Pathspec;
 
 use crate::{ApplyConflict, OpLog, targets};
@@ -40,6 +41,10 @@ impl Fixture {
 
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.root().join(path)).ok()
+    }
+
+    fn stash(&self, message: &str) {
+        self.repo.stash_push(&StashOptions { message: Some(message), ..Default::default() }).unwrap();
     }
 
     fn log(&self) -> OpLog<'_> {
@@ -266,7 +271,7 @@ fn the_journal_has_the_stash_entries() {
     fx.commit_all("c1");
     for i in 0..3 {
         fx.write("a.txt", &format!("{i}\n"));
-        fx.repo.stash_push(Some(&i.to_string()), false, false).unwrap();
+        fx.stash(&i.to_string());
     }
     let log = fx.log();
     log.checkpoint(None, "veyra checkpoint", true).unwrap();
@@ -291,7 +296,7 @@ fn the_journal_has_the_stash_entries() {
 
     // An entry that was added since stays.
     fx.write("a.txt", "later\n");
-    fx.repo.stash_push(Some("later"), false, false).unwrap();
+    fx.stash("later");
     log.checkpoint(None, "veyra checkpoint", true).unwrap();
     log.undo(Some(&op.id), false, false, "veyra undo --op").unwrap();
     let messages: Vec<String> = fx.repo.stash_list().unwrap().into_iter().map(|e| e.message).collect();

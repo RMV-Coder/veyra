@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
-use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
+use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 
 use crate::Repo;
 
@@ -41,6 +41,14 @@ pub fn shorten(full: &str) -> &str {
     full
 }
 
+/// A ref that can't exist together with `name`, because one would be a file and the other a directory.
+pub(crate) fn in_the_way<'a, T>(refs: &'a BTreeMap<String, T>, name: &str) -> Option<&'a String> {
+    let above = name.match_indices('/').find_map(|(at, _)| refs.get_key_value(&name[..at]));
+    let below = format!("{name}/");
+    let below = refs.range(below.clone()..).next().filter(|(other, _)| other.starts_with(&below));
+    above.or(below).map(|(other, _)| other)
+}
+
 /// A branch and the commit it points to.
 #[derive(Debug, Clone)]
 pub struct BranchInfo {
@@ -51,10 +59,24 @@ pub struct BranchInfo {
     pub is_remote: bool,
 }
 
+/// Every reference except Veyra's own.
+#[derive(Debug, Clone, Default)]
+pub struct AllRefs {
+    /// Those that point to an object, with its id (unpeeled).
+    pub plain: BTreeMap<String, ObjectId>,
+    /// Those that stand for another one, such as `refs/remotes/origin/HEAD`, with its name. (`HEAD` isn't one of them.)
+    pub symbolic: BTreeMap<String, String>,
+}
+
 impl Repo {
-    /// Every reference except Veyra's own, mapped to the object it points to (unpeeled).
+    /// Every reference except Veyra's own, mapped to the object it points to (unpeeled). Symbolic ones aren't there.
     pub fn all_refs(&self) -> Result<BTreeMap<String, ObjectId>> {
-        let mut out = BTreeMap::new();
+        Ok(self.read_refs()?.plain)
+    }
+
+    /// Every reference except Veyra's own.
+    pub fn read_refs(&self) -> Result<AllRefs> {
+        let mut out = AllRefs::default();
         let platform = self.git.references()?;
         for reference in platform.all()? {
             let reference = reference.map_err(|e| anyhow!("could not read reference: {e}"))?;
@@ -62,8 +84,13 @@ impl Repo {
             if name.starts_with(VEYRA_REF_PREFIX) {
                 continue;
             }
-            if let gix::refs::TargetRef::Object(id) = reference.target() {
-                out.insert(name, id.to_owned());
+            match reference.target() {
+                gix::refs::TargetRef::Object(id) => {
+                    out.plain.insert(name, id.to_owned());
+                }
+                gix::refs::TargetRef::Symbolic(target) => {
+                    out.symbolic.insert(name, target.as_bstr().to_str_lossy().into_owned());
+                }
             }
         }
         Ok(out)
@@ -149,6 +176,22 @@ impl Repo {
         Ok(())
     }
 
+    /// Let the reference `full_name` stand for `target`.
+    pub fn set_symbolic_ref(&self, full_name: &str, target: &str, reflog: &str) -> Result<()> {
+        let full = |name: &str| -> Result<gix::refs::FullName> {
+            name.try_into().with_context(|| format!("invalid ref name {name}"))
+        };
+        let log = LogChange { mode: RefLog::AndReference, force_create_reflog: false, message: reflog.into() };
+        let edit = RefEdit::update_with_log(
+            full(full_name)?,
+            gix::refs::Target::Symbolic(full(target)?),
+            PreviousValue::Any,
+            log,
+        );
+        self.git.edit_reference(edit).with_context(|| format!("could not update {full_name}"))?;
+        Ok(())
+    }
+
     /// Delete a reference (and its reflog). `expected` works as in [`Repo::set_ref`].
     pub fn delete_ref(&self, full_name: &str, expected: Option<ObjectId>) -> Result<()> {
         let name: gix::refs::FullName =
@@ -165,6 +208,24 @@ impl Repo {
 
     /// Apply many ref updates/deletions in one transaction. `None` deletes.
     pub fn set_refs(&self, edits: &[(String, Option<ObjectId>)], reflog: &str) -> Result<()> {
+        // `x` can only be made once `x/y` is gone, and the other way round. So such a deletion comes before the others, and
+        // is taken back if they fail.
+        let made: BTreeMap<String, ()> =
+            edits.iter().filter(|(_, target)| target.is_some()).map(|(name, _)| (name.clone(), ())).collect();
+        let (first, rest): (Vec<_>, Vec<_>) =
+            edits.iter().cloned().partition(|(name, target)| target.is_none() && in_the_way(&made, name).is_some());
+        if first.is_empty() {
+            return self.edit_refs(edits, reflog);
+        }
+        let before =
+            first.iter().map(|(name, _)| Ok((name.clone(), self.ref_target(name)?))).collect::<Result<Vec<_>>>()?;
+        self.edit_refs(&first, reflog)?;
+        self.edit_refs(&rest, reflog).inspect_err(|_| {
+            let _ = self.edit_refs(&before, reflog);
+        })
+    }
+
+    fn edit_refs(&self, edits: &[(String, Option<ObjectId>)], reflog: &str) -> Result<()> {
         let mut out = Vec::new();
         for (full, target) in edits {
             let name: gix::refs::FullName =
@@ -254,5 +315,52 @@ impl Repo {
             Ok(n)
         };
         Ok((count(a, b)?, count(b, a)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_can_be_in_the_way_of_another() {
+        let names = ["refs/heads/a", "refs/heads/b-", "refs/heads/b/c"];
+        let refs = BTreeMap::from(names.map(|name| (name.to_owned(), ())));
+        for (name, expected) in [
+            ("refs/heads/a", None),
+            ("refs/heads/ab", None),
+            ("refs/heads/a/x", Some("refs/heads/a")),
+            ("refs/heads/a/x/y", Some("refs/heads/a")),
+            ("refs/heads/b", Some("refs/heads/b/c")),
+            ("refs/heads/b/d", None),
+        ] {
+            assert_eq!(in_the_way(&refs, name).map(String::as_str), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_ref_can_take_the_place_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), Some("main")).unwrap();
+        let config = repo.config_path(crate::config::Scope::Local).unwrap();
+        for (key, value) in [("user.name", "T"), ("user.email", "t@e"), ("core.logAllRefUpdates", "always")] {
+            crate::config::set_in_file(&config, key, value).unwrap();
+        }
+        repo.reload().unwrap();
+        let id = repo.write_blob(b"x").unwrap();
+        let set = |edits: &[(&str, bool)]| {
+            let edits: Vec<_> =
+                edits.iter().map(|(name, is_there)| ((*name).to_owned(), is_there.then_some(id))).collect();
+            repo.set_refs(&edits, "test")
+        };
+        let names = || repo.all_refs().unwrap().into_keys().collect::<Vec<_>>();
+        set(&[("refs/x/a", true), ("refs/x/z", true)]).unwrap();
+        set(&[("refs/x/a", false), ("refs/x/a/b", true), ("refs/x/z", false)]).unwrap();
+        assert_eq!(names(), ["refs/x/a/b"]);
+        set(&[("refs/x/a", true), ("refs/x/a/b", false)]).unwrap();
+        assert_eq!(names(), ["refs/x/a"]);
+        // If the rest fails, the one that was in the way is still there.
+        assert!(set(&[("refs/x/a", false), ("refs/x/a/b", true), ("refs/x/not valid", true)]).is_err());
+        assert_eq!(names(), ["refs/x/a"]);
     }
 }

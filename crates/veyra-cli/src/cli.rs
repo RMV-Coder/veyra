@@ -6,7 +6,7 @@ const AFTER_HELP: &str = "\
 Veyra keeps Git's command names: `veyra <git-command>` works for everything listed here.
 Every mutating command is journaled: `veyra undo` reverses it, `veyra op log` shows history.
 
-Plumbing commands keep their git names but are hidden here: rev-parse, cat-file, hash-object, ls-files, show-ref.
+Plumbing commands keep their git names but are hidden here: rev-parse, cat-file, hash-object, ls-files, ls-tree, show-ref.
 Docs: docs/COMMANDS.md (git → veyra mapping), docs/DESIGN.md.";
 
 /// The parsed command line, kept for what the derived structs lose: the order of options.
@@ -64,11 +64,17 @@ pub fn expand_log_counts(argv: &mut [std::ffi::OsString]) {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("log") => break,
-            Some("-C" | "-yC") => {
-                args.next(); // A directory can itself be named "log".
+            Some("--yes" | "--json" | "--no-pager") => {}
+            // `-y`, `-C <path>` and `-c <key>=<value>`, also in one argument.
+            Some(arg) if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") => {
+                match arg[1..].trim_start_matches('y') {
+                    "C" | "c" => {
+                        args.next(); // This can itself be "log".
+                    }
+                    rest if rest.is_empty() || rest.starts_with(['C', 'c']) => {}
+                    _ => return,
+                }
             }
-            Some("-y" | "--yes" | "--json") => {}
-            Some(s) if s.starts_with("-C") || s.starts_with("-yC") => {}
             _ => return,
         }
     }
@@ -91,6 +97,13 @@ pub struct Cli {
     /// Run as if started in <path>.
     #[arg(short = 'C', global = true, value_name = "path")]
     pub dir: Option<std::path::PathBuf>,
+    /// Let this setting count for this command and the hooks it runs: `veyra -c user.name=Me commit`. Without a value, it
+    /// is on. Can be given several times.
+    #[arg(short = 'c', value_name = "key=value")]
+    pub config: Vec<String>,
+    /// For scripts that know it from Git. Veyra never starts a pager.
+    #[arg(long)]
+    pub no_pager: bool,
     /// Machine-readable JSON output (supported by status, log, branch, op log, checkpoint list, doctor, security, intent).
     #[arg(long, global = true)]
     pub json: bool,
@@ -113,6 +126,9 @@ pub enum Command {
         /// Object id format: sha1 (default, maximally compatible) or sha256.
         #[arg(long, value_name = "sha1|sha256")]
         object_format: Option<String>,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Clone a repository into a new directory.
     Clone {
@@ -131,6 +147,9 @@ pub enum Command {
         /// `blob:limit=1m`, `tree:0`.
         #[arg(long, value_name = "SPEC")]
         filter: Option<String>,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Show the working tree status.
     Status {
@@ -157,6 +176,9 @@ pub enum Command {
         /// Allow adding ignored files.
         #[arg(short, long)]
         force: bool,
+        /// Only note that new files are going to be added: `diff` and `commit -a` see them then.
+        #[arg(short = 'N', long)]
+        intent_to_add: bool,
         /// Choose hunks to stage interactively.
         #[arg(short, long)]
         patch: bool,
@@ -190,12 +212,8 @@ pub enum Command {
     // ----- history -----
     /// Show commit history.
     Log(LogArgs),
-    /// Show a commit and its changes.
-    Show {
-        revision: Option<String>,
-        #[arg(long)]
-        stat: bool,
-    },
+    /// Show commits and their changes, or a file as it was: `veyra show v1:src/main.rs`.
+    Show(ShowArgs),
     /// Show changes between the worktree, index and commits.
     Diff(DiffArgs),
     /// Show who last changed each line of a file.
@@ -224,6 +242,9 @@ pub enum Command {
         /// Overwrite local changes (they are checkpointed first).
         #[arg(short, long, alias = "discard-changes")]
         force: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Switch branches, or restore files with `checkout -- <paths>` (from the index) or
     /// `checkout <commit> -- <paths>` (also stages them).
@@ -238,6 +259,9 @@ pub enum Command {
         /// Overwrite local changes. With paths: also files that checkpoints don't have, such as ignored ones.
         #[arg(short, long)]
         force: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
         #[arg(last = true)]
         paths: Vec<String>,
     },
@@ -254,10 +278,31 @@ pub enum Command {
         /// Strategy option: `ours` / `theirs` (who wins conflicting hunks), `subtree=<dir>`.
         #[arg(short = 'X', long = "strategy-option", value_name = "OPTION")]
         strategy_option: Vec<String>,
-        #[arg(long)]
-        ff_only: bool,
-        #[arg(long)]
+        /// Just move on to the other branch if it has all commits of this one, and make a merge commit otherwise. (The
+        /// default, unless `merge.ff` says something else. The last of `--ff`, `--no-ff` and `--ff-only` counts.)
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+        ff: bool,
+        /// Always make a merge commit.
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
         no_ff: bool,
+        /// Refuse if that would take a merge commit.
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+        ff_only: bool,
+        /// Only change files and index, and prepare the message for an ordinary commit of all that.
+        #[arg(long, overrides_with_all = ["squash", "no_squash"])]
+        squash: bool,
+        /// Commit the merge (the default).
+        #[arg(long, overrides_with_all = ["squash", "no_squash"])]
+        no_squash: bool,
+        /// Put uncommitted changes aside, and bring them back when the merge is done.
+        #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+        autostash: bool,
+        /// Don't, even if `merge.autoStash` says so.
+        #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+        no_autostash: bool,
+        /// Take the prepared message as it is. (Veyra always does.)
+        #[arg(long)]
+        no_edit: bool,
         /// The merge commit's message; several `-m` / `-F` become paragraphs in command-line order.
         #[arg(short, long)]
         message: Vec<String>,
@@ -266,14 +311,20 @@ pub enum Command {
         #[arg(short = 'F', long, value_name = "FILE")]
         file: Vec<std::path::PathBuf>,
         /// Abort the in-progress merge.
-        #[arg(long)]
+        #[arg(long, group = "end", conflicts_with = "revisions")]
         abort: bool,
         /// Conclude the merge after resolving conflicts (same as `commit`).
-        #[arg(long = "continue")]
+        #[arg(long = "continue", group = "end", conflicts_with = "revisions")]
         continue_: bool,
+        /// Forget the merge, but leave files and index as they are.
+        #[arg(long, group = "end", conflicts_with = "revisions")]
+        quit: bool,
         /// If conflicts remain, let the configured AI propose resolutions (each needs approval).
         #[arg(long)]
         assist: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Move HEAD (and optionally the index and worktree) to a commit, or unstage paths.
     Reset {
@@ -283,6 +334,9 @@ pub enum Command {
         mixed: bool,
         #[arg(long, group = "mode")]
         hard: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
         /// A commit. If paths follow, only what is staged for them is made to match it (default: HEAD).
         target: Option<String>,
         /// Paths can also be given without `--` if that isn't ambiguous.
@@ -299,45 +353,17 @@ pub enum Command {
     /// Create commits that reverse existing commits (safe on shared branches).
     Revert(SequenceArgs),
     /// Replay the current branch's commits on top of another base.
-    Rebase {
-        /// Commits not in <upstream> are replayed (default: the branch's upstream).
-        upstream: Option<String>,
-        /// Replay onto this commit instead of <upstream>.
-        #[arg(long)]
-        onto: Option<String>,
-        /// Edit the list of commits first: reorder, reword, edit, squash, fixup or drop them.
-        #[arg(short, long)]
-        interactive: bool,
-        #[arg(long = "continue", group = "seq")]
-        continue_: bool,
-        #[arg(long, group = "seq")]
-        skip: bool,
-        #[arg(long, group = "seq")]
-        abort: bool,
-    },
+    Rebase(RebaseArgs),
 
     // ----- remotes -----
     /// Manage remotes.
     Remote(RemoteArgs),
     /// Download objects and refs from a remote.
-    Fetch {
-        remote: Option<String>,
-        /// Shallow: only the last N commits of each branch.
-        #[arg(long, value_name = "N", conflicts_with = "unshallow")]
-        depth: Option<u32>,
-        /// Fetch the rest of a shallow repository's history.
-        #[arg(long)]
-        unshallow: bool,
-    },
+    Fetch(FetchArgs),
     /// Download the objects a partial clone is missing for the current commit (`git backfill`).
     Backfill,
-    /// Fetch and integrate the current branch's upstream.
-    Pull {
-        remote: Option<String>,
-        branch: Option<String>,
-        #[arg(long)]
-        ff_only: bool,
-    },
+    /// Fetch, and bring what is new there into the current branch: move on to it, merge it, or rebase onto it.
+    Pull(PullArgs),
     /// Update remote refs along with associated objects.
     Push(PushArgs),
     /// Fetch, then fast-forward or rebase the current branch onto its upstream (push only with --push).
@@ -379,6 +405,9 @@ pub enum Command {
         /// Also remove files in untracked directories. With paths, that is always so, as in git.
         #[arg(short)]
         d: bool,
+        /// Don't list the removed files.
+        #[arg(short, long)]
+        quiet: bool,
         /// Remove the untracked files that these select, instead of those in the current directory.
         paths: Vec<String>,
     },
@@ -609,6 +638,8 @@ pub enum Command {
         #[arg(short = 's', long)]
         stage: bool,
     },
+    #[command(hide = true, name = "ls-tree")]
+    LsTree(LsTreeArgs),
     #[command(hide = true, name = "show-ref")]
     ShowRef,
     #[command(hide = true, name = "ls-remote")]
@@ -668,6 +699,151 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// `-q`: only say what goes wrong.
+    pub fn is_quiet(&self) -> bool {
+        use Command::*;
+        match self {
+            Init { quiet, .. }
+            | Clone { quiet, .. }
+            | Switch { quiet, .. }
+            | Checkout { quiet, .. }
+            | Merge { quiet, .. }
+            | Reset { quiet, .. }
+            | Clean { quiet, .. }
+            | Worktree { command: WorktreeCommand::Add { quiet, .. } } => *quiet,
+            Rm(args) => args.quiet,
+            Restore(args) => args.quiet,
+            Commit(args) => args.quiet,
+            Branch(args) => args.quiet,
+            Rebase(args) => args.quiet,
+            Fetch(args) => args.quiet,
+            Pull(args) => args.quiet,
+            Push(args) => args.quiet,
+            Stash(args) => match &args.command {
+                Some(
+                    StashCommand::Push { quiet, .. }
+                    | StashCommand::Apply { quiet, .. }
+                    | StashCommand::Pop { quiet, .. }
+                    | StashCommand::Drop { quiet, .. },
+                ) => *quiet,
+                _ => args.quiet,
+            },
+            _ => false,
+        }
+    }
+}
+
+#[derive(Args, Debug, Default)]
+pub struct RebaseArgs {
+    /// Commits not in <upstream> are replayed (default: the branch's upstream).
+    #[arg(conflicts_with = "seq")]
+    pub upstream: Option<String>,
+    /// Replay onto this commit instead of <upstream>.
+    #[arg(long)]
+    pub onto: Option<String>,
+    /// Edit the list of commits first: reorder, reword, edit, squash, fixup or drop them.
+    #[arg(short, long)]
+    pub interactive: bool,
+    /// Leave out commits that were in the upstream once, but are gone there, by its reflog. (The default if no upstream is
+    /// given, unless `rebase.forkPoint` says something else.)
+    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"])]
+    pub fork_point: bool,
+    /// Replay them, too.
+    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"])]
+    pub no_fork_point: bool,
+    /// Put uncommitted changes aside, and bring them back when the rebase is done.
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    pub autostash: bool,
+    /// Don't, even if `rebase.autoStash` says so.
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    pub no_autostash: bool,
+    /// Commit the resolved conflict and go on.
+    #[arg(long = "continue", group = "seq")]
+    pub continue_: bool,
+    /// Leave out the commit that stopped, and go on.
+    #[arg(long, group = "seq")]
+    pub skip: bool,
+    /// Go back to where the rebase began.
+    #[arg(long, group = "seq")]
+    pub abort: bool,
+    /// Forget the rebase, but leave HEAD, files and index as they are.
+    #[arg(long, group = "seq")]
+    pub quit: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct PullArgs {
+    /// A remote, a URL or a path. Without it, the remote of the current branch.
+    pub remote: Option<String>,
+    /// What to pull: one or more branches, or `tag <name>`. Without any, the upstream of the current branch.
+    #[arg(value_name = "REFSPEC")]
+    pub refspecs: Vec<String>,
+    /// If both sides have new commits, put yours on top of theirs. (`pull.rebase` or `branch.<name>.rebase` can say so for
+    /// good.)
+    #[arg(short, long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true",
+          overrides_with_all = ["rebase", "no_rebase"])]
+    pub rebase: Option<String>,
+    /// If both sides have new commits, merge them.
+    #[arg(long, overrides_with_all = ["rebase", "no_rebase"])]
+    pub no_rebase: bool,
+    /// Just move on to what is there if this side has no new commits, and make a merge commit otherwise.
+    #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+    pub ff: bool,
+    /// Always make a merge commit.
+    #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+    pub no_ff: bool,
+    /// Refuse if both sides have new commits.
+    #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+    pub ff_only: bool,
+    /// Put uncommitted changes aside, and bring them back at the end.
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    pub autostash: bool,
+    /// Don't, even if `rebase.autoStash` or `merge.autoStash` says so.
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    pub no_autostash: bool,
+    /// Also delete the refs here that follow branches that are gone there.
+    #[arg(short, long, overrides_with = "no_prune")]
+    pub prune: bool,
+    /// Don't delete any refs, even if the settings (`fetch.prune`) say so.
+    #[arg(long, overrides_with = "prune")]
+    pub no_prune: bool,
+    /// Take the prepared message as it is. (Veyra always does.)
+    #[arg(long)]
+    pub no_edit: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct FetchArgs {
+    /// A remote, a URL or a path. Without it, the remote of the current branch.
+    pub remote: Option<String>,
+    /// What to fetch: names of branches or tags, `<there>:<here>` to update that ref here (`+` in front: also if it loses
+    /// commits), or `tag <name>`. Without any, what the settings of the remote say.
+    #[arg(value_name = "REFSPEC")]
+    pub refspecs: Vec<String>,
+    /// Also delete the refs here that follow branches that are gone there.
+    #[arg(short, long, overrides_with = "no_prune")]
+    pub prune: bool,
+    /// Don't delete any refs, even if the settings (`fetch.prune`) say so.
+    #[arg(long, overrides_with = "prune")]
+    pub no_prune: bool,
+    /// Shallow: only the last N commits of each branch.
+    #[arg(long, value_name = "N", conflicts_with = "unshallow")]
+    pub depth: Option<u32>,
+    /// Fetch the rest of a shallow repository's history.
+    #[arg(long)]
+    pub unshallow: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct GrepArgs {
     pub pattern: String,
@@ -677,9 +853,19 @@ pub struct GrepArgs {
     pub ignore_case: bool,
     #[arg(short = 'w', long)]
     pub word_regexp: bool,
-    /// Treat the pattern as a literal string.
-    #[arg(short = 'F', long)]
+    /// The pattern is a basic one: `+ ? | ( ) {` are plain characters, unless a backslash precedes them. (The default, unless
+    /// `grep.patternType` says something else.)
+    #[arg(short = 'G', long, overrides_with_all = ["basic_regexp", "extended_regexp", "fixed_strings", "perl_regexp"])]
+    pub basic_regexp: bool,
+    /// The pattern is an extended one: `+ ? | ( ) {` have a meaning.
+    #[arg(short = 'E', long, overrides_with_all = ["basic_regexp", "extended_regexp", "fixed_strings", "perl_regexp"])]
+    pub extended_regexp: bool,
+    /// The pattern is plain text.
+    #[arg(short = 'F', long, overrides_with_all = ["basic_regexp", "extended_regexp", "fixed_strings", "perl_regexp"])]
     pub fixed_strings: bool,
+    /// The pattern is written as in Perl, with `\d`, `(?=...)` and the like.
+    #[arg(short = 'P', long, overrides_with_all = ["basic_regexp", "extended_regexp", "fixed_strings", "perl_regexp"])]
+    pub perl_regexp: bool,
     #[arg(short = 'n', long)]
     pub line_number: bool,
     /// Only print file names (`--name-only` is the same, as in git).
@@ -852,7 +1038,7 @@ pub struct RmArgs {
     pub pathspec_file_nul: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct CommitArgs {
     /// Commit message (multiple -m become separate paragraphs).
     #[arg(short, long)]
@@ -863,12 +1049,21 @@ pub struct CommitArgs {
     /// Stage modified and deleted tracked files first.
     #[arg(short, long)]
     pub all: bool,
+    /// Commit only the named files, as they are now, whatever else is staged. (Naming files means that, except with -i.)
+    #[arg(short, long)]
+    pub only: bool,
+    /// Commit the named files together with what is staged.
+    #[arg(short, long, conflicts_with = "only")]
+    pub include: bool,
     /// Replace the last commit.
     #[arg(long)]
     pub amend: bool,
     /// With --amend, keep the previous message.
     #[arg(long)]
     pub no_edit: bool,
+    /// Take the prepared message without its comments, as an editor would leave it (for `merge --continue`).
+    #[arg(skip)]
+    pub without_comments: bool,
     #[arg(long)]
     pub allow_empty: bool,
     /// Add a trailer, e.g. --trailer "Reviewed-by: A <a@b>".
@@ -899,12 +1094,15 @@ pub struct CommitArgs {
     #[arg(long, conflicts_with_all = ["message", "file", "amend", "split"])]
     pub smart: bool,
     /// Let the configured AI propose splitting the staged change (by file or by hunk) into several commits.
-    #[arg(long, conflicts_with_all = ["message", "file", "amend"])]
+    #[arg(long, conflicts_with_all = ["message", "file", "amend", "only", "include", "paths"])]
     pub split: bool,
     /// Show what would be committed, like `git status`, and commit nothing (exit 1 if nothing
     /// would be). With --smart/--split: show what would be sent to the AI, send nothing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Commit only what changed in these files (tracked, or added). Other staged changes stay staged.
+    #[arg(value_name = "FILE")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1029,6 +1227,61 @@ pub struct DiffArgs {
     pub paths: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    /// Commits (`main`), ranges (`main..side`), files (`HEAD:README.md`, `HEAD:./here.txt`, or `:a` as it is staged) and folders
+    /// (`HEAD:src`). Then paths: only what changed there. Default: HEAD.
+    pub objects: Vec<String>,
+    #[arg(long)]
+    pub stat: bool,
+    #[arg(last = true)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct LsTreeArgs {
+    /// A commit, or a folder in one, such as `HEAD:src`.
+    pub tree: String,
+    /// Only these files and folders. With a `/` at the end, it is what is in the folder.
+    pub paths: Vec<String>,
+    /// Also what is in the folders, instead of the folders.
+    #[arg(short = 'r')]
+    pub recursive: bool,
+    /// Only folders and submodules.
+    #[arg(short = 'd')]
+    pub only_trees: bool,
+    /// Also the folders whose content is listed.
+    #[arg(short = 't')]
+    pub with_trees: bool,
+    /// With the sizes of the files.
+    #[arg(short, long, group = "layout")]
+    pub long: bool,
+    #[arg(long, group = "layout")]
+    pub name_only: bool,
+    #[arg(long, group = "layout")]
+    pub name_status: bool,
+    #[arg(long, group = "layout")]
+    pub object_only: bool,
+    /// Made of `%(objectmode)`, `%(objecttype)`, `%(objectname)`, `%(objectsize)`, `%(objectsize:padded)`, `%(path)`, `%%`
+    /// and `%x00`.
+    #[arg(long, group = "layout")]
+    pub format: Option<String>,
+    /// NUL characters instead of line breaks, and names as they are.
+    #[arg(short = 'z')]
+    pub nul: bool,
+    /// Paths from the top, not from the current directory.
+    #[arg(long)]
+    pub full_name: bool,
+    /// As if this was started at the top.
+    #[arg(long)]
+    pub full_tree: bool,
+    /// Short ids, with at least this many digits.
+    #[arg(long, value_name = "n", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub abbrev: Option<String>,
+    #[arg(long, overrides_with = "abbrev")]
+    pub no_abbrev: bool,
+}
+
 /// Which change to look at: uncommitted (default), staged, one commit, or a whole branch.
 #[derive(Args, Debug, Clone, Default)]
 pub struct ScopeArgs {
@@ -1107,6 +1360,9 @@ pub struct BranchArgs {
     /// Show the tip commit of each branch.
     #[arg(short = 'v', long)]
     pub verbose: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1445,6 +1701,9 @@ pub struct PushArgs {
     /// Skip the pre-push hook.
     #[arg(long)]
     pub no_verify: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1460,6 +1719,9 @@ pub struct SequenceArgs {
     /// Parent number of the mainline when replaying a merge commit.
     #[arg(short = 'm', long)]
     pub mainline: Option<usize>,
+    /// Take the message as it is. (Veyra always does.)
+    #[arg(long)]
+    pub no_edit: bool,
     /// Commit the resolved conflict and go on.
     #[arg(long = "continue", group = "seq")]
     pub continue_: bool,
@@ -1469,6 +1731,9 @@ pub struct SequenceArgs {
     /// Leave the stopped commit out and go on with the rest.
     #[arg(long, group = "seq")]
     pub skip: bool,
+    /// Forget what stopped, and the rest, but leave files, index and commits as they are.
+    #[arg(long, group = "seq", conflicts_with = "commits")]
+    pub quit: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1483,6 +1748,12 @@ pub struct StashArgs {
     pub include_untracked: bool,
     #[arg(short = 'k', long)]
     pub keep_index: bool,
+    /// Only say what goes wrong.
+    #[arg(short, long)]
+    pub quiet: bool,
+    /// Only put away what changed in these files. (They need the `--` here; `veyra stash push <file>` works without.)
+    #[arg(last = true, value_name = "FILE")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1497,6 +1768,12 @@ pub enum StashCommand {
         /// Keep staged changes in the index.
         #[arg(short = 'k', long)]
         keep_index: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
+        /// Only put away what changed in these files.
+        #[arg(value_name = "FILE")]
+        paths: Vec<String>,
     },
     /// List entries, newest first.
     List,
@@ -1511,15 +1788,26 @@ pub enum StashCommand {
         entry: Option<String>,
         #[arg(long)]
         index: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Apply an entry and drop it if it applied cleanly.
     Pop {
         entry: Option<String>,
         #[arg(long)]
         index: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Delete an entry.
-    Drop { entry: Option<String> },
+    Drop {
+        entry: Option<String>,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Delete all entries.
     Clear,
 }
@@ -1588,6 +1876,9 @@ pub enum WorktreeCommand {
         /// Detach HEAD at the commit.
         #[arg(short, long)]
         detach: bool,
+        /// Only say what goes wrong.
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// List worktrees.
     List,

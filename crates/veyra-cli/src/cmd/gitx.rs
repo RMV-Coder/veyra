@@ -11,6 +11,7 @@ use veyra_core::history::{BisectStep, DescribeOptions, GrepSource};
 use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::magic::{is_certainly_magic, is_magic};
 use veyra_core::patches::ApplyTo;
+use veyra_core::pattern::{Pattern, Syntax};
 use veyra_core::{ByteSlice, ObjectId, Repo};
 
 use super::{journal, path_from, pathspec_from_here, plural};
@@ -86,12 +87,17 @@ pub fn describe(ctx: &Ctx, revision: Option<String>, tags: bool, long: bool, alw
 
 pub fn grep(ctx: &Ctx, args: GrepArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    let mut pattern = if args.fixed_strings { regex::escape(&args.pattern) } else { args.pattern.clone() };
-    if args.word_regexp {
-        pattern = format!(r"\b(?:{pattern})\b");
-    }
-    let re =
-        regex::RegexBuilder::new(&pattern).case_insensitive(args.ignore_case).build().context("invalid pattern")?;
+    // (A setting that means nothing is an error with an option, too, as in Git.)
+    let configured = repo.pattern_syntax()?;
+    let kinds = [
+        (args.basic_regexp, Syntax::Basic),
+        (args.extended_regexp, Syntax::Extended),
+        (args.fixed_strings, Syntax::Fixed),
+        (args.perl_regexp, Syntax::Perl),
+    ];
+    let chosen = kinds.into_iter().find_map(|(is_given, kind)| is_given.then_some(kind)).or(configured);
+    let syntax = chosen.unwrap_or(Syntax::Basic);
+    let pattern = Pattern::new(&args.pattern, syntax, args.ignore_case, args.word_regexp)?;
     // Like in Git, `grep text ':!dist'` works without `--`.
     let (revision, paths) = match args.revision {
         Some(path) if is_certainly_magic(&path) && args.paths.is_empty() => (None, vec![path]),
@@ -106,7 +112,7 @@ pub fn grep(ctx: &Ctx, args: GrepArgs) -> Result<()> {
     let here = repo.workdir().is_ok().then(|| repo.to_repo_path(&ctx.cwd, ".")).transpose()?.unwrap_or_default();
     let paths = if paths.is_empty() && !here.is_empty() { vec![".".to_owned()] } else { paths };
     let spec = pathspec_from_here(ctx, &repo, &paths)?;
-    let mut matches = repo.grep(&re, source, &spec)?;
+    let mut matches = repo.grep(&pattern, source, &spec)?;
     if ctx.json {
         ui::json(&serde_json::to_value(&matches)?);
     } else {
@@ -139,6 +145,11 @@ pub fn grep(ctx: &Ctx, args: GrepArgs) -> Result<()> {
         }
     }
     if matches.is_empty() {
+        // Before Veyra 1.4, these characters had a meaning without an option.
+        let signs = ['|', '+', '?', '(', '{'];
+        if let Some(sign) = args.pattern.chars().find(|c| signs.contains(c)).filter(|_| chosen.is_none()) {
+            ui::hint(&format!("`{sign}` is a plain character here, as in Git; `veyra grep -E` gives it a meaning"));
+        }
         return Err(Reported.into()); // like git grep: exit 1 when nothing matches
     }
     Ok(())

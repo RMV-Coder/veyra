@@ -215,7 +215,7 @@ impl Repo {
 }
 
 /// The commit checked out in the repository at `dir`, if there is one.
-fn submodule_head(dir: &Path) -> Option<ObjectId> {
+pub(crate) fn submodule_head(dir: &Path) -> Option<ObjectId> {
     if !dir.join(".git").exists() {
         return None;
     }

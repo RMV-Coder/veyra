@@ -29,6 +29,16 @@ pub struct WorktreeInfo {
     pub prunable: bool,
 }
 
+/// A branch that a worktree relies on.
+#[derive(Debug, Clone)]
+pub struct BranchInUse {
+    /// Its short name.
+    pub branch: String,
+    pub path: PathBuf,
+    /// What it is doing there, such as "checked out".
+    pub how: &'static str,
+}
+
 /// What to check out in a new worktree.
 #[derive(Debug, Clone)]
 pub enum NewWorktreeHead {
@@ -107,6 +117,26 @@ impl Repo {
             match proxy.into_repo_with_possibly_inaccessible_worktree() {
                 Ok(repo) => out.push(info_for(&repo, path, id, locked)),
                 Err(_) => out.push(WorktreeInfo { path, id, branch: None, head: None, locked, prunable: true }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The branches that must not move behind the back of a worktree, because they are checked out there, or will be again
+    /// after what is in progress there.
+    pub fn branches_in_use(&self) -> Result<Vec<BranchInUse>> {
+        let main = self.main_gix()?.git_dir().to_owned();
+        let mut out = Vec::new();
+        for worktree in self.worktree_list()? {
+            let dir = worktree.id.as_ref().map_or_else(|| main.clone(), |id| main.join("worktrees").join(id));
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|text| text.trim().to_owned());
+            let rebased = ["rebase-merge/head-name", "rebase-apply/head-name"].into_iter().find_map(read);
+            let rebased = rebased.and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
+            for (branch, how) in
+                [(worktree.branch, "checked out"), (rebased, "being rebased"), (read("BISECT_START"), "being bisected")]
+            {
+                let path = worktree.path.clone();
+                out.extend(branch.map(|branch| BranchInUse { branch, path, how }));
             }
         }
         Ok(out)

@@ -34,6 +34,8 @@ pub struct ApplyReport {
     pub kept: Vec<String>,
     /// What is in progress changed.
     pub in_progress: Option<ProgressChange>,
+    /// The message that is prepared for the next commit changed.
+    pub message_changed: bool,
     /// Stash entries, by their messages.
     pub stashes: Vec<(StashChange, String)>,
     /// The linked worktrees that were removed or are back.
@@ -70,6 +72,7 @@ impl ApplyReport {
             && self.index_paths == 0
             && self.worktree_paths.is_empty()
             && self.in_progress.is_none()
+            && !self.message_changed
             && self.stashes.iter().all(|(change, _)| *change == StashChange::Kept)
             && self.worktrees.is_empty()
     }
@@ -321,6 +324,22 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
         }
         ref_edits.push((name.clone(), t.map(|h| parse_id(h)).transpose()?));
     }
+    // Those that stand for others: `None` deletes them.
+    let mut symbolic_edits: Vec<(String, Option<String>)> = Vec::new();
+    if let [Some(from), Some(to), Some(current)] = [from, to, current].map(|view| view.symbolic_refs.as_ref()) {
+        for name in from.keys().chain(to.keys()).collect::<BTreeSet<_>>() {
+            let (f, t, c) = (from.get(name), to.get(name), current.get(name));
+            if f == t || c == t {
+                continue;
+            }
+            if c != f && !force {
+                let now = c.map_or("deleted", |target| veyra_core::refs::shorten(target));
+                report.conflicts.push(format!("ref {} (now {now})", veyra_core::refs::shorten(name)));
+                continue;
+            }
+            symbolic_edits.push((name.clone(), t.cloned()));
+        }
+    }
     let stash_moved = ref_edits.extract_if(.., |(name, _)| name == STASH_REF).map(|(_, id)| id).next();
     let mut stashes = Stashes::new(repo, from, to, current, stash_moved, adds_stash)?;
 
@@ -469,7 +488,10 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     let progress_now = current.progress(repo)?.unwrap_or_default();
     let progress_then = progress_after(repo, from, to, current, force)?;
     match &progress_then {
-        Some(then) => report.in_progress = ProgressChange::between(&progress_now, then),
+        Some(then) => {
+            report.in_progress = ProgressChange::between(&progress_now, then);
+            report.message_changed = progress::messages(&progress_now) != progress::messages(then);
+        }
         None => {
             let names = progress::names(&progress_now);
             let names = if names.is_empty() { "nothing".into() } else { format!("a {}", names.join(" and a ")) };
@@ -492,6 +514,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     }
     report.stashes = stashes.describe();
     report.refs_changed = ref_edits.iter().map(|(name, _)| name.clone()).collect();
+    report.refs_changed.extend(symbolic_edits.iter().map(|(name, _)| name.clone()));
     if stashes.move_the_reference() {
         report.refs_changed.push(STASH_REF.into());
         report.refs_changed.sort();
@@ -528,8 +551,16 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
         let index = &index_change.result;
         repo.write_index_with_marks(&index.entries, &stats, &marks, &index.conflicts)?;
     }
+    // (Whether a ref stands for another one can change, too. Then the old one goes first.)
+    let gone = symbolic_edits.iter().filter(|(_, target)| target.is_none()).map(|(name, _)| (name.clone(), None));
+    repo.set_refs(&gone.collect::<Vec<_>>(), "veyra: undo/restore")?;
     if !ref_edits.is_empty() {
         repo.set_refs(&ref_edits, "veyra: undo/restore")?;
+    }
+    for (name, target) in &symbolic_edits {
+        if let Some(target) = target {
+            repo.set_symbolic_ref(name, target, "veyra: undo/restore")?;
+        }
     }
     if report.head_changed {
         match &to.head {
@@ -828,7 +859,11 @@ impl OpLog<'_> {
     pub fn abort_merge(&self, command: &str) -> Result<(Operation, Vec<String>)> {
         let repo = self.repo;
         let Some(merge_head) = repo.merge_head()? else {
-            bail!("there is no merge to abort");
+            let hint = match repo.git_dir().join("SQUASH_MSG").exists() {
+                true => "\n  hint: after `merge --squash`, `veyra undo` goes back, if nothing else was done since",
+                false => "",
+            };
+            bail!("there is no merge to abort{hint}");
         };
         let mut tx = self.begin("merge-abort", command, true)?;
         let started = self
@@ -843,7 +878,9 @@ impl OpLog<'_> {
             })
             // If plain Git started it, the operation doesn't say what was in the files, and it may have done more. And if
             // HEAD was somewhere else then, this is another merge of the same commit.
-            .filter(|op| op.kind != "external" && op.after.head_commit() == tx.before.view.head_commit());
+            .filter(|op| op.kind != "external" && op.after.head_commit() == tx.before.view.head_commit())
+            // Files that `--autostash` had put aside may have been edited since. Then they stay as they are now.
+            .filter(|_| !repo.git_dir().join("MERGE_AUTOSTASH").exists());
         match started {
             Some(op) => {
                 let how = How {
@@ -857,13 +894,13 @@ impl OpLog<'_> {
                     nearest: None,
                 };
                 let report = apply_views(repo, &op.after, &op.before, &tx, how)?;
-                repo.end_merge_autostash(true)?;
+                repo.note_orig_head()?;
                 tx.set_target(&op.id);
                 Ok((tx.commit(&format!("abort merge started by {}", op.short_id()))?, report.kept))
             }
             None => {
                 repo.merge_abort()?;
-                Ok((tx.commit("abort merge (started outside Veyra)")?, Vec::new()))
+                Ok((tx.commit("abort merge")?, Vec::new()))
             }
         }
     }
@@ -882,11 +919,12 @@ fn published_commits(repo: &Repo, op: &Operation) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     // Commits that were already on a remote when the operation ran came *from* the remote
-    // (e.g. a fast-forward pull); undoing those locally is harmless.
-    let tips_before: Vec<ObjectId> = op
-        .before
-        .refs
-        .iter()
+    // (e.g. a fast-forward pull), and so did those that a fetch brought; undoing those locally is harmless.
+    let fetched = (op.kind == "fetch").then_some(&op.after.refs);
+    let tips_there: Vec<ObjectId> = [&op.before.refs]
+        .into_iter()
+        .chain(fetched)
+        .flatten()
         .filter(|(name, _)| name.starts_with("refs/remotes/"))
         .filter_map(|(_, hex)| parse_id(hex).ok().and_then(|id| repo.peel_to_commit(id).ok()))
         .collect();
@@ -896,7 +934,7 @@ fn published_commits(repo: &Repo, op: &Operation) -> Result<Vec<String>> {
             continue;
         }
         let Ok(commit) = parse_id(after).and_then(|id| repo.peel_to_commit(id)) else { continue };
-        if tips_before.iter().any(|tip| repo.is_ancestor(commit, *tip).unwrap_or(false)) {
+        if tips_there.iter().any(|tip| repo.is_ancestor(commit, *tip).unwrap_or(false)) {
             continue;
         }
         if let Some((remote, _)) = remote_tips.iter().find(|(_, tip)| repo.is_ancestor(commit, *tip).unwrap_or(false)) {

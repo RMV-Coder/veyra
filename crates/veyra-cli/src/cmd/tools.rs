@@ -949,15 +949,15 @@ pub fn doctor(ctx: &Ctx, full: bool) -> Result<()> {
 pub fn rev_parse(ctx: &Ctx, specs: Vec<String>, short: bool) -> Result<()> {
     let repo = ctx.repo()?;
     for s in specs {
-        let id = repo.rev_parse(&s)?;
-        anstream::println!("{}", if short { veyra_core::short(&id) } else { id.to_string() });
+        let id = repo.rev_parse_in(&ctx.cwd, &s)?;
+        anstream::println!("{}", if short { repo.short_id(id, None)? } else { id.to_string() });
     }
     Ok(())
 }
 
 pub fn cat_file(ctx: &Ctx, kind: bool, size: bool, _pretty: bool, object: &str) -> Result<()> {
     let repo = ctx.repo()?;
-    let id = repo.rev_parse(object)?;
+    let id = repo.rev_parse_in(&ctx.cwd, object)?;
     let obj = repo.git().find_object(id)?;
     if kind {
         anstream::println!("{}", obj.kind);
@@ -1230,8 +1230,9 @@ pub fn worktree(ctx: &Ctx, command: crate::cli::WorktreeCommand) -> Result<()> {
     use veyra_core::worktrees::NewWorktreeHead;
     let repo = ctx.repo()?;
     match command {
-        WorktreeCommand::Add { path, commitish, new_branch, detach } => {
+        WorktreeCommand::Add { path, commitish, new_branch, detach, quiet: _ } => {
             let dest = if path.is_absolute() { path.clone() } else { ctx.cwd.join(&path) };
+            let commitish = commitish.map(|name| super::dash(&repo, name)).transpose()?;
             let head = if detach {
                 NewWorktreeHead::Detached(repo.rev_parse_commit(commitish.as_deref().unwrap_or("HEAD"))?)
             } else if let Some(name) = new_branch {
@@ -1262,7 +1263,7 @@ pub fn worktree(ctx: &Ctx, command: crate::cli::WorktreeCommand) -> Result<()> {
             };
             let summary = format!("add worktree {} ({label})", dest.display());
             let created = veyra_ops::OpLog::open(&repo)?.add_worktree(&dest, head, &summary, &ctx.argv)?;
-            anstream::println!("Preparing worktree ({label}) at {}", created.display());
+            ui::say!("Preparing worktree ({label}) at {}", created.display());
         }
         WorktreeCommand::List => {
             let list = repo.worktree_list()?;

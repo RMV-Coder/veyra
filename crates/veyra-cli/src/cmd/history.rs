@@ -8,11 +8,12 @@ use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::magic::is_certainly_magic;
+use veyra_core::names::Named;
 use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, refuse_empty};
-use veyra_core::{BString, FlatTree, ObjectId, PathChange, Repo, flat};
+use veyra_core::{BString, ByteSlice, FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
-use crate::cli::{DiffArgs, LogArgs};
+use crate::cli::{DiffArgs, LogArgs, ShowArgs};
 use crate::{Ctx, ui};
 
 /// Map commit id → decorations like `HEAD -> main`, `tag: v1`, `origin/main`.
@@ -44,38 +45,48 @@ fn decorations(repo: &Repo) -> Result<BTreeMap<ObjectId, Vec<String>>> {
     Ok(out)
 }
 
-/// The revisions of `log`, if there are any, and the paths. Without `--`, the paths start with the first
-/// argument that isn't a revision, and they have to exist, as in Git.
-fn log_arguments(ctx: &Ctx, repo: &Repo, args: &LogArgs) -> Result<(Option<Revisions>, Vec<String>)> {
-    let mut revisions: Option<Revisions> = None;
-    for (i, arg) in args.revisions.iter().enumerate() {
-        let err = match repo.revisions(arg) {
-            Ok(found) => {
-                revisions.get_or_insert_default().extend(found);
-                continue;
-            }
-            Err(err) if !args.paths.is_empty() => return Err(err),
-            Err(err) => err,
-        };
-        let paths = &args.revisions[i..];
-        let exists = |path: &str| {
-            is_certainly_magic(path) || has_wildcards(path) || ctx.cwd.join(path).symlink_metadata().is_ok()
-        };
-        return match paths.iter().find(|path| !exists(path)) {
-            None => Ok((revisions, paths.to_vec())),
+/// Git's way to tell names and paths apart: `take` gets the arguments that come first, as long as it knows them. Without `--`, the
+/// paths start with the first one that it doesn't know, and they have to exist. Returns the paths.
+fn names_then_paths(
+    ctx: &Ctx,
+    given: &[String],
+    after_dashes: &[String],
+    mut take: impl FnMut(&str) -> Result<()>,
+) -> Result<Vec<String>> {
+    for (i, arg) in given.iter().enumerate() {
+        let Err(err) = take(arg) else { continue };
+        if has_dashes() {
+            return Err(err);
+        }
+        let paths = &given[i..];
+        return match paths.iter().find(|path| !is_path(ctx, path)) {
+            None => Ok(paths.to_vec()),
             Some(path) if path == arg => {
                 bail!("{err}\n  hint: put `--` before a path that isn't in the working tree")
             }
             Some(path) => bail!("'{path}' is not a path in the working tree\n  hint: put `--` before the paths"),
         };
     }
-    Ok((revisions, args.paths.clone()))
+    Ok(after_dashes.to_vec())
+}
+
+/// Is there `--`, so that it's clear what is a path?
+fn has_dashes() -> bool {
+    std::env::args_os().any(|arg| arg == "--")
+}
+
+fn is_path(ctx: &Ctx, arg: &str) -> bool {
+    is_certainly_magic(arg) || has_wildcards(arg) || ctx.cwd.join(arg).symlink_metadata().is_ok()
 }
 
 pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
     let repo = ctx.repo()?;
     maybe_auto_checkpoint(ctx, &repo);
-    let (given, paths) = log_arguments(ctx, &repo, &args)?;
+    let mut given: Option<Revisions> = None;
+    let paths = names_then_paths(ctx, &args.revisions, &args.paths, |name| {
+        given.get_or_insert_default().extend(repo.revisions(name)?);
+        Ok(())
+    })?;
     let mut revisions = Revisions::default();
     if args.all {
         for (_, id) in repo.all_refs()? {
@@ -196,16 +207,7 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
         if i > 0 {
             anstream::println!();
         }
-        anstream::println!("{}", ui::yellow(&format!("commit {}{}", c.id, deco(&c.id))));
-        if c.parents.len() > 1 {
-            anstream::println!("Merge: {}", c.parents.iter().map(veyra_core::short).collect::<Vec<_>>().join(" "));
-        }
-        anstream::println!("Author: {} <{}>", c.author_name, c.author_email);
-        anstream::println!("Date:   {}", veyra_core::time::format_git(c.author_time, c.author_offset));
-        anstream::println!();
-        for line in c.message.trim_end().lines() {
-            anstream::println!("    {line}");
-        }
+        print_commit(c, decor.get(&c.id).map_or(&[], |labels| labels));
         if let Some(files) = &stat {
             anstream::println!();
             print_stat(files);
@@ -292,11 +294,13 @@ fn commit_stat(repo: &Repo, c: &CommitInfo, paths: Option<&Pathspec>) -> Result<
     Ok(Some(stat_files(repo, &diffs)))
 }
 
-/// Worktree state restricted to paths tracked in `tracked_in` (git diff ignores untracked files). The contents of very
-/// large files aren't saved for this: those are added to `on_disk`.
+/// Worktree state restricted to paths tracked in `tracked_in` or only going to be added (git diff ignores untracked files). The
+/// contents of very large files aren't saved for this: those are added to `on_disk`.
 fn worktree_flat(repo: &Repo, tracked_in: &[&FlatTree], on_disk: &mut BTreeSet<BString>) -> Result<FlatTree> {
     let snap = repo.snapshot(&SnapshotOptions { marked_files: false, ..Default::default() })?;
-    let tracked: BTreeSet<_> = tracked_in.iter().flat_map(|t| t.keys()).collect();
+    let marks = repo.index_marks()?;
+    let mut tracked: BTreeSet<_> = tracked_in.iter().flat_map(|t| t.keys()).collect();
+    tracked.extend(marks.intents().map(|(path, _)| path));
     let mut flat: FlatTree = snap.flat.into_iter().filter(|(p, _)| tracked.contains(p)).collect();
     on_disk.extend(snap.skipped.into_iter().filter(|p| tracked.contains(p)));
     flat.extend(repo.entries_on_disk(on_disk.iter(), false)?);
@@ -315,39 +319,33 @@ pub fn diff(ctx: &Ctx, mut args: DiffArgs) -> Result<()> {
     maybe_auto_checkpoint(ctx, &repo);
     let spec = pathspec(ctx, &repo, &args.paths)?;
     let mut on_disk = BTreeSet::new();
-    let (old, new) = match (args.staged, args.revisions.as_slice()) {
-        (true, []) => {
-            let head = repo.flat_head()?;
-            let index = repo.flat_staged(&head)?;
-            (head, index)
-        }
-        (true, [rev]) => {
-            let base = repo.flat_from_tree(repo.rev_parse_tree(rev)?)?;
+    let sides = repo.diff_sides(&ctx.cwd, &args.revisions)?;
+    if sides.is_ambiguous {
+        ui::warn(&format!("'{}' has several merge bases, and one of them is used", args.revisions[0]));
+    }
+    let (old, new) = match (sides.old, sides.new) {
+        (_, Some(_)) if args.staged => bail!("--staged compares what is staged with one commit, not with two"),
+        (Some(old), Some(new)) => (repo.flat_from_tree(old)?, repo.flat_from_tree(new)?),
+        (base, None) if args.staged => {
+            let base = base.map_or_else(|| repo.flat_head(), |tree| repo.flat_from_tree(tree))?;
             let index = repo.flat_staged(&base)?;
             (base, index)
         }
-        (false, []) => {
+        (Some(base), None) => {
+            let base = repo.flat_from_tree(base)?;
             let index = repo.flat_index()?;
-            let wt = worktree_flat(&repo, &[&index], &mut on_disk)?;
-            (index, wt)
+            let worktree = worktree_flat(&repo, &[&base, &index], &mut on_disk)?;
+            (base, worktree)
         }
-        (false, [rev]) => {
-            if let Some((a, b)) = rev.split_once("..") {
-                (
-                    repo.flat_from_tree(repo.rev_parse_tree(a)?)?,
-                    repo.flat_from_tree(repo.rev_parse_tree(if b.is_empty() { "HEAD" } else { b })?)?,
-                )
-            } else {
-                let base = repo.flat_from_tree(repo.rev_parse_tree(rev)?)?;
-                let index = repo.flat_index()?;
-                let wt = worktree_flat(&repo, &[&base, &index], &mut on_disk)?;
-                (base, wt)
+        (None, _) => {
+            let mut index = repo.flat_index()?;
+            let worktree = worktree_flat(&repo, &[&index], &mut on_disk)?;
+            // A file that was only going to be added and is gone counts as an empty one that was deleted.
+            for (path, kind) in repo.index_marks()?.intents().filter(|(path, _)| !worktree.contains_key(*path)) {
+                index.insert(path.clone(), flat::FlatEntry::new(kind, repo.write_blob(b"")?));
             }
+            (index, worktree)
         }
-        (false, [a, b]) => {
-            (repo.flat_from_tree(repo.rev_parse_tree(a)?)?, repo.flat_from_tree(repo.rev_parse_tree(b)?)?)
-        }
-        _ => bail!("too many revisions"),
     };
     let changes: Vec<PathChange> =
         flat::diff(&old, &new).into_iter().filter(|c| spec.matches(c.path.as_ref())).collect();
@@ -452,30 +450,102 @@ fn print_semantic(ctx: &Ctx, files: &[veyra_core::semantic::SemanticFileDiff]) -
     Ok(())
 }
 
-pub fn show(ctx: &Ctx, revision: Option<String>, stat: bool) -> Result<()> {
+pub fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     let repo = ctx.repo()?;
-    let id = repo.rev_parse_commit(revision.as_deref().unwrap_or("HEAD"))?;
-    let c = repo.commit_info(id)?;
-    let decor = decorations(&repo)?;
-    let deco = decor.get(&id).filter(|l| !l.is_empty()).map(|l| format!(" ({})", l.join(", "))).unwrap_or_default();
-    anstream::println!("{}", ui::yellow(&format!("commit {id}{deco}")));
-    if c.parents.len() > 1 {
-        anstream::println!("Merge: {}", c.parents.iter().map(veyra_core::short).collect::<Vec<_>>().join(" "));
+    let mut objects = Vec::new();
+    let paths = names_then_paths(ctx, &args.objects, &args.paths, |name| {
+        objects.push((name.to_owned(), repo.named(&ctx.cwd, name)?));
+        Ok(())
+    })?;
+    let is_file = |name: &str| ctx.cwd.join(name).symlink_metadata().is_ok();
+    if !has_dashes()
+        && let Some((name, _)) = objects.iter().find(|(name, _)| is_file(name))
+    {
+        bail!("'{name}' is a commit and a file\n  hint: put `--` after it for the commit, or before it for the file");
     }
-    anstream::println!("Author: {} <{}>", c.author_name, c.author_email);
-    anstream::println!("Date:   {}\n", veyra_core::time::format_git(c.author_time, c.author_offset));
-    for line in c.message.trim_end().lines() {
+    if objects.is_empty() {
+        objects.push(("HEAD".into(), repo.named(&ctx.cwd, "HEAD")?));
+    }
+    let paths = if paths.is_empty() { None } else { Some(pathspec(ctx, &repo, &paths)?) };
+
+    // With a range, it's about all commits in it. Otherwise, it's only about those that are named, in this order.
+    if objects.iter().any(|(_, object)| matches!(object, Named::Commits(commits) if !commits.hidden.is_empty())) {
+        let mut revisions = Revisions::default();
+        for (name, object) in objects.drain(..) {
+            match object {
+                Named::Commits(commits) => revisions.extend(commits),
+                _ => bail!("'{name}' isn't a commit, so it can't be shown together with a range of commits"),
+            }
+        }
+        let query = LogQuery { revisions, paths: paths.as_ref(), ..Default::default() };
+        let commits =
+            Revisions { tips: repo.log_query(&query)?.iter().map(|entry| entry.id).collect(), ..Default::default() };
+        objects.push((String::new(), Named::Commits(commits)));
+    }
+
+    let decor = decorations(&repo)?;
+    let last = repo.shallow_boundary()?;
+    let mut shown = BTreeSet::new();
+    let mut is_first = true;
+    let mut separate = || {
+        if !std::mem::replace(&mut is_first, false) {
+            anstream::println!();
+        }
+    };
+    for (name, object) in objects {
+        match object {
+            Named::File(id) => ui::raw(&repo.read_blob(id)?)?,
+            Named::Folder(id) => {
+                separate();
+                anstream::println!("{}\n", ui::yellow(&format!("tree {name}")));
+                for entry in repo.read_tree(id)?.decode()?.entries {
+                    let slash: &[u8] = if entry.mode.is_tree() { b"/" } else { b"" };
+                    ui::raw(&[entry.filename.as_bytes(), slash, b"\n"].concat())?;
+                }
+            }
+            Named::Commits(commits) => {
+                for id in commits.tips {
+                    if !shown.insert(id) {
+                        continue;
+                    }
+                    let mut commit = repo.commit_info(id)?;
+                    if last.contains(&id) {
+                        // The parents aren't in this shallow clone.
+                        commit.parents.clear();
+                    }
+                    let old =
+                        commit.parents.first().map_or(Ok(FlatTree::new()), |parent| repo.flat_from_commit(*parent))?;
+                    let mut changes = flat::diff(&old, &repo.flat_from_tree(commit.tree)?);
+                    changes.retain(|change| paths.as_ref().is_none_or(|paths| paths.matches(change.path.as_ref())));
+                    if changes.is_empty() && paths.is_some() {
+                        continue;
+                    }
+                    separate();
+                    print_commit(&commit, decor.get(&id).map_or(&[], |labels| labels));
+                    if !changes.is_empty() {
+                        anstream::println!();
+                        let diffs = repo.diff_changes(&changes, NewSide::Objects, 3)?;
+                        print_diffs(&repo, &diffs, args.stat, false, false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commit with its message, as `log` and `show` have it.
+fn print_commit(commit: &CommitInfo, labels: &[String]) {
+    let labels = if labels.is_empty() { String::new() } else { format!(" ({})", labels.join(", ")) };
+    anstream::println!("{}", ui::yellow(&format!("commit {}{labels}", commit.id)));
+    if commit.parents.len() > 1 {
+        anstream::println!("Merge: {}", commit.parents.iter().map(veyra_core::short).collect::<Vec<_>>().join(" "));
+    }
+    anstream::println!("Author: {} <{}>", commit.author_name, commit.author_email);
+    anstream::println!("Date:   {}\n", veyra_core::time::format_git(commit.author_time, commit.author_offset));
+    for line in commit.message.trim_end().lines() {
         anstream::println!("    {line}");
     }
-    anstream::println!();
-    let parent = match c.parents.first() {
-        Some(p) => repo.flat_from_commit(*p)?,
-        None => FlatTree::new(),
-    };
-    let changes = flat::diff(&parent, &repo.flat_from_tree(c.tree)?);
-    let diffs = repo.diff_changes(&changes, NewSide::Objects, 3)?;
-    print_diffs(&repo, &diffs, stat, false, false);
-    Ok(())
 }
 
 pub fn blame(ctx: &Ctx, file: &str, rev: Option<String>, lines: Option<String>) -> Result<()> {

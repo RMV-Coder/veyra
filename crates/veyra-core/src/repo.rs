@@ -16,6 +16,8 @@ pub struct Repo {
     pub(crate) autostashes: std::sync::Mutex<Vec<crate::autostash::Autostash>>,
     /// While a command runs: the checkpoint before it, and the files that were saved since.
     pub(crate) saving: std::sync::Mutex<Option<crate::saving::Saving>>,
+    /// Another file to use as the index, see [`Self::with_index_file`].
+    index_file: Option<PathBuf>,
 }
 
 /// Where `HEAD` points.
@@ -95,7 +97,19 @@ impl Repo {
 
     /// Wrap an already opened gitoxide repository.
     pub fn from_gix(git: gix::Repository) -> Self {
-        Repo { git, auto_resolutions: Default::default(), autostashes: Default::default(), saving: Default::default() }
+        Repo {
+            git,
+            auto_resolutions: Default::default(),
+            autostashes: Default::default(),
+            saving: Default::default(),
+            index_file: None,
+        }
+    }
+
+    /// The same repository, but with the index in `file`, also for hooks. (gitoxide has a setting for that, but there
+    /// the environment comes first.)
+    pub(crate) fn with_index_file(&self, file: PathBuf) -> Self {
+        Repo { index_file: Some(file), ..Self::from_gix(self.git.clone()) }
     }
 
     /// Access the underlying gitoxide repository.
@@ -154,7 +168,12 @@ impl Repo {
 
     /// Path to the index file.
     pub fn index_path(&self) -> PathBuf {
-        self.git.index_path()
+        self.index_file.clone().unwrap_or_else(|| self.git.index_path())
+    }
+
+    /// Is this not the index of the working tree, but one from [`Self::with_index_file`]?
+    pub(crate) fn has_index_of_its_own(&self) -> bool {
+        self.index_file.is_some()
     }
 
     pub fn object_hash(&self) -> gix::hash::Kind {
@@ -205,7 +224,12 @@ impl Repo {
 
     /// Resolve any revision spec (`HEAD~2`, `main`, `v1.0^{tree}`, abbreviated ids…) to an object id.
     pub fn rev_parse(&self, spec: &str) -> Result<ObjectId> {
-        let found = self.git.rev_parse(spec).map_err(|err| {
+        let found = self.git.rev_parse(spec).or_else(|err| {
+            // (gitoxide doesn't know upstreams that are branches here.)
+            let named = self.with_local_upstream(spec).and_then(|spec| self.git.rev_parse(&*spec).ok());
+            named.ok_or(err)
+        });
+        let found = found.map_err(|err| {
             if crate::magic::is_certainly_magic(spec) {
                 return anyhow!(
                     "'{spec}' is a path with Git's pathspec magic, not a revision\n  hint: put `--` before paths"
@@ -217,6 +241,19 @@ impl Repo {
             Some(id) => Ok(id.detach()),
             None => bail!("'{spec}' is a range of commits, but a single revision is needed here"),
         }
+    }
+
+    /// `spec` with the name of the branch here that `<branch>@{upstream}` at its start means.
+    fn with_local_upstream(&self, spec: &str) -> Option<String> {
+        let lower = spec.to_ascii_lowercase();
+        let (at, end) = ["@{u}", "@{upstream}"].iter().find_map(|name| Some((lower.find(name)?, name.len())))?;
+        let branch = match &spec[..at] {
+            "" | "HEAD" => self.head_state().ok()?.branch_short()?.to_owned(),
+            name => name.to_owned(),
+        };
+        let is_here = self.config_get(&format!("branch.{branch}.remote")).as_deref() == Some(".");
+        let upstream = self.config_get(&format!("branch.{branch}.merge")).filter(|_| is_here)?;
+        Some(format!("{upstream}{}", &spec[at + end..]))
     }
 
     /// Resolve a revision spec and peel it to a commit.
@@ -251,16 +288,7 @@ impl Repo {
 
     /// Point `HEAD` at the branch `full_name` (which may not exist yet).
     pub fn set_head_symbolic(&self, full_name: &str, reflog: &str) -> Result<()> {
-        use gix::refs::transaction::{LogChange, PreviousValue, RefEdit, RefLog};
-        let target: gix::refs::FullName =
-            full_name.try_into().with_context(|| format!("invalid ref name {full_name}"))?;
-        self.git.edit_reference(RefEdit::update_with_log(
-            "HEAD".try_into().expect("valid"),
-            gix::refs::Target::Symbolic(target),
-            PreviousValue::Any,
-            LogChange { mode: RefLog::AndReference, force_create_reflog: false, message: reflog.into() },
-        ))?;
-        Ok(())
+        self.set_symbolic_ref("HEAD", full_name, reflog)
     }
 
     /// Point `HEAD` directly at `commit`.

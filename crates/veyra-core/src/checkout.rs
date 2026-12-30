@@ -14,13 +14,13 @@ use gix::ObjectId;
 use gix::bstr::BString;
 use gix::objs::tree::EntryKind;
 
-use crate::Repo;
 use crate::conflicts::{IndexConflicts, in_conflict};
 use crate::flat::{self, FlatEntry, FlatTree, ancestors};
 use crate::marks::IndexMarks;
 use crate::progress::Stopped;
 use crate::saving::{Loss, Unsaved, WHY_NOT, list};
 use crate::worktree::{AttributeSource, Pathspec, WorktreeState, is_attributes_file};
+use crate::{HeadState, Repo};
 
 /// Why a path blocks a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +216,11 @@ impl Repo {
         if force || (stopped != OnStopped::GoOn && self.index_conflicts()?.is_empty()) {
             self.clear_stopped_state()?;
         }
-        let from = self.head_label()?;
+        // (Git takes `@{-1}` from this, so a detached HEAD is its commit.)
+        let from = match self.head_state()? {
+            HeadState::Detached(id) => id.to_string(),
+            HeadState::Branch { .. } => self.head_label()?,
+        };
         let reflog = format!("checkout: moving from {from} to {}", crate::refs::shorten(&label));
         match target {
             SwitchTarget::Branch(full) => self.set_head_symbolic(&full, &reflog)?,
@@ -228,19 +232,22 @@ impl Repo {
         Ok(())
     }
 
-    /// `git reset [--soft|--mixed|--hard] <commit>`. That ends a merge, cherry-pick or revert that stopped: otherwise
+    /// `git reset [--soft|--mixed|--hard] <commit>`; with `None`, HEAD stays on a branch without commits. That ends a merge, cherry-pick or revert that stopped: otherwise
     /// the next commit would conclude it, without its changes, or together with others. What the merge had put aside
     /// goes into the stash list. `Soft` keeps what is staged, so like Git, it refuses to leave the commit during a
     /// merge, or with files in conflict. At the same commit, those stay as they are.
-    pub fn reset(&self, commit: ObjectId, mode: ResetMode) -> Result<()> {
+    pub fn reset(&self, commit: impl Into<Option<ObjectId>>, mode: ResetMode) -> Result<()> {
+        let commit = commit.into();
         let old = self.head_commit_id()?;
         let ends = mode != ResetMode::Soft || (self.merge_head()?.is_none() && self.index_conflicts()?.is_empty());
-        if !ends && Some(commit) != old {
+        if !ends && commit != old {
             self.refuse_conflicts("move to another commit")?;
             return Err(Stopped::Merge.refusal("do a soft reset"));
         }
-        let target_tree = self.commit_tree_id(commit)?;
-        let target = self.flat_from_tree(target_tree)?;
+        let target = match commit {
+            Some(commit) => self.flat_from_tree(self.commit_tree_id(commit)?)?,
+            None => FlatTree::default(),
+        };
         // Like in Git, the index has nothing but the target afterwards, so no intents to add.
         let marks_after = |index: &FlatTree| -> Result<IndexMarks> {
             Ok(self.index_marks()?.carried_in_move(index, &target).without_intents(|_| true))
@@ -263,12 +270,39 @@ impl Repo {
         if ends {
             self.clear_stopped_state()?;
         }
-        let reflog = format!("reset: moving to {}", crate::short(&commit));
-        self.update_head_target(commit, old, &reflog)?;
+        if let Some(commit) = commit {
+            let reflog = format!("reset: moving to {}", crate::short(&commit));
+            self.update_head_target(commit, old, &reflog)?;
+        }
         if ends {
             self.end_merge_autostash(false)?;
         }
         Ok(())
+    }
+
+    /// Note where HEAD is, so that `reset --hard ORIG_HEAD` goes back there. Git does that before a merge, rebase or
+    /// reset, and also when it stashes, brings back what was staged, or gives up or skips something, because it resets then.
+    pub fn note_orig_head(&self) -> Result<()> {
+        let Some(head) = self.head_commit_id()? else { return Ok(()) };
+        std::fs::write(self.git_dir().join("ORIG_HEAD"), format!("{head}\n")).context("could not write ORIG_HEAD")
+    }
+
+    /// What was checked out before the last switch, as HEAD's reflog says (`-`, or `@{-1}` in Git): the name of a branch, or
+    /// the id of a commit.
+    pub fn previous_checkout(&self) -> Result<String> {
+        let prior = self.git.head()?.prior_checked_out_branches()?.unwrap_or_default();
+        let Some((name, commit)) = prior.last() else {
+            bail!("no previous branch: nothing else was checked out here before");
+        };
+        let name = name.to_string();
+        // (Before 1.4, Veyra didn't note the commit of a detached HEAD as Git does.)
+        if ObjectId::from_hex(name.as_bytes()).is_ok() || name.starts_with("HEAD (detached at ") {
+            return Ok(commit.to_string());
+        }
+        if self.ref_target(&crate::refs::branch_full_name(&name)?)?.is_none() {
+            bail!("the previous branch '{name}' doesn't exist anymore");
+        }
+        Ok(name)
     }
 
     /// Before the working tree is changed from `current` to `target`: changes of tracked files may be lost, others not.

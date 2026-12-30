@@ -1,0 +1,311 @@
+# Git command lines that people use, and whether Veyra does what Git does. `mod.rs` runs each of them with both.
+#
+#   <line>     leaves the same behind: files, index, branches, settings, and what is in progress
+#   = <line>   prints the same, too
+#   ! <line>   refused on purpose, see docs/COMPATIBILITY.md
+#   ~ <line>   not built yet
+#
+# A line that differs on purpose names the reason after two spaces and a `#`, and docs/COMPATIBILITY.md has it, too.
+
+[1.4.0] Daily work
+commit -m x -- a.txt
+commit -m x a.txt
+commit --only -m x a.txt
+reset -q
+add -N new.txt
+merge --squash side
+merge --no-edit side
+revert --no-edit HEAD
+stash push -- a.txt
+stash push a.txt
+checkout -q side
+switch -q side
+rebase --autostash side
+rebase --quit
+merge --quit
+merge -q side
+merge --autostash side
+rebase -q side
+cherry-pick --quit
+revert --quit
+clean -f -q
+fetch --prune
+fetch -p
+fetch -q
+pull --rebase
+pull --no-rebase
+pull --autostash
+pull -q
+push -q
+clone -q ../remote.git ../c6
+= grep -E one
+= grep -P one
+init -q ../b2
+= ls-tree HEAD
+= ls-tree -r --name-only HEAD
+
+[1.5.0] Log and formats
+~ log --author=Test
+~ log --grep=one
+~ log --since=2020-01-01
+~ log --until=2030-01-01
+~ log --format=%H
+~ log --pretty=oneline
+~ log --date=short
+~ log --merges
+~ log --no-merges
+~ log --first-parent
+~ log --reverse
+~ log --skip=1
+~ log --decorate
+~ log --abbrev-commit
+~ log --branches
+~ log --tags
+~ log --remotes
+~ log side --not main
+~ log --no-walk
+~ log --date-order
+~ log --topo-order
+~ log --left-right main...side
+~ log --cherry-pick main...side
+~ log --show-signature
+~ show -s
+~ show --format=%H
+~ bisect visualize --oneline
+~ rev-list HEAD
+~ rev-list --count HEAD
+~ rev-list --all
+~ rev-list -n 1 HEAD
+~ rev-list --left-right --count main...side
+~ rev-list --objects HEAD
+~ reflog
+
+[1.6.0] Questions from scripts
+~ status -s -b
+~ status -uall
+~ status -uno
+~ status --ignored
+~ remote get-url origin
+~ config --get user.name
+~ config --local --list
+~ config --show-origin --list
+~ sparse-checkout set dir
+~ sparse-checkout list
+~ sparse-checkout disable
+~ rev-parse --abbrev-ref HEAD
+~ rev-parse --git-dir
+~ rev-parse --is-inside-work-tree
+~ rev-parse --show-prefix
+~ rev-parse --show-toplevel
+~ rev-parse --verify HEAD
+~ ls-files -o
+~ ls-files -m
+~ ls-files -d
+~ ls-files -u
+~ ls-files -z
+~ ls-files --others --exclude-standard
+~ cat-file -e HEAD
+~ cat-file --batch-check
+~ show-ref --verify refs/heads/main
+~ show-ref main
+~ symbolic-ref HEAD
+~ check-ignore ignored.txt
+~ check-attr text a.txt
+~ check-ref-format refs/heads/main
+~ gc
+~ prune
+~ fsck
+~ count-objects
+~ verify-commit HEAD
+~ verify-tag v1
+~ interpret-trailers --parse
+~ stripspace
+~ var GIT_EDITOR
+~ version
+
+[1.7.0] Diff
+~ log -p
+~ log --name-only
+~ log --name-status
+~ log --shortstat
+~ log --raw
+~ log --diff-filter=A
+~ log --follow a.txt
+~ log -S one
+~ log -G one
+~ diff --quiet
+~ diff --exit-code
+~ diff -w
+~ diff -b
+~ diff --ignore-all-space
+~ diff --ignore-blank-lines
+~ diff --numstat
+~ diff --shortstat
+~ diff --summary
+~ diff --raw
+~ diff --diff-filter=M
+~ diff --no-index a.txt b.txt
+~ diff --word-diff
+~ diff --color
+~ diff --no-color
+~ diff --color-words
+~ diff --check
+~ diff -M HEAD~1
+~ diff --find-renames HEAD~1
+~ diff -R
+~ diff --merge-base side
+~ diff --binary
+~ diff --text
+~ diff --histogram
+~ diff --patience
+~ diff --minimal
+~ merge --stat side
+~ status --porcelain=v2
+~ show --name-only
+~ apply --stat ../x.patch
+~ diff-files
+~ diff-index HEAD
+~ diff-tree HEAD
+
+[1.8.0] Branches and tags
+~ branch -r
+~ branch -l
+~ branch -vv
+~ branch -u origin/main
+~ branch --set-upstream-to=origin/main
+~ branch --unset-upstream
+~ branch --merged
+~ branch --no-merged
+~ branch --contains HEAD~1
+~ branch -f side HEAD~1
+~ branch -c side copy
+~ branch -M side renamed
+~ branch --sort=-committerdate
+~ branch --format=%(refname:short)
+~ branch --edit-description
+~ checkout -B side
+~ checkout -t origin/remote-only
+~ switch --guess remote-only
+~ switch -t origin/remote-only
+~ tag -l v*
+~ tag -n
+~ tag --sort=-creatordate
+~ tag --contains HEAD~1
+~ tag --points-at HEAD~1
+
+[1.9.0] Commit, files, stash
+~ commit -a -m x --author "A <a@b.c>"
+~ commit -a -m x --date 2020-01-01T00:00:00Z
+~ commit -a -m x -s
+~ commit -a --fixup HEAD
+~ commit -a --squash HEAD -m x
+~ commit -a -v -m x
+~ commit -a --allow-empty-message -m ""
+~ commit -a --reuse-message=HEAD
+~ checkout --orphan fresh
+~ checkout --ours a.txt
+~ checkout -m side
+~ checkout -p
+~ switch --orphan fresh
+~ switch -m side
+~ restore --ours a.txt
+~ restore -p
+~ reset --keep HEAD~1
+~ reset --merge HEAD~1
+~ reset -p
+~ rebase -i --autosquash side
+~ stash branch from-stash
+~ stash create
+~ stash save message
+~ stash store -m x HEAD
+~ stash push -a
+~ stash push --staged
+~ add -n .
+~ add -v .
+~ add --chmod=+x a.txt
+~ add --renormalize .
+~ mv -k a.txt z.txt
+~ mv -n a.txt z.txt
+~ mv -v a.txt z.txt
+~ clean -f -x
+~ clean -f -X
+~ clean -f -e new.txt
+~ read-tree HEAD
+~ update-index --refresh
+
+[1.10.0] Remotes
+~ fetch --all
+~ fetch --tags
+~ fetch --dry-run
+~ push --all
+~ push --atomic origin main
+~ push --follow-tags
+~ push --mirror
+~ clone -b side ../remote.git ../c1
+~ clone --bare ../remote.git ../c2
+~ clone --mirror ../remote.git ../c3
+~ clone -n ../remote.git ../c4
+~ clone -o up ../remote.git ../c5
+~ clone --recurse-submodules ../remote.git ../c7
+~ clone --shared ../remote.git ../c8
+~ clone --single-branch ../remote.git ../c9
+~ remote set-url origin ../other.git
+~ remote rename origin up
+~ remote show origin
+~ remote prune origin
+~ remote update
+~ remote set-head origin main
+~ submodule deinit --all
+~ submodule sync
+~ init --bare ../b1.git
+
+[1.11.0] Merge, rebase, patches
+~ merge --no-commit side
+~ merge --log side
+~ merge --allow-unrelated-histories side
+~ rebase -x true side
+~ rebase --root
+~ rebase --edit-todo
+~ rebase --keep-empty side
+~ rebase --no-verify side
+~ rebase --show-current-patch
+~ cherry-pick -e side
+~ cherry-pick -s side
+~ cherry-pick --allow-empty side
+~ am --abort
+~ am --skip
+~ am --3way ../x.patch
+~ apply --3way ../x.patch
+~ format-patch -1
+~ format-patch -1 --stdout
+~ cherry main side
+
+[1.12.0] Search, blame, worktrees
+~ log -L 1,1:a.txt
+~ grep -v one
+~ grep -o one
+~ grep -q one
+~ grep -L one
+~ grep -A 1 one
+~ grep -e one --and -e o
+~ grep --heading one
+~ blame -w a.txt
+~ blame -e a.txt
+~ blame -s a.txt
+~ blame -p a.txt
+~ blame --porcelain a.txt
+~ worktree lock ../wt
+~ worktree unlock ../wt
+~ worktree move ../wt ../wt2
+~ worktree repair
+~ worktree list --porcelain
+~ name-rev HEAD
+
+[refused] Refused on purpose
+! rebase --rebase-merges side
+! clean -i
+! blame -C a.txt
+! range-diff main~1..main main~1..side
+! request-pull HEAD~1 ../remote.git
+! credential fill
+! whatchanged
