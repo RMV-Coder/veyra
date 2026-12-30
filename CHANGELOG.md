@@ -3,6 +3,68 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.4.0
+
+The options of Git that daily work needs most, 35 command lines that Veyra refused until now. The suite runs each of them with
+Git and with Veyra and compares what is left behind. Two commands do something else than before, so that they do what Git does:
+
+- **Changed: `grep` reads patterns as Git does.** They are basic ones now, in which `+ ? | ( ) {` are plain characters:
+  `veyra grep 'one|two'` looks for that text, `|` included. `-E` gives these characters a meaning, `-P` takes Perl's patterns,
+  with `\d` and `(?=…)`, `-G` and `-F` are as in Git, and the last of them counts. `grep.patternType` and
+  `grep.extendedRegexp` set the default. For the patterns of Veyra 1.3, use `-P`. If nothing is found and the pattern has
+  such a character, a hint says so.
+- **Changed: `pull` stops if both sides have new commits and nothing says how to join them.** It made a merge commit, which is
+  hard to get rid of once it is pushed. Now, as in Git, it fetches, exits with 1 and names the choices: `--rebase` (`-r`),
+  `--no-rebase`, or `pull.rebase` or `pull.ff` in the settings, which it follows now, as well as `branch.<name>.rebase`. If
+  only the other side has new commits, `pull` still just moves on to them.
+
+**New options and commands**
+
+- `commit <paths>`, `commit --only` and `commit --include`: commit these files as they are, and leave what else is staged for
+  the next commit, as in Git. `add -N` (`--intent-to-add`), and `diff` shows such files.
+- `stash push <paths>` puts only these files away.
+- `merge --squash`, `--quit`, `--no-edit`, `--autostash` and `--no-autostash`, with `merge.ff` and `merge.autoStash`. The
+  message of a merge names what is merged as Git's does (`Merge branch 'a' of …`, `Merge tag 'v1'`, `… into b`, the text of an
+  annotated tag). Several branches fast-forward if one of them has everything.
+- `rebase --autostash`, `--quit` and `--fork-point`, with `rebase.autoStash` and `rebase.forkPoint`. **As in Git, a rebase onto
+  the upstream leaves out commits that the upstream had once and dropped,** after a force push, for example. Before, they
+  came back. Veyra names them, and `--no-fork-point` keeps them. `sync` does the same.
+- `pull` takes branches (`veyra pull origin main side`), a URL or a path, and `--rebase`, `--no-rebase`, `--ff`, `--no-ff`,
+  `--autostash`, `--prune` and `--no-edit`.
+- `fetch <remote> <refspec>…`: single branches, tags and commits, into any ref, from a URL or a path, too. `--prune` (`-p`) and
+  `fetch.prune` delete the refs of branches that are gone on the remote. `fetch` writes `FETCH_HEAD`, which `merge` and all
+  other commands understand, and lists what it updated. If a ref can't be updated, it says so and exits with 1.
+- `cherry-pick --quit` and `revert --quit`. `cherry-pick -n` and `revert -n` take several commits. What a series was begun with
+  (`-x`, `-n`, `-m`) counts for the rest of it, too, after `--continue`, also if Git began it.
+- `show` takes several commits, ranges, files and folders of a commit (`show HEAD~2:src/main.rs`), and paths after `--`.
+  `diff A...B` shows what B has changed since both had the same history, and `diff A^!` what one commit changed. New: `ls-tree`.
+- `-q` (`--quiet`) for `branch`, `checkout`, `clean`, `clone`, `fetch`, `init`, `merge`, `pull`, `push`, `rebase`, `reset`,
+  `stash`, `switch` and `worktree add`: only warnings and errors are printed.
+- `-c <key>=<value>` before the command sets something for this command only, and `--no-pager` is accepted.
+- `-` stands for the previous branch in `checkout`, `merge`, `rebase`, `cherry-pick`, `revert` and `worktree add`, too.
+- `ORIG_HEAD` is where the branch was before the last `merge`, `rebase`, `reset` and the like, as in Git.
+
+**Fixed**
+
+- **`merge -s ours` and `merge -s subtree` of a branch that is ahead took its files,** because they just moved on to it. They
+  make a merge commit now, as in Git.
+- **After `clone`, `refs/remotes/origin/HEAD` stood still,** because it was written as a commit and not as a reference to
+  `origin/main`. The next `fetch` corrects it in repositories that Veyra has cloned.
+- `reset` in a repository without commits said "unknown revision 'HEAD'". It works as in Git.
+- `merge @{u}` failed if the upstream is a branch of the same repository.
+- `merge --continue`, and `rebase --continue` if Git began the rebase, left the list of files that had been in conflict in the
+  message.
+- `merge --abort` after `git merge --autostash` overwrote files that were edited since, and now leaves them alone, as Git does.
+- A revert that was resolved to no change at all made an empty commit. Now it is refused without `--allow-empty`, as in Git.
+- `undo` took back the operation before `merge --quit` or `cherry-pick --quit` instead of them.
+- The conflict markers of a revert name the commit that is reverted, as in Git.
+- The `post-merge` hook runs after `pull`, too, gets `1` after `merge --squash`, and doesn't run any more if there was nothing
+  to merge.
+- A merge of several branches of which one has all commits of the current branch doesn't name the latter as a parent of its
+  own any more, as in Git.
+- A rebase keeps the commits that don't have to change instead of writing them again, and replays both sides of a merge one
+  after the other, as in Git, and not mixed by date.
+
 ## 1.3.39
 
 - **Fixed: `push` with one wrong name among several still did the rest.** `push --delete origin main nosuch` deleted `main`,

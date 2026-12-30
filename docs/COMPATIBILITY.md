@@ -10,6 +10,11 @@ and what is not supported yet.
   workflow with the `veyra` binary and then checks the result with real Git: `git fsck --strict`,
   `git status --porcelain`, `git log`, `git rerere`, `git sparse-checkout list`, signature
   verification, and Git reading Veyra's pushes, submodules and worktrees.
+* **Common command lines.** The suite has a list of 283 command lines of Git (`crates/veyra-cli/tests/options/lines.txt`): 276
+  that people and programs often use and that Veyra 1.3 refused, and seven that stay refused (see
+  [below](#what-stays-refused)). It runs each with both tools in the same repository and compares the output, for commands that
+  only read, or else the exit code, the refs, the index, the files, the config and what is in progress. The list also says
+  which ones don't work yet. 1.4 took the first 35.
 * **History limits.** The suite compares the commits selected by `veyra log --oneline -2`
   and other numeric limits with Git, including zero and counts larger than the history.
 * **Ranges and paths in the history.** The suite compares the commits that `veyra log` and `git log` show, and their
@@ -94,6 +99,11 @@ and what is not supported yet.
   `a` also if it is a file. With `add src/ ':!*.log'` (not `add src`), Git skips all untracked files in `src`, because the
   exclusion starts with `*`; Veyra adds those that aren't left out. `:(attr:…)` isn't supported, and neither is any magic in `submodule`,
   `rerere forget`, `ai resolve` and `intent suggest`: those refuse it.
+* **Committing and stashing some files.** The suite gives Git and Veyra the same `commit <paths>`, `--only`, `--include`,
+  `stash push <paths>` and `add -N`, with files that are edited, staged, new, deleted, in conflict and only going to be added,
+  during a merge or not, and with hooks that look at the index or change it, and compares the commit, the index and the files,
+  again after `undo` and `redo`. Deliberate differences: `commit <file>` where a directory took the file's place commits the
+  deletion, while Git refuses; and `stash push -u` with an ignored path refuses and changes nothing, while Git stops halfway.
 * **Which files a command touches.** The suite gives Git and Veyra the same paths, from the top and from a directory:
   `a/` for a file, empty ones, `.`, `*/`, untracked and deleted files and directories, and none at all, and compares the
   index, the files and the success of `add` (also `-u` and `-A`), `restore`, `checkout`, `reset` (also with a commit),
@@ -147,6 +157,32 @@ and what is not supported yet.
   in conflict, while Git refuses; `switch -c` and `checkout -b` go on with the merge on a new branch at the same commit, while
   Git refuses the first and forgets the merge with the second; `switch --force` works during a merge; and `reset --soft`
   without another commit does nothing, while Git refuses.
+* **Merges without a commit, and autostash.** The suite runs `merge` with `--squash`, `--quit`, `--autostash`, `--ff`, `--no-ff`,
+  `--ff-only`, `-s ours`, `-s subtree` and several branches, with `merge.ff` and `merge.autoStash`, and compares the parents, the
+  messages (for about 110 ways to name what is merged), the hooks, the files, the index and the stash list, also after the
+  commit, `--continue`, `--abort`, `reset` or `stash` that follows; and `cherry-pick` and `revert` with `-n`, `--quit` and options
+  that have to outlast a stop. Deliberate differences: a merge that is refused leaves messages and changes that wait for the next
+  commit alone, while Git deletes some of them; `merge` takes along what else is staged, unless `--squash` is involved, while Git
+  refuses; a cherry-pick of a change that is there already goes on, while Git stops; an option in `.git/sequencer/opts` that
+  Veyra doesn't know is refused with the `git` command that can go on; and `branch.<name>.mergeOptions` has no effect.
+* **Rebase and pull.** The suite rebases with Git and Veyra after a force push, with and without a reflog of the upstream, with
+  `--onto`, `-i`, merges in between, and `--fork-point`, `--no-fork-point` and `rebase.forkPoint`, and compares the commits. It
+  pulls while this side, the other or both have new commits, with all ways to say what to do, as options and as settings, and
+  compares the commits, the refs, `FETCH_HEAD` and the exit code. Deliberate differences: `rebase --autostash` is refused during a
+  merge, cherry-pick or revert, while Git puts its changes aside; if there is nothing to rebase, nothing is put aside, while with
+  Git what was staged is unstaged afterwards; `pull --rebase=merges` and `=interactive` are refused before anything is fetched;
+  a conflict in a `pull` names the branch here that follows theirs (`origin/main`), while Git writes the id of the commit;
+  and `pull` on a branch without an upstream takes the branch of the same name, while Git stops.
+* **Fetches.** The suite fetches with `<remote> <refspec>…` in many forms, from URLs and paths, with `--prune`, the settings of the
+  remote, tags that moved, forced and rejected updates, in shallow and partial clones and linked worktrees, and compares the refs,
+  `FETCH_HEAD`, the reflogs and the exit code. Deliberate differences: if some updates are rejected, Veyra makes the others;
+  a remote-tracking branch that a worktree or a rebase needs isn't pruned; names that differ from a ref here only in upper and
+  lower case are rejected where files can't tell them apart; nothing is fetched into `refs/veyra/`; and without a remote to
+  fetch from, `fetch` says so and exits with 1, while Git does nothing.
+* **Patterns.** A table of about 190 patterns says which lines Git finds with each as a basic and as an extended one, or that it
+  refuses it, and Veyra's have to agree. The suite also compares the output of `grep` with `-G`, `-E`, `-F`, `-P`, `-w` and `-i`, the
+  last of several, and the settings. Deliberate differences are listed under [Patterns](COMMANDS.md#patterns). With Windows
+  line endings, `$` finds the end of the line, while Git sees a carriage return before it.
 * **What is in progress.** The suite lets Git begin a merge (not committed yet, with resolved conflicts, with `--autostash`), a
   squash merge, a cherry-pick of one or several commits, with and without `-n`, a revert, a rebase with both backends, an
   `am` session and a bisection. Then it gives Git and Veyra the same `stash`, `switch`, `checkout`, `reset --soft`, step of a
@@ -238,11 +274,25 @@ hooks that call `git`.
 | `rerere` (`.git/rr-cache`) | ✅ | Shared with Git |
 | Notes (`refs/notes/*`) | ✅ | Used for attestations |
 | Merge strategies (`-s ours`, `-s subtree`, octopus) and options (`-X ours`, `-X theirs`, `-X subtree=<dir>`) | ✅ | An octopus merge with a conflict is refused before anything changes, as in Git |
-| Operations in progress: merge, rebase (`.git/rebase-merge`), cherry-pick/revert sequences (`.git/sequencer`), bisect | ✅ | Started by either tool, continued or aborted by the other, also with changes that Git's `--autostash` put aside |
+| Operations in progress: merge, rebase (`.git/rebase-merge`), cherry-pick/revert sequences (`.git/sequencer`), bisect | ✅ | Started by either tool, continued or aborted by the other, also with changes that `--autostash` put aside |
 | Object verification | ✅ | `veyra doctor --full` rehashes every object, checks pack checksums and connectivity (like `git fsck --full`) |
 | Transports: HTTPS, SSH, local paths, `file://` | ✅ | Fetch and clone via gitoxide; push via Veyra's receive-pack client |
 | Git protocol v2 for fetch | ✅ | Push uses v0/v1, like Git |
 | What `push` pushes: `remote.<name>.push`, `push.default`, `remote.pushDefault`, `branch.<name>.pushRemote` | ✅ | As in Git, except that what stands for several branches (`matching`, `*`, `:`, `^…`) is refused. `push.followTags`, `push.autoSetupRemote` and `remote.<name>.mirror` have no effect. With several push URLs, only the first gets the push, and `push` names the others |
+
+## What stays refused
+
+Most of what Git has and Veyra lacks comes with the next releases. Until then, Veyra refuses an option that it doesn't know. These
+are not planned:
+
+| Git | Why |
+|---|---|
+| `rebase --rebase-merges`, `pull --rebase=merges` | It needs its own steps in the list of a rebase. Veyra refuses it, because to leave the merges out isn't what was asked for. `git rebase --rebase-merges` works in the same repository |
+| `blame -C` | gitoxide finds out who wrote a line, and it can't follow lines that were copied from other files |
+| `clean -i` | `clean -n` shows what would be deleted, and `veyra undo` brings it back |
+| `credential` | It prints passwords. Programs that need it call `git credential` themselves |
+| `range-diff`, `request-pull` | Rarely used. They only read, so Git's do the job in the same repository |
+| `whatchanged` | Git has given it up, too |
 
 ## State Veyra adds
 

@@ -64,7 +64,7 @@ Command names are Git's (`veyra add`, `veyra commit -m`, `veyra switch -c`, …)
 
 ## Status
 
-**v1.3 — all six roadmap phases are complete.** Everyday local and remote workflows (commit,
+**v1.4 — all six roadmap phases are complete.** Everyday local and remote workflows (commit,
 branch, merge with strategies, rebase including `-i`, cherry-pick, revert, stash, blame,
 clone/fetch/pull/push, partial and shallow clones, hooks, Git LFS) are tested against real Git,
 together with the safety net, signing and attestations, worktrees, submodules, sparse checkout,

@@ -10,6 +10,14 @@ Legend: ✅ implemented and tested · 🟡 partial (see note) · 🗓 planned (p
 Veyra and Git share the same repository. Anything marked 🗓 can be done with `git` today, and
 Veyra records it as an `external` operation, so `veyra undo` still works afterwards.
 
+Before the command, as in Git: `-c <key>=<value>` sets something in the configuration for this command only (several times,
+if need be), `-C <dir>` runs it in another directory, and `--no-pager` is accepted (Veyra has no pager). After it, `-q` or
+`--quiet` makes most commands that change something print only warnings and errors, where Git has that option.
+
+`-` stands for the branch that was checked out before the current one, in `switch`, `checkout`, `merge`, `rebase`,
+`cherry-pick`, `revert` and `worktree add`. `ORIG_HEAD` is where the branch was before the last `merge`, `rebase`, `reset` or
+similar command, and `FETCH_HEAD` is what was fetched last.
+
 ---
 
 ## Repository setup
@@ -63,12 +71,14 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git add <paths>` / `.` | `veyra add <paths>` (alias `stage`) | ✅ | Globs (`*.rs`) work even in PowerShell. As in Git, a path with wildcard characters also names the file or directory called exactly that, such as `"src/[id]/page.tsx"` (this goes for every command that takes paths). Paths can be left out with `':!a'`, see [Paths](#paths). A symbolic link is staged as a link, wherever it leads; paths through one (`linkdir/x`) are refused. Stages deletions, like Git 2.x. Named ignored paths are reported (exit 1) while the rest is still staged, like Git. |
 | `git add -A` / `-u` | `veyra add -A [paths]` / `-u [paths]` | ✅ | Without paths, the whole repository, wherever you are. `-u` only stages files that are tracked already, also in the paths it is given |
 | `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
+| `git add -N` | `veyra add -N` / `--intent-to-add` | ✅ | Notes that a file is going to be added: `diff` and `commit -a` include it, `commit` doesn't |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
 | `git rm [--cached] [-r] [-f] [-n] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=<file> [--pathspec-file-nul]]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`; files that are already gone are just taken out of the index. `--cached` keeps the file, and refuses if what is staged is in neither the file nor HEAD. Files outside the sparse checkout, or marked skip-worktree, stay without `--sparse`. Removing a file in conflict resolves it. `-n` only shows what would be removed |
 | `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them (see [What undo can restore](#what-undo-can-restore)). If one of the paths matches nothing, it is named and nothing is changed, as in Git. `-q` and `--pathspec-from-file=<file>` (with `--pathspec-file-nul`) as in Git. Not yet: `--overlay`, `--ours` / `--theirs`, `--merge`, `-p` |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. With `--worktree`, tracked files that HEAD (or the source) doesn't have are deleted, as in Git; untracked files stay. That is one operation for `veyra undo`, which also brings back what was staged, and it refuses if a file that would go can't be saved (see [What undo can restore](#what-undo-can-restore)). Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |
 | `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`; its comment lines start with `core.commentChar` / `core.commentString`, `auto` included, and are dropped). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
+| `git commit [-o \| --only] [-i \| --include] <paths>` | `veyra commit … <paths>` | ✅ | Commits these files as they are now. What else is staged stays staged for the next commit, or with `--include` is committed, too. Refused during a merge, cherry-pick or revert (`--include` works during a merge). As in Git, hooks see only what is going to be committed |
 | `git commit --dry-run [-a] [--amend]` | `veyra commit --dry-run …` | ✅ | Commits nothing and changes nothing (not the index, even with `-a`; no hooks, no editor, no journal entry). Lists what would be committed in `git status` layout, compared with HEAD (with `--amend`, with HEAD's parent), and exits 0 if there is something to commit, 1 if not, as in Git. Renames show as a deletion plus an addition, and untracked directories are listed file by file. |
 | `git commit --trailer` | `veyra commit --trailer "K: v"` | ✅ | |
 | — | `veyra commit --assisted-by "<tool>"` | ✅ | Adds `Assisted-by:`. Provenance is declared, never guessed. |
@@ -87,19 +97,38 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git log [revs] -- <paths>` | `veyra log [revs] -- <paths>` | ✅ | The commits that change these files or directories, with Git's default history simplification. Wildcards work as in Git. `--` is optional before paths that exist. With `--stat`, only files in the paths are listed. |
 | `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's; works with ranges, paths, `-n` and `--trailer` |
 | `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
-| `git show [rev]` | `veyra show [rev] [--stat]` | ✅ | `--stat` uses the same layout as `log --stat` |
-| `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` | `veyra diff …` | ✅ | `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. `--staged` names files in conflict as unmerged, like Git. |
+| `git show [<object>…] [-- <paths>]` | `veyra show … [--stat]` | ✅ | Commits, ranges (`A..B`), tags, folders and files of a commit (`HEAD~2:src/main.rs`, printed byte for byte), several at once. With paths, only these files of a commit. `--stat` uses the same layout as `log --stat` |
+| `git ls-tree` | see [Plumbing](#plumbing) | | |
+| `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` / `a...b` / `a^!` | `veyra diff …` | ✅ | `a...b` is what `b` has changed since the two went apart, `a^!` what the commit `a` changed. `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. `--staged` names files in conflict as unmerged, like Git. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
 | `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
 | `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json`. One range, written as for `log` |
 | `git describe [--tags] [--long] [--always] [--dirty]` | `veyra describe` | ✅ | Same names as `git describe` |
-| `git grep [-i] [-w] [-F] [-n] [-l] [-c] [--cached] [--full-name] [rev] [-- paths]` | `veyra grep` | ✅ | Searches the current directory unless paths say otherwise (`-- :/` for everything), and prints paths as they are written there, as in Git. `--full-name`, and always `--json`, gives them from the top of the repository. `--name-only` is `-l`, as in Git. Rust regex syntax; exits 1 when nothing matches, like Git |
+| `git grep [-G \| -E \| -F \| -P] [-i] [-w] [-n] [-l] [-c] [--cached] [--full-name] [rev] [-- paths]` | `veyra grep` | ✅ | Searches the current directory unless paths say otherwise (`-- :/` for everything), and prints paths as they are written there, as in Git. `--full-name`, and always `--json`, gives them from the top of the repository. `--name-only` is `-l`, as in Git. Exits 1 when nothing matches, like Git. How patterns are read is [below](#patterns) |
 | `git bisect start/good/bad/skip/run/log/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. |
 | `git format-patch [-o dir] [--stdout] <range>` | `veyra format-patch` | ✅ | mbox files that `git am` applies |
 | `git apply [--cached\|--index] [--check] [-R]` | `veyra apply` | ✅ | Git and plain unified diffs. Hunks apply at their position or where their context matches exactly, never fuzzily; nothing is written unless every file applies. Binary patches are refused. Journaled. |
 | `git am <mbox>…` | `veyra am` | ✅ | Reads `git format-patch` output (author, date, subject, body); one journaled commit per patch |
 | `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes. `add`/`append` take `-m` / `--message` and `-F file` (`-F -` reads standard input), several of them becoming paragraphs in command-line order, cleaned like Git (trailing whitespace and surplus blank lines go, `#` lines stay); an empty note adds no note |
 | — | `veyra diff --semantic` / `--functions` [`--json`] | ✅ | Functions, methods, classes and types that were added, removed, modified, had their signature changed, were only reformatted, or renamed (renames need a token-identical, non-trivial body). Rust, TypeScript/TSX, JavaScript, Python, Go, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, Bash, Lua and Elixir (Tree-sitter). Other files are listed as unsupported. |
+
+### Patterns
+
+`grep` reads patterns as Git does:
+
+| Option | Setting (`grep.patternType`) | A pattern is |
+|---|---|---|
+| `-G`, or none | `basic` | A basic one: `+ ? \| ( ) {` are plain characters, and mean something with a backslash (`one\\|two`) |
+| `-E` | `extended` | An extended one, the other way round (`one\|two`) |
+| `-F` | `fixed` | Plain text |
+| `-P` | `perl` | Written as in Perl, with `\d`, `(?=…)` and the like. What Veyra 1.3 read works here |
+
+The last option counts, then the setting, then `grep.extendedRegexp=true`. Each line of a pattern is one of its own.
+
+`\w`, `\b`, `[[:alpha:]]`, `.` and `-i` know the letters of all languages on every system; with Git, that depends on the locale.
+A pattern that Git's own library would refuse on some systems, such as `a**`, works. If a pattern has so many ways to match
+that it would take forever, `grep` stops with an error. With `-w`, Git only tries the longest match at each place, and
+Veyra the others, too.
 
 ## Branches
 
@@ -122,14 +151,16 @@ error before anything happens. `archive` takes magic in the top directory of the
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git merge <rev> [--ff-only] [--no-ff] [-m] [-F file]` | `veyra merge …` | ✅ | Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
+| `git merge [<rev>] [--ff \| --no-ff \| --ff-only] [--no-edit] [-m] [-F file]` | `veyra merge …` | ✅ | `merge.ff` sets the default. The message names what is merged as Git's does. Fast-forward, clean 3-way merge, or conflicts written exactly like Git (markers + index stages + `MERGE_HEAD`). `-m` (repeatable) and `-F` become paragraphs in command-line order, cleaned like Git; `-F -` reads standard input; an empty message is refused before merging |
 | `git merge -s ours\|subtree`, `-X ours\|theirs\|subtree=<dir>`, `git merge A B C` | `veyra merge -s …` / `-X …` / `veyra merge A B C` | ✅ | `-s ours` keeps our tree; `-X ours/theirs` decides conflicting hunks; subtree merges find (or are told) the directory; an octopus merge with any conflict is refused before anything changes |
-| `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log. If Git began the merge, it leaves edits in other files alone, as Git does. What `git merge --autostash` had put aside comes back (see [Autostash](#autostash)). **Difference:** a file that the merge changed and that was edited since goes back to HEAD's version, too, where Git refuses; `undo` brings the edit back |
+| `git merge --squash <rev>…` | `veyra merge --squash` | ✅ | Changes index and files as the merge would, but doesn't commit. The next `commit` gets a message that lists the commits, and isn't a merge |
+| `git merge --quit` | `veyra merge --quit` | ✅ | Forgets the merge. Index and files stay as they are |
+| `git merge --abort` / `--continue` | `veyra merge --abort` / `--continue` | ✅ | Abort replays the operation log. If Git began the merge, or if changes were put aside for it, it leaves edits in other files alone, as Git does. What `--autostash` had put aside comes back (see [Autostash](#autostash)). **Difference:** a file that the merge changed and that was edited since goes back to HEAD's version, too, where Git refuses; `undo` brings the edit back |
 | `git reset [--soft\|--mixed\|--hard] [rev]` | `veyra reset …` | ✅ | Ends a merge, cherry-pick or revert that is in progress. During a merge, `--soft` can't go to another commit, as in Git (see [What is in progress](#what-is-in-progress)). **Difference:** `--hard` checkpoints first (see [What undo can restore](#what-undo-can-restore)) |
 | `git reset [rev] [--] <paths>` | `veyra reset [rev] [--] <paths>` / `unstage` | ✅ | Makes what is staged for the paths match HEAD, or the commit or tree. The files and the branch stay as they are |
-| `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` work from either tool. |
-| `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort`, sequences shared with Git. |
-| `git rebase <upstream> [--onto X]` | `veyra rebase` | ✅ | Defaults to the branch's upstream. `--continue` / `--skip` / `--abort`. State lives in Git's `.git/rebase-merge`, so a rebase started by either tool can be continued or aborted by the other. What `git rebase --autostash` had put aside comes back at the end (see [Autostash](#autostash)). `veyra undo` restores the pre-rebase branch. |
+| `git cherry-pick [-x] [-n] [-m N]` | `veyra cherry-pick` | ✅ | Keeps the original author. Conflicts leave `CHERRY_PICK_HEAD` like Git. Several commits use Git's `.git/sequencer`, so `--continue` / `--skip` / `--abort` / `--quit` work from either tool, and the options count for the rest, too. `--quit` forgets what is left, and changes nothing else. |
+| `git revert [-n] [-m N]` | `veyra revert` | ✅ | The safe way to reverse pushed commits. `--continue` / `--skip` / `--abort` / `--quit`, `--no-edit`, sequences shared with Git. |
+| `git rebase [<upstream>] [--onto X] [--fork-point \| --no-fork-point] [--autostash]` | `veyra rebase` | ✅ | Defaults to the branch's upstream. Then, as in Git, commits are left out that the upstream had once and dropped (after a force push, for example), by its reflog. Veyra names them. `--no-fork-point` or `rebase.forkPoint=false` keeps them. `--continue` / `--skip` / `--abort`, and `--quit`, which forgets the rebase and leaves HEAD detached where it is. State lives in Git's `.git/rebase-merge`, so a rebase started by either tool can be continued or aborted by the other. What `--autostash` had put aside comes back at the end (see [Autostash](#autostash)). `veyra undo` restores the pre-rebase branch. |
 | `git rebase -i` | `veyra rebase -i <upstream>` | ✅ | `pick`, `reword`, `edit`, `squash`, `fixup`, `drop`, `exec`, `break` (and their one-letter forms), plus reordering. Uses `GIT_SEQUENCE_EDITOR` / `sequence.editor`, then the commit editor. |
 | `git rerere` / `rerere forget` / `rerere clear` | `veyra merge resolutions [status\|list\|forget <path>\|clear\|enable [--auto-stage]\|disable]` (alias `veyra rerere …`) | ✅ | Git's own `.git/rr-cache` format and conflict ids: resolutions recorded by Veyra are replayed by Git and vice versa. Enabled by `rerere.enabled` (or an existing rr-cache). Replays apply to merges, cherry-picks, reverts, rebases and stash applications, slightly shifted conflicts included; `rerere.autoUpdate` stages them. Every replay is reported. |
 | — | structural merge (automatic in `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `stash apply/pop`) | ✅ | When Git's line merge conflicts but the two sides changed *different* top-level symbols, Veyra merges the file symbol by symbol. It refuses on syntax errors, same-symbol edits, delete-vs-modify and reorders on both sides, and re-parses the result. Every resolution is printed, and recorded as a `Veyra-Structural-Merge:` trailer. `veyra.structuralMerge` = `true` · `stage` (resolve, then stop for review) · `false`. |
@@ -137,17 +168,20 @@ error before anything happens. `archive` takes magic in the top directory of the
 
 ### Autostash
 
-With `--autostash` (or `merge.autoStash`, `rebase.autoStash`), `git merge` and `git rebase` put uncommitted changes aside while
-they work. Veyra's own `merge` and `rebase` don't do that yet: `rebase` refuses with uncommitted changes, `merge` only if they
-are in the way. But if Git stopped on a conflict and Veyra ends it, the changes come back as in Git:
+With `--autostash` (or `merge.autoStash`, `rebase.autoStash`), `merge`, `rebase` and `pull` put uncommitted changes aside while
+they work. (Without it, `rebase` refuses if there are any, and `merge` only if they are in the way.) When everything is done,
+the changes come back. They also do after a stop on a conflict, no matter if Git or Veyra began it:
 
 | What ends the merge or rebase | Where the changes go |
 |---|---|
 | `merge --abort`, `merge --continue`, `commit`, `rebase --abort`, and `rebase --continue` or `--skip` at the end | Into the files, unstaged (new files staged). If they conflict, or can't be applied, into the stash list |
-| `reset` with or without `--hard`, `stash`, `checkout <branch>`, `switch --force` (merges only: none of them ends a rebase) | Into the stash list, as `autostash` |
+| `reset` with or without `--hard`, `stash`, `checkout <branch>`, `switch --force` (merges only: none of them ends a rebase), `merge --quit`, `rebase --quit` | Into the stash list, as `autostash` |
 
 If the stash list can't be written either, Veyra names the commit that has them, and tries again with the next `commit`,
 `reset`, `switch` or `merge`.
+
+**Differences:** `rebase --autostash` is refused during a merge, cherry-pick or revert, while Git puts its changes aside and ends
+it. If there is nothing to rebase, what is staged stays staged.
 
 ### What is in progress
 
@@ -188,7 +222,7 @@ goes back to it.
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |
-| `veyra stash [push] [-m] [-u] [-k \| --keep-index]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. As in Git, `stash` ends a merge, cherry-pick or revert that is in progress (see [What is in progress](#what-is-in-progress)). A conflicted pop keeps the entry. `veyra undo` brings back entries that were dropped. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
+| `veyra stash [push] [-m] [-u] [-k \| --keep-index] [--] [<paths>]` / `list` / `show [-p]` / `apply [--index]` / `pop` / `drop` / `clear` (aliases `shelve`, `unshelve`) | ✅ | Same `refs/stash` structure and reflog as Git: `git stash` and `veyra stash` see each other's entries. As in Git, `stash` ends a merge, cherry-pick or revert that is in progress (see [What is in progress](#what-is-in-progress)). With paths, only these files are put away, and a merge goes on. A conflicted pop keeps the entry. `veyra undo` brings back entries that were dropped. **Difference:** with changes outside the sparse checkout, `apply` and `pop` refuse |
 | `veyra clean -f [-d] [-n] [paths]` | ✅ | Without paths, removes the untracked files in the current directory, and with `-d` also the untracked directories there. With paths, removes everything untracked that they select, with or without `-d`. Like `git clean`, but the files are checkpointed first, so `veyra undo` brings them back, except those that `veyra.checkpointExclude` leaves out, which are named. Ignored files are never removed (no `-x` yet). |
 
 ### What undo can restore
@@ -231,7 +265,7 @@ It names these before it deletes them. `undo` refuses if there is something at t
 has moved or is checked out elsewhere. `undo` of `worktree add` removes the worktree, unless something changed in it.
 
 `undo` can't take back what isn't in the operation log: configuration (`config`, `remote`, `submodule init`, upstream
-branches), recorded resolutions, and what `push` did to a remote. It says so when it passes over such a command.
+branches), recorded resolutions, a fetch that only wrote `FETCH_HEAD`, and what `push` did to a remote. It says so when it passes over such a command.
 
 `mv` of a directory also moves the ignored files in it, and doesn't save them. `undo` moves the tracked files back and leaves
 the ignored ones where they are.
@@ -268,11 +302,11 @@ git gc --prune=now
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
 | `git remote [-v]`, `add`, `remove` | `veyra remote …` | ✅ | |
-| `git fetch [remote]` | `veyra fetch [--depth N] [--unshallow]` | ✅ | In a partial clone, fetches keep the filter |
-| `git pull [--ff-only]` | `veyra pull` | ✅ | Fetch + fast-forward or merge |
+| `git fetch [<remote> [<refspec>…]]` | `veyra fetch [-p \| --prune] [--depth N] [--unshallow]` | ✅ | The remote can be a URL or a path, and a refspec a branch, `tag <name>`, `<from>:<to>`, `+…` or `^…`. Lists what it updated, and writes `FETCH_HEAD`. `--prune` (or `fetch.prune`, `remote.<name>.prune`) deletes the refs of branches that are gone there. If a ref can't be updated, the others are, and `fetch` exits with 1. Refuses to touch the branch that is checked out. In a partial clone, fetches keep the filter |
+| `git pull [<remote> [<refspec>…]]` | `veyra pull [-r \| --rebase \| --no-rebase] [--ff \| --no-ff \| --ff-only] [--autostash] [--prune]` | ✅ | Fetches, and then moves on to what is there, merges or rebases. If both sides have new commits, it needs to know which: from the options, `branch.<name>.rebase`, `pull.rebase` or `pull.ff`. Otherwise it stops after the fetch, as in Git. `--rebase=merges` and `--rebase=interactive` are refused |
 | `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u` (for every branch that is pushed), `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease[=<ref>[:<commit>]]`, `--no-force-with-lease`, `--dry-run` / `-n` (sends nothing, sets no upstream, leaves no journal entry), `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). Without a refspec, `remote.<name>.push` says what is pushed (`*`, `:` and `^…` in it are refused), or else `push.default` says where the current branch goes, as in Git (`matching` is refused). By default (`simple`), that is the branch of the same name. If the upstream has another name, `push` refuses and names the commands to choose from. A branch without an upstream is pushed, too, while Git refuses. If one of the names is wrong, nothing is pushed at all, as in Git: a source or a name to delete that doesn't exist, the same destination twice, or an invalid refspec. A short name such as `x` stands for the branch or tag that the remote has under it, as in Git; if it has both, `push` refuses, and `refs/heads/x` or `refs/tags/x` says which one is meant. A tag that the remote has only moves with `--force`. `--force-with-lease` also protects a branch that is deleted, and still counts together with `--force` (in Git it doesn't). With `=<ref>` it is only for that branch or tag, and `=<ref>:<commit>` says what the remote must have there (`=<ref>:` that it must not be there yet). |
 | `git ls-remote [-b \| --branches \| --heads] [-t \| --tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
-| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved. Refuses with uncommitted changes. Pushes only with `--push`, to where `veyra push` does. If that refuses, `sync --push` refuses before it fetches. |
+| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved (without what the upstream dropped, like `rebase`). Refuses with uncommitted changes. Pushes only with `--push`, to where `veyra push` does. If that refuses, `sync --push` refuses before it fetches. |
 
 ## Tags and releases
 
@@ -321,6 +355,7 @@ Plumbing commands keep their Git names at the top level (hidden from the main he
 | `git cat-file -t/-s/-p` | `veyra cat-file` | ✅ |
 | `git hash-object [-w]` | `veyra hash-object` | ✅ (applies the clean filter inside a worktree, like Git) |
 | `git ls-files [-s]` | `veyra ls-files` | ✅ |
+| `git ls-tree [-r] [-t] [-d] [-l] [-z] [--name-only] [--full-name] [--full-tree] <tree> [paths]` | `veyra ls-tree` | ✅ |
 | `git show-ref` | `veyra show-ref` | ✅ |
 | `git write-tree` | `veyra write-tree` | ✅ |
 | `git commit-tree <tree> [-p P]… -m M` | `veyra commit-tree` | ✅ (signs when `commit.gpgSign` is set) |
@@ -364,7 +399,7 @@ Committed, shared policy:
 
 | Variable | Effect |
 |---|---|
-| `VEYRA_AGENT=1` | Agent mode: destructive commands (`reset --hard`, `branch -D`, `switch --force`, `discard`/`restore`, `checkout` of files, `clean`, `stash clear`, `worktree remove --force`, `undo --force`, `op restore`, `checkpoint restore`, and a `push` that deletes something on the remote, or uses `--force` or `+`) require `--yes` |
+| `VEYRA_AGENT=1` | Agent mode: destructive commands (`reset --hard`, `branch -D`, `switch --force`, `discard`/`restore`, `checkout` of files, `clean`, `stash clear`, `worktree remove --force`, `undo --force`, `op restore`, `checkpoint restore`, a `push` that deletes something on the remote, or uses `--force` or `+`, and a `fetch` that deletes or overwrites refs outside `refs/remotes/`) require `--yes` |
 | `NO_COLOR` | Disables colour |
 | `GIT_EDITOR`, `VISUAL`, `EDITOR` | Commit message editor (after `core.editor`), run like Git: `sh -c '<editor> "$@"'` |
 | `GIT_SEQUENCE_EDITOR` | Todo-list editor for `rebase -i` (before `sequence.editor`) |
