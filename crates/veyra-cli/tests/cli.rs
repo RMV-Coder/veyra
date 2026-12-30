@@ -20,7 +20,10 @@ impl Env {
         let home = tmp.path().join("home");
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Test User\n\temail = test@example.com\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n").unwrap();
+        // Git's maintenance goes on in the background after a commit or a push, with files that come and go while a test copies or
+        // compares the repository.
+        let config = "[user]\n\tname = Test User\n\temail = test@example.com\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[receive]\n\tautogc = false\n";
+        std::fs::write(home.join(".gitconfig"), config).unwrap();
         let env = Env { _tmp: tmp, home, repo };
         env.veyra(&["init", env.repo.to_str().unwrap()]).assert().success();
         env

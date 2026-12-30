@@ -4,7 +4,7 @@ use super::*;
 
 /// Files that are easy to spoil when they are printed, folders, tags, and branches that changed `a` or `b`.
 fn objects_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     let files: [(&str, &[u8]); 6] = [
         ("crlf", b"a\r\nb\r\n"),
         ("bin", b"\0\x01\xff\xfe"),

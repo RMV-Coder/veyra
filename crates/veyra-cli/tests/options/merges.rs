@@ -7,7 +7,7 @@ use super::*;
 /// its own, `conf` and `main` changed `a`, each in another way, and `ahead` is a commit further than `main`.
 /// `../o.git` is the remote `origin`, whose default branch is `side`.
 fn merge_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc side", "b=1", "commit -qam one", "b=2", "commit -qam two", "tag light"]);
     env.git(&["tag", "-a", "v1", "-m", "The first\n\nwith more\n"]);

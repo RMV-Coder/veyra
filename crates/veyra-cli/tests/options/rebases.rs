@@ -4,7 +4,7 @@ use super::*;
 
 /// `main` (checked out) has three commits more than `base`, `side` has two in `b`, and `conf` changed `a`, too.
 fn rebase_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc side", "b=1", "commit -qam one", "b=2", "commit -qam two"]);
     env.steps(&["switch -qc conf base", "a=conf", "commit -qam conf"]);
@@ -24,7 +24,7 @@ fn rebase_env() -> Env {
 /// `topic` (checked out) began at `up`, its upstream, which has dropped `old` since, and got `new`. `mine` is its only commit
 /// of its own.
 fn forced_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc up", "a=old", "commit -qam old", "switch -qc topic", "b=mine", "commit -qam mine"]);
     env.steps(&["switch -q up", "reset -q --hard HEAD~1", "k=new", "commit -qam new", "switch -q topic"]);
@@ -34,7 +34,7 @@ fn forced_env() -> Env {
 
 /// The same with a remote: `../o.git` was force-pushed, but that isn't fetched yet.
 fn forced_remote_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["init -q --bare ../o.git"]);
     env.steps(&["remote add origin ../o.git", "a=base", "b=base", "k=base", "add .", "commit -qm base"]);
     env.steps(&["a=old", "commit -qam old", "push -q -u origin main", "b=mine", "commit -qam mine"]);
@@ -150,7 +150,7 @@ fn rebase_leaves_out_what_the_upstream_dropped() {
 fn rebase_goes_by_the_history_and_not_by_the_time() {
     require_git!();
     for times in [[0, 0, 0, 0, 0, 0], [5, 4, 6, 7, 8, 9], [9, 1, 2, 3, 4, 5]] {
-        let env = new_env();
+        let env = Env::new();
         let mut times = times.into_iter();
         let mut commit = |steps: &[&str], file: &str, message: &str| {
             env.steps(steps);
@@ -328,7 +328,7 @@ fn rebase_quit_leaves_head() {
 /// `main` (checked out) and `../o.git` both have a commit that the other one doesn't have. `behind` only lacks that one, `same`
 /// lacks nothing, `ahead` has more, `clash` conflicts, and `free` has no upstream. Nothing is fetched yet.
 fn pull_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["init -q --bare ../o.git"]);
     env.steps(&["remote add origin ../o.git", "a=base", "b=base", "k=base", "add .", "commit -qm base", "branch base"]);
     env.steps(&["switch -qc side", "b=side", "commit -qam side", "switch -qc third base", "c=c", "add c"]);

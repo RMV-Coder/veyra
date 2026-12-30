@@ -435,7 +435,9 @@ mod tests {
     /// The table says which lines Git finds with a basic pattern and with an extended one, or `!` where it refuses the pattern.
     #[test]
     fn patterns_find_what_git_finds() {
-        let (lines, table) = include_str!("testdata/patterns.txt").split_once("===\n").unwrap();
+        // (On Windows, Git may check the file out with other line ends.)
+        let data = include_str!("testdata/patterns.txt").replace("\r\n", "\n");
+        let (lines, table) = data.split_once("===\n").unwrap();
         let lines: Vec<&str> = lines.lines().collect();
         // Whether something can be repeated twice depends on the system with Git.
         let is_twice = |pattern: &str| ["a**", r"a\{1\}\{2\}", r"a\+*", r"a\{1\}*"].contains(&pattern);

@@ -50,19 +50,9 @@ fn arguments(line: &str) -> Vec<String> {
     args
 }
 
-/// A new repository that gets copied, with everything next to it. Git's maintenance goes on in the background after a commit or
-/// a push, with files that come and go, so there is none.
-fn new_env() -> Env {
-    let env = Env::new();
-    for setting in ["gc.auto 0", "maintenance.auto false", "receive.autogc false"] {
-        env.steps(&[&format!("config --global {setting}")]);
-    }
-    env
-}
-
 /// The repository in which the lines run, with `../remote.git`, `../x.patch`, a changed, a new and an ignored file.
 fn lines_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.write("a.txt", "one\ntwo\nthree\n");
     env.write(".gitignore", "ignored.txt\nout/\n");
     env.steps(&["b.txt=b", "dir/c.txt=c", "add .", "commit -qm one"]);

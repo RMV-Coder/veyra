@@ -5,7 +5,7 @@ use super::*;
 /// `main` changed `a` after `base`, `side` changed `b` (merges cleanly), `conf` changed `a` in another way. `ahead` is one
 /// commit further than `main`. In `../o.git`, `main` is one commit (`k`) further than was fetched, and `gone` doesn't exist.
 fn daily_env() -> Env {
-    let env = new_env();
+    let env = Env::new();
     env.steps(&["a=base", "b=base", "k=base", "d/x=base", "d/y=base", ".gitignore=ignored"]);
     env.steps(&["add .", "commit -qm base", "switch -qc side", "b=side", "commit -qam side"]);
     env.steps(&["switch -qc conf main", "a=conf", "commit -qam conf"]);
