@@ -16,7 +16,8 @@ Git and with Veyra and compares what is left behind. Two commands do something e
 - **Changed: `pull` stops if both sides have new commits and nothing says how to join them.** It made a merge commit, which is
   hard to get rid of once it is pushed. Now, as in Git, it fetches, exits with 1 and names the choices: `--rebase` (`-r`),
   `--no-rebase`, or `pull.rebase` or `pull.ff` in the settings, which it follows now, as well as `branch.<name>.rebase`. If
-  only the other side has new commits, `pull` still just moves on to them.
+  only the other side has new commits, `pull` still just moves on to them. `pull.rebase=merges` and `pull.rebase=interactive`
+  are ways to rebase that Veyra doesn't have yet: if both sides have new commits, `pull` says so and stops.
 
 **New options and commands**
 
@@ -28,7 +29,7 @@ Git and with Veyra and compares what is left behind. Two commands do something e
   annotated tag). Several branches fast-forward if one of them has everything.
 - `rebase --autostash`, `--quit` and `--fork-point`, with `rebase.autoStash` and `rebase.forkPoint`. **As in Git, a rebase onto
   the upstream leaves out commits that the upstream had once and dropped,** after a force push, for example. Before, they
-  came back. Veyra names them, and `--no-fork-point` keeps them. `sync` does the same.
+  came back. Veyra names them, and `--no-fork-point` keeps them. `sync` does the same, unless `rebase.forkPoint` is `false`.
 - `pull` takes branches (`veyra pull origin main side`), a URL or a path, and `--rebase`, `--no-rebase`, `--ff`, `--no-ff`,
   `--autostash`, `--prune` and `--no-edit`.
 - `fetch <remote> <refspec>…`: single branches, tags and commits, into any ref, from a URL or a path, too. `--prune` (`-p`) and
@@ -40,7 +41,8 @@ Git and with Veyra and compares what is left behind. Two commands do something e
   `diff A...B` shows what B has changed since both had the same history, and `diff A^!` what one commit changed. New: `ls-tree`.
 - `-q` (`--quiet`) for `branch`, `checkout`, `clean`, `clone`, `fetch`, `init`, `merge`, `pull`, `push`, `rebase`, `reset`,
   `stash`, `switch` and `worktree add`: only warnings and errors are printed.
-- `-c <key>=<value>` before the command sets something for this command only, and `--no-pager` is accepted.
+- `-c <key>=<value>` before the command sets something for this command only. It can be a secret, so Veyra's journal
+  (`veyra op log`) has only the name. `--no-pager` is accepted.
 - `-` stands for the previous branch in `checkout`, `merge`, `rebase`, `cherry-pick`, `revert` and `worktree add`, too.
 - `ORIG_HEAD` is where the branch was before the last `merge`, `rebase`, `reset` and the like, as in Git.
 
@@ -50,6 +52,8 @@ Git and with Veyra and compares what is left behind. Two commands do something e
   make a merge commit now, as in Git.
 - **After `clone`, `refs/remotes/origin/HEAD` stood still,** because it was written as a commit and not as a reference to
   `origin/main`. The next `fetch` corrects it in repositories that Veyra has cloned.
+- **The login in a URL on the command line went into Veyra's journal** (`.git/veyra`, only on this computer), with `remote add`
+  and `submodule add`, for example. The journal has such URLs without it now. What is already there stays there.
 - `reset` in a repository without commits said "unknown revision 'HEAD'". It works as in Git.
 - `merge @{u}` failed if the upstream is a branch of the same repository.
 - `merge --continue`, and `rebase --continue` if Git began the rebase, left the list of files that had been in conflict in the

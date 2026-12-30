@@ -144,6 +144,8 @@ fn show_takes_several_objects_and_paths() {
         "show light..twice -- b",
         "show side HEAD:a -- b",
         "show HEAD -- side",
+        "show :!a",
+        "show side :!b",
         "show HEAD -- nothing",
         "show HEAD d",
         "show HEAD *",

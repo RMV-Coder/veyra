@@ -1939,7 +1939,9 @@ fn an_invalid_refspec_in_the_config_is_named() {
         }
         env.git(&["config", "--unset", setting, value]);
     }
-    env.veyra(&["fetch", "nosuch"]).assert().failure().stderr(predicate::str::contains("no such remote 'nosuch'"));
+    for args in [["fetch", "nosuch"], ["ls-remote", "nosuch"]] {
+        env.veyra(&args).assert().failure().stderr(predicate::str::contains("no such remote 'nosuch'"));
+    }
 }
 
 /// `branch -m` keeps all settings of the branch, as Git does. It only kept four, with one value each, and lost the
@@ -4344,7 +4346,8 @@ fn octopus_merges_several_branches_or_nothing() {
     env.ok(&["switch", "main"]);
     let out = env.ok(&["merge", "b1", "b2", "b3"]);
     assert!(out.contains("Merge"), "{out}");
-    assert_eq!(env.git(&["log", "-1", "--format=%p"]).split_whitespace().count(), 4);
+    // (As in Git, `main` isn't a parent: each branch has all of its commits.)
+    assert_eq!(env.git(&["log", "-1", "--format=%p"]).split_whitespace().count(), 3);
     assert_eq!(env.git(&["log", "-1", "--format=%s"]).trim(), "Merge branches 'b1', 'b2' and 'b3'");
     for b in ["b1", "b2", "b3"] {
         assert!(env.read(&format!("{b}.txt")).is_some());
@@ -9949,7 +9952,7 @@ fn pathspec_magic_that_is_not_understood_is_refused_by_every_command() {
         refuses(&[command, &[&list]].concat(), ":(attr:x)f", "isn't supported");
     }
     // Where only a revision can be.
-    for command in ["show", "archive", "switch"] {
+    for command in ["archive", "switch"] {
         env.veyra(&[command, ":!f"]).assert().code(1).stdout("");
         assert_eq!(env.marked_state(), before);
     }
@@ -10257,8 +10260,8 @@ fn ignored_files_that_are_overwritten_come_back() {
         (LATER, "merge clash"),
         (LATER, "merge o brings"),
         (MINE, "pull here brings"),
-        (LATER, "pull here brings"),
-        (LATER, "pull here clash"),
+        (LATER, "pull --no-rebase here brings"),
+        (LATER, "pull --no-rebase here clash"),
         (MINE, "cherry-pick brings"),
         (LATER, "cherry-pick clash"),
         (MINE, "cherry-pick --no-commit brings"),

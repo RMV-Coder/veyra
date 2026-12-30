@@ -84,7 +84,8 @@ pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
     maybe_auto_checkpoint(ctx, &repo);
     let mut given: Option<Revisions> = None;
     let paths = names_then_paths(ctx, &args.revisions, &args.paths, |name| {
-        given.get_or_insert_default().extend(repo.revisions(name)?);
+        let found = repo.revisions(name)?;
+        given.get_or_insert_default().extend(found);
         Ok(())
     })?;
     let mut revisions = Revisions::default();

@@ -544,11 +544,17 @@ impl Repo {
         Ok(summary)
     }
 
+    /// What `remote.<name>.fetch` says.
+    fn configured_specs(&self, name: &str) -> Result<Vec<Spec>> {
+        let key = format!("remote.{name}.fetch");
+        let parse = |text: &String| Spec::parse(text).with_context(|| format!("{key} is '{text}'"));
+        self.config_strings(&key).iter().map(parse).collect()
+    }
+
     /// The full name of the ref here that follows the ref `name` of `remote`, by the settings of the remote. `None` if none
     /// does.
     pub fn follower_of(&self, remote: &str, name: &str) -> Result<Option<String>> {
-        let specs = self.config_strings(&format!("remote.{remote}.fetch"));
-        let specs = specs.iter().map(|text| Spec::parse(text)).collect::<Result<Vec<_>>>()?;
+        let specs = self.configured_specs(remote)?;
         if is_left_out(name, &specs) {
             return Ok(None);
         }
@@ -584,9 +590,7 @@ impl Repo {
         let flag = |own: &str, general: &str| {
             key(own).and_then(|key| self.config_bool(&key)).or_else(|| self.config_bool(general)).unwrap_or(false)
         };
-        let configured = key("fetch").map(|key| self.config_strings(&key)).unwrap_or_default();
-        let configured = configured.iter().map(|text| Spec::parse(text)).collect::<Result<Vec<_>>>();
-        let configured = configured.with_context(|| format!("the settings of remote '{from}' are wrong"))?;
+        let configured = name.map_or(Ok(Vec::new()), |name| self.configured_specs(name))?;
         let upstreams = match self.head_state()?.branch_short() {
             Some(branch) if self.config_get(&format!("branch.{branch}.remote")).as_deref() == Some(from) => {
                 self.config_strings(&format!("branch.{branch}.merge"))

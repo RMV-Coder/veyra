@@ -170,7 +170,7 @@ and what is not supported yet.
   pulls while this side, the other or both have new commits, with all ways to say what to do, as options and as settings, and
   compares the commits, the refs, `FETCH_HEAD` and the exit code. Deliberate differences: `rebase --autostash` is refused during a
   merge, cherry-pick or revert, while Git puts its changes aside; if there is nothing to rebase, nothing is put aside, while with
-  Git what was staged is unstaged afterwards; `pull --rebase=merges` and `=interactive` are refused before anything is fetched;
+  Git what was staged is unstaged afterwards; `pull --rebase=merges` and `=interactive` are refused after the fetch if both sides have new commits;
   a conflict in a `pull` names the branch here that follows theirs (`origin/main`), while Git writes the id of the commit;
   and `pull` on a branch without an upstream takes the branch of the same name, while Git stops.
 * **Fetches.** The suite fetches with `<remote> <refspec>…` in many forms, from URLs and paths, with `--prune`, the settings of the

@@ -23,15 +23,22 @@ pub enum Depth {
 }
 
 /// `url` as it is shown: without a password, and for HTTP without the user, which can be an access token. What is shown can end
-/// up in the log of a CI run.
+/// up in the log of a CI run. Something else can stand before it, as in `--option=<url>`.
 pub fn without_login(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
     let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let Some((login, host)) = host.rsplit_once('@') else { return url.to_owned() };
+    let path = without_login(path);
+    let Some((login, host)) = host.rsplit_once('@') else { return format!("{scheme}://{host}{path}") };
+    let is_http = ["http", "https"].iter().any(|http| scheme.to_ascii_lowercase().ends_with(http));
     match login.split(':').next() {
-        Some(user) if !scheme.to_ascii_lowercase().starts_with("http") => format!("{scheme}://{user}@{host}{path}"),
+        Some(user) if !is_http => format!("{scheme}://{user}@{host}{path}"),
         _ => format!("{scheme}://{host}{path}"),
     }
+}
+
+/// `text` with every URL in it as [`without_login`] shows it.
+pub fn without_logins(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace).map(without_login).collect()
 }
 
 impl Depth {
@@ -218,8 +225,14 @@ mod tests {
             ("git@host:a/b.git", "git@host:a/b.git"),
             ("file:///C:/a@b", "file:///C:/a@b"),
             ("../a@b", "../a@b"),
+            ("--url=https://token@host/a", "--url=https://host/a"),
+            ("url.https://token@host/.insteadOf", "url.https://host/.insteadOf"),
+            ("https://a:b@host/https://c:d@host/e", "https://host/https://host/e"),
         ] {
             assert_eq!(without_login(url), shown, "{url}");
+            assert_eq!(without_logins(url), shown, "{url}");
         }
+        let text = "see  https://me:secret@host/a,\nssh://git:secret@host and me@example.com ";
+        assert_eq!(without_logins(text), "see  https://host/a,\nssh://git@host and me@example.com ");
     }
 }

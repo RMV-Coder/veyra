@@ -187,7 +187,8 @@ impl Env {
             let git = |args: &[&str]| {
                 let mut cmd = Command::new("git");
                 self.apply(&mut cmd);
-                let out = cmd.current_dir(dir).args(args).output().unwrap();
+                // (Several cases can look at the same repository at once.)
+                let out = cmd.current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().unwrap();
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
             git(&["ls-files", "-s", "-v"]).lines().for_each(|line| out.push_str(&format!("index {line}\n")));
@@ -248,6 +249,9 @@ fn without_examples(env: Env) -> Env {
 /// What is wrong with `line` after the steps `before`: it succeeds where Git fails or the other way round, it leaves something
 /// else behind, or `undo` and `redo` don't lead back and forth.
 fn wrong(template: &Env, before: &[&str], line: &str) -> Vec<String> {
+    if before.is_empty() {
+        return wrong_from(template, "[], ", line);
+    }
     let start = template.copy_all();
     start.go(before);
     wrong_from(&start, &format!("{before:?}, "), line)
@@ -257,11 +261,6 @@ fn wrong(template: &Env, before: &[&str], line: &str) -> Vec<String> {
 fn can_be_undone(line: &str) -> bool {
     let args = arguments(line);
     !args.iter().any(|arg| matches!(arg.as_str(), "push" | "clone" | "init")) || line.starts_with("stash")
-}
-
-/// `state` without the note of what was fetched.
-fn without_fetched(state: &str) -> String {
-    state.split_inclusive('\n').filter(|line| !line.starts_with("FETCH_HEAD")).collect()
 }
 
 /// `state` without the notes of where HEAD was and what was fetched. If that is all that a command changes, there is nothing to
@@ -305,6 +304,8 @@ fn differs_from_git(start: &Env, before: &str, line: &str) -> (Env, Vec<String>)
 fn wrong_after_undo(start: &Env, env: &Env, before: &str, line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let (was, after) = (start.left_behind(), env.left_behind());
+    // A `pull` that only noted something, such as what it fetched from a path or where HEAD was, leaves nothing to undo.
+    let compared = |state: &str| if line.contains("pull") { without_notes(state) } else { state.to_owned() };
     if without_notes(&was) == without_notes(&after) || !can_be_undone(line) {
         return found;
     }
@@ -319,14 +320,13 @@ fn wrong_after_undo(start: &Env, env: &Env, before: &str, line: &str) -> Vec<Str
                 found.push(format!("{before}{line}, then {command}: {}", said(&out)));
                 return found;
             }
-            // (A fetch that only wrote `FETCH_HEAD` leaves nothing to undo.)
-            now = without_fetched(&env.left_behind());
-            if now == without_fetched(state) {
+            now = compared(&env.left_behind());
+            if now == compared(state) {
                 times = time;
                 break;
             }
         }
-        found.extend(different(format!("{before}{line}, then {what}"), &now, &without_fetched(state)));
+        found.extend(different(format!("{before}{line}, then {what}"), &now, &compared(state)));
     }
     found
 }

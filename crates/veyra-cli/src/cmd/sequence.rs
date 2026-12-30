@@ -251,7 +251,7 @@ pub fn rebase(ctx: &Ctx, args: RebaseArgs) -> Result<()> {
     if args.interactive {
         // Like git, the pre-rebase hook can veto the rebase before anything changes.
         repo.run_hook("pre-rebase", &[&upstream], None)?;
-        let plan = edit_todo(&repo, upstream_id, &options)?;
+        let plan = edit_todo(&repo, &upstream, upstream_id, &options)?;
         if plan.is_empty() {
             say!("Nothing to do: the todo list is empty.");
             return Ok(());
@@ -259,6 +259,13 @@ pub fn rebase(ctx: &Ctx, args: RebaseArgs) -> Result<()> {
         options.plan = Some(plan);
     }
     start_rebase(ctx, &repo, &upstream, upstream_id, options)
+}
+
+/// What the fork point leaves out of a rebase onto `upstream`, because that had it once and has dropped it.
+fn left_out(repo: &Repo, upstream: ObjectId, options: &RebaseOptions) -> Result<Vec<ObjectId>> {
+    let Some(point) = options.fork_point else { return Ok(Vec::new()) };
+    let replayed = repo.commits_to_replay(&[upstream, point])?;
+    Ok(repo.commits_to_replay(&[upstream])?.into_iter().filter(|id| !replayed.contains(id)).collect())
 }
 
 /// Rebase the current branch onto the commit `upstream`, which is called `name`, and say how it went.
@@ -272,24 +279,20 @@ pub(super) fn start_rebase(
     if options.plan.is_none() {
         repo.run_hook("pre-rebase", &[name], None)?;
     }
-    // What the fork point leaves out would otherwise go unnoticed.
-    let left_out: Vec<ObjectId> = match options.fork_point.filter(|_| options.plan.is_none()) {
-        Some(point) => {
-            let replayed = repo.commits_to_replay(&[upstream, point])?;
-            repo.commits_to_replay(&[upstream])?.into_iter().filter(|id| !replayed.contains(id)).collect()
-        }
-        None => Vec::new(),
-    };
+    // What is left out would otherwise go unnoticed, so this is said with `-q`, too. (A todo list can have taken it in.)
+    let is_taken = |id: &ObjectId| options.plan.iter().flatten().any(|step| step.commit == *id);
+    let left_out: Vec<_> = left_out(repo, upstream, &options)?.into_iter().filter(|id| !is_taken(id)).collect();
     let outcome = journal(ctx, repo, "rebase", true, || {
         let mut editor = super::repo::rebase_message_editor(repo);
         let o = repo.rebase(upstream, &options, &mut editor)?;
         Ok((o.clone(), describe(&o)))
     })?;
     if !left_out.is_empty() && !matches!(outcome, RebaseOutcome::UpToDate) {
-        say!("Left out, because {} had this once and dropped it:", veyra_core::refs::shorten(name));
+        let mut text = format!("left out, because {} had this once and dropped it:", veyra_core::refs::shorten(name));
         for id in &left_out {
-            say!("  {} {}", veyra_core::short(id), repo.commit_info(*id)?.summary());
+            text.push_str(&format!("\n  {} {}", veyra_core::short(id), repo.commit_info(*id)?.summary()));
         }
+        ui::warn(&text);
         if !ui::is_quiet() {
             ui::hint("to keep it, `veyra undo` this, and then `veyra rebase --no-fork-point`");
         }
@@ -384,22 +387,34 @@ const TODO_HELP: &str = "
 ";
 
 /// Write the todo list, let the user edit it in the sequence editor, and parse it.
-fn edit_todo(repo: &Repo, upstream: ObjectId, options: &RebaseOptions) -> Result<Vec<veyra_core::pick::RebaseStep>> {
+fn edit_todo(
+    repo: &Repo,
+    name: &str,
+    upstream: ObjectId,
+    options: &RebaseOptions,
+) -> Result<Vec<veyra_core::pick::RebaseStep>> {
     let upstreams: Vec<ObjectId> = [upstream].into_iter().chain(options.fork_point).collect();
     let commits = repo.commits_to_replay(&upstreams)?;
-    let mut text = String::new();
-    for c in &commits {
-        text.push_str(&format!("pick {} {}\n", veyra_core::short(c), repo.commit_info(*c)?.summary()));
+    let pick =
+        |c: &ObjectId| anyhow::Ok(format!("pick {} {}\n", veyra_core::short(c), repo.commit_info(*c)?.summary()));
+    let text = commits.iter().map(pick).collect::<Result<String>>()?;
+    let mut help = String::new();
+    let left_out = left_out(repo, upstream, options)?;
+    if !left_out.is_empty() {
+        let name = veyra_core::refs::shorten(name);
+        help.push_str(&format!(
+            "\n# Left out, because {name} had this once and dropped it. To keep it, remove the '#':\n"
+        ));
+        for c in &left_out {
+            help.push_str(&format!("# {}", pick(c)?));
+        }
     }
     let path = repo.veyra_dir().join("rebase-todo");
     std::fs::create_dir_all(repo.veyra_dir())?;
     // Like git, comments in the todo list start with the comment string (`#` for `auto`).
     let comment = repo.comment_string()?;
-    let help = format!(
-        "\n# Rebase {} commits onto {}{TODO_HELP}",
-        commits.len(),
-        veyra_core::short(&options.onto.unwrap_or(upstream))
-    );
+    let onto = veyra_core::short(&options.onto.unwrap_or(upstream));
+    help.push_str(&format!("\n# Rebase {} commits onto {onto}{TODO_HELP}", commits.len()));
     let help: String = help
         .split_inclusive('\n')
         .map(|line| match line.strip_prefix('#') {

@@ -151,22 +151,35 @@ impl Repo {
         match self.find_remote(name) {
             Ok(remote) => Ok(remote),
             Err(err) if self.git.remote_names().iter().any(|known| known == name) => Err(err),
-            Err(_) => self.git.remote_at(name).map_err(|err| {
-                anyhow!("'{}' is neither a remote nor a URL: {err}", crate::remote::without_login(name))
-            }),
+            Err(_) => {
+                let remote = self.git.remote_at(name).map_err(|err| {
+                    anyhow!("'{}' is neither a remote nor a URL: {err}", crate::remote::without_login(name))
+                })?;
+                // (A plain word is most likely a remote's name with a typo, unless it is a folder.)
+                let is_word = !name.contains(['/', '\\', ':']);
+                if is_word && self.path_of(&remote)?.is_some_and(|path| !path.exists()) {
+                    bail!("no such remote '{name}'\n  hint: veyra remote add {name} <url>");
+                }
+                Ok(remote)
+            }
         }
+    }
+
+    /// Where the repository of `remote` is, if its URL is a path. That counts from the top of the worktree.
+    fn path_of(&self, remote: &gix::Remote<'_>) -> Result<Option<PathBuf>> {
+        let Some(url) = remote.url(Direction::Fetch).filter(|url| url.scheme == gix::url::Scheme::File) else {
+            return Ok(None);
+        };
+        let top = std::path::absolute(self.git.workdir().unwrap_or(self.git.git_dir()))?;
+        Ok(Some(repository_at(top.join(gix::path::from_bstr(url.path.as_bstr())?))))
     }
 
     /// `remote`, but if its URL is a path, that is an absolute one: paths count from the top of the worktree, whatever the
     /// current directory is. Like Git, it takes `x.git` for `x` if there is no repository `x`.
     pub(crate) fn with_absolute_path<'repo>(&'repo self, remote: gix::Remote<'repo>) -> Result<gix::Remote<'repo>> {
-        let Some(url) = remote.url(Direction::Fetch).filter(|url| url.scheme == gix::url::Scheme::File) else {
-            return Ok(remote);
-        };
-        let path = gix::path::from_bstr(url.path.as_bstr())?.into_owned();
-        let top = std::path::absolute(self.git.workdir().unwrap_or(self.git.git_dir()))?;
-        let place = repository_at(top.join(&path));
-        if place == path {
+        let Some(place) = self.path_of(&remote)? else { return Ok(remote) };
+        let is_absolute = |url: &gix::Url| gix::path::from_bstr(url.path.as_bstr()).is_ok_and(|path| path == place);
+        if remote.url(Direction::Fetch).is_some_and(is_absolute) {
             return Ok(remote);
         }
         let url = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(place)?).into_owned();

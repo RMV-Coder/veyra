@@ -134,14 +134,17 @@ fn apply_settings(settings: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The command line, as it goes into the operation log. That stays on the disk, and the values of `settings`, which come
-/// from `-c`, can be secrets, so they aren't in it.
+/// The command line, as it goes into the operation log. That stays on the disk, so secrets aren't in it: the values of
+/// `settings`, which come from `-c`, and the logins in URLs.
 fn journal_line(args: impl Iterator<Item = String>, settings: &[String]) -> String {
     let values = || settings.iter().filter_map(|s| s.split_once('=').map(|(_, value)| (s, value)));
-    let shown = |arg: String| match values().find(|(setting, _)| arg.ends_with(*setting)) {
-        Some((_, value)) => format!("{}…", &arg[..arg.len() - value.len()]),
-        None if arg.contains(' ') => format!("{arg:?}"),
-        None => arg,
+    let shown = |arg: String| {
+        let arg = match values().find(|(setting, _)| arg.ends_with(*setting)) {
+            Some((_, value)) => format!("{}…", &arg[..arg.len() - value.len()]),
+            None => arg,
+        };
+        let arg = veyra_core::remote::without_logins(&arg);
+        if arg.contains(' ') { format!("{arg:?}") } else { arg }
     };
     std::iter::once("veyra".to_owned()).chain(args.map(shown)).collect::<Vec<_>>().join(" ")
 }
@@ -149,7 +152,7 @@ fn journal_line(args: impl Iterator<Item = String>, settings: &[String]) -> Stri
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_journal_has_no_values_of_settings() {
+    fn the_journal_has_no_secrets() {
         let line = |args: &[&str], settings: &[&str]| {
             let settings: Vec<_> = settings.iter().map(|s| s.to_string()).collect();
             super::journal_line(args.iter().map(|a| a.to_string()), &settings)
@@ -158,5 +161,10 @@ mod tests {
         assert_eq!(line(&["-c", "x.y=a b", "-c", "x.on", "log"], &["x.y=a b", "x.on"]), "veyra -c x.y=… -c x.on log");
         assert_eq!(line(&["-cx.y=1", "-yc=x.y=2=3", "log"], &["x.y=1", "x.y=2=3"]), "veyra -cx.y=… -yc=x.y=… log");
         assert_eq!(line(&["-C", "x.y=1", "-c", "x.y=1", "log"], &["x.y=1"]), "veyra -C x.y=… -c x.y=… log");
+        assert_eq!(line(&["fetch", "https://me:secret@host/a", "b"], &[]), "veyra fetch https://host/a b");
+        assert_eq!(line(&["x", "--url=https://secret@host/a"], &[]), "veyra x --url=https://host/a");
+        assert_eq!(line(&["x", "curl https://me:secret@host/a b"], &[]), "veyra x \"curl https://host/a b\"");
+        let base = "url.https://secret@host/.insteadOf=https://host/";
+        assert_eq!(line(&["-c", base, "fetch"], &[base]), "veyra -c url.https://host/.insteadOf=… fetch");
     }
 }

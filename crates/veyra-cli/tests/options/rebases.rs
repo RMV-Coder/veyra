@@ -91,6 +91,23 @@ fn rebase_leaves_out_what_the_upstream_dropped() {
     env.ok(&["undo"]);
     let out = said(&run_line(&env, true, "rebase --no-fork-point"));
     assert!(!out.contains("fork-point"), "{out}");
+    env.ok(&["undo"]);
+    // Also with `-q`, but only that.
+    let out = run_line(&env, true, "rebase -q");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let out = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.contains("warning:") && out.contains(" old") && !out.contains("hint:"), "{out}");
+    env.ok(&["undo"]);
+    // The todo list has it as a comment, so that it can be taken in.
+    let out = said(&run_line(&env, true, "rebase -i"));
+    assert!(out.contains(" old") && out.contains("--no-fork-point"), "{out}");
+    env.ok(&["undo"]);
+    let takes_it = awk_editor(&env, "takes-it", r#"/ old$/ { sub(/^# /, ""); print > "kept.tmp" } { print }"#);
+    let mut rebase = env.veyra(&["rebase", "-i"]);
+    let out = said(&rebase.env("GIT_SEQUENCE_EDITOR", takes_it).output().unwrap());
+    assert!(env.read("kept.tmp").unwrap().starts_with("pick "), "{out}");
+    assert!(!out.contains("--no-fork-point"), "{out}");
+    assert_eq!(env.git(&["log", "--format=%s"]), "old\nmine\nnew\nbase\n", "{out}");
 
     // With a remote.
     let template = forced_remote_env();
@@ -117,6 +134,16 @@ fn rebase_leaves_out_what_the_upstream_dropped() {
     });
     assert_eq!(veyra, git);
     assert_eq!(veyra, "mine\nnew\nbase\n");
+    let env = template.copy_all();
+    let out = run_line(&env, true, "pull --rebase -q");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(" old"), "{}", said(&out));
+    // Whoever has switched the fork point off keeps everything, as in 1.3. (`sync` has no option that could say so.)
+    for before in [&["config rebase.forkPoint false"][..], &["fetch -q", "config rebase.forkPoint false"]] {
+        let env = template.copy_all();
+        env.go(before);
+        env.go(&["v sync"]);
+        assert_eq!(env.git(&["log", "--format=%s"]), "mine\nold\nnew\nbase\n", "{before:?}");
+    }
 }
 
 /// Which commits are replayed, in which order, and when there is nothing to do.
@@ -341,6 +368,26 @@ fn pull_goes_the_way_git_goes() {
     ] {
         cases.push((vec![on("behind")], args.into()));
     }
+    // A way to rebase that Veyra doesn't have only matters if there is something to rebase.
+    for args in [
+        "-c pull.rebase=merges pull",
+        "-c pull.rebase=merges pull --ff-only",
+        "-c pull.rebase=interactive pull",
+        "-c branch.behind.rebase=merges pull",
+        "-c pull.rebase=merges -c pull.ff=only pull",
+        "pull --rebase=merges",
+    ] {
+        for branch in ["behind", "same"] {
+            cases.push((vec![on(branch)], args.into()));
+        }
+    }
+    cases.push((vec![on("ahead")], "-c pull.rebase=interactive pull".into()));
+    cases.push((vec![on("ahead"), "merge -q --no-ff --no-edit free".into()], "pull --rebase=merges".into()));
+    cases.push((vec![on("same"), "merge -q --no-ff --no-edit ahead".into()], "pull --rebase=merges".into()));
+    cases.push((vec![on("behind"), "k=edited".into()], "pull --rebase=merges".into()));
+    cases.push((vec![on("behind"), "k=edited".into()], "pull --rebase=merges --autostash".into()));
+    cases.push((vec![], "-c pull.rebase=merges pull --ff-only".into()));
+    cases.push((vec![], "-c pull.rebase=merges pull --no-rebase".into()));
     // Neither has, or only this side.
     for branch in ["same", "ahead"] {
         for args in ["pull", "pull --rebase", "pull --ff-only", "pull --no-ff"] {
@@ -372,11 +419,21 @@ fn pull_goes_the_way_git_goes() {
     cases.push((vec![on("behind"), "a=edited".into()], "pull --autostash".into()));
     in_parallel(&cases, |(before, line)| {
         let before: Vec<&str> = before.iter().map(String::as_str).collect();
-        if line.contains("merge.ff=only") && before.is_empty() {
-            // Git refuses to merge only after it noted where HEAD was, and that isn't an operation to undo.
-            return differs_from_git(&template, "", line).1;
-        }
         wrong(&template, &before, line)
+    });
+
+    // Only this side has commits: Git lets ORIG_HEAD name the other side then. In Veyra it is HEAD, as with `pull --rebase`.
+    let start = template.copy_all();
+    start.go(&["switch -q ahead"]);
+    in_parallel(&["pull --rebase=merges", "-c pull.rebase=merges pull"], |line| {
+        let (veyra, git) = (start.copy_all(), start.copy_all());
+        for (env, is_veyra) in [(&veyra, true), (&git, false)] {
+            let out = run_line(env, is_veyra, line);
+            assert!(out.status.success(), "{line}: {}", said(&out));
+        }
+        assert_eq!(veyra.git(&["rev-parse", "ORIG_HEAD"]), start.git(&["rev-parse", "HEAD"]), "{line}");
+        let left = |env: &Env| without_notes(&env.left_behind());
+        different((*line).to_owned(), &left(&veyra), &left(&git)).into_iter().collect()
     });
 }
 
@@ -452,11 +509,24 @@ fn pull_says_how_to_go_on() {
     let env = template.copy_all();
     env.go(&["switch -q clash", "v pull --no-rebase"]);
     assert!(env.read("d").unwrap().contains(">>>>>>> origin/main\n"), "{:?}", env.read("d"));
-    // What Veyra can't do is refused before anything is fetched, and so is a value that means nothing.
+    // What Veyra can't do is refused, too.
+    for (line, from) in [
+        ("pull --rebase=merges", "--rebase is 'merges'"),
+        ("-c pull.rebase=interactive pull", "pull.rebase is 'interactive'"),
+        ("-c branch.main.rebase=merges pull", "branch.main.rebase is 'merges'"),
+    ] {
+        let env = template.copy_all();
+        let was = env.git(&["rev-parse", "HEAD"]);
+        let out = run_line(&env, true, line);
+        assert_eq!(out.status.code(), Some(1), "{line}: {}", said(&out));
+        for hint in [from, "--rebase=true", "--no-rebase", "git pull"] {
+            assert!(said(&out).contains(hint), "{line}, {hint}: {}", said(&out));
+        }
+        assert_eq!(env.git(&["rev-parse", "HEAD"]), was, "{line}");
+        assert_eq!(env.git(&["log", "-1", "--format=%s", "origin/main"]), "theirs\n", "{line}");
+    }
+    // A value that means nothing is refused before anything is fetched.
     for (line, hint) in [
-        ("pull --rebase=merges", "--rebase=true"),
-        ("-c pull.rebase=interactive pull", "pull.rebase"),
-        ("-c branch.main.rebase=merges pull", "branch.main.rebase"),
         ("pull --rebase=xyz", "xyz"),
         ("-c pull.rebase=xyz pull", "xyz"),
         ("-c pull.ff=xyz pull", "xyz"),

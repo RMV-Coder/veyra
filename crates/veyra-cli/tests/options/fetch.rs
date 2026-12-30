@@ -199,6 +199,18 @@ fn fetch_follows_the_settings() {
     assert_eq!(env.git(&["symbolic-ref", "refs/remotes/origin/HEAD"]).trim(), "refs/remotes/origin/main");
     env.ok(&["undo"]);
     assert_eq!(refs(&env.repo.join(".git")), refs(&start.repo.join(".git")));
+
+    // A folder here can be fetched from without `./`.
+    env.steps(&["clone -q --bare ../o.git inside.git"]);
+    let there = env.git(&["-C", "inside.git", "rev-parse", "main"]);
+    for name in ["inside", "inside.git"] {
+        for veyra in [true, false] {
+            std::fs::remove_file(env.repo.join(".git/FETCH_HEAD")).ok();
+            let out = run_line(&env, veyra, &format!("fetch {name} main"));
+            assert!(out.status.success(), "{name}: {}", said(&out));
+            assert_eq!(env.git(&["rev-parse", "FETCH_HEAD"]), there, "{name}");
+        }
+    }
 }
 
 #[test]

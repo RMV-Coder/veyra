@@ -187,6 +187,31 @@ fn settings_on_the_command_line_stay_out_of_the_journal() {
     assert!(!format!("{:?}", all_files(&env.repo.join(".git/veyra"))).contains("TOKEN123"));
 }
 
+/// Neither do the logins in URLs, wherever they are on the command line.
+#[test]
+fn logins_in_urls_stay_out_of_the_journal() {
+    require_git!();
+    let env = daily_env();
+    // (Nothing is fetched from a network: the URL stands for a repository next to this one.)
+    env.steps(&["config url.../o.git.insteadOf https://me:TOKEN123@host.invalid/o.git"]);
+    env.ok(&["fetch", "https://me:TOKEN123@host.invalid/o.git", "side:new"]);
+    env.ok(&["pull", "--no-rebase", "https://me:TOKEN123@host.invalid/o.git", "side"]);
+    env.ok(&["remote", "add", "other", "https://TOKEN123@host.invalid/o.git"]);
+    let base = "url.https://TOKEN123@host.invalid/.insteadOf=https://host.invalid/";
+    env.ok(&["-c", base, "commit", "--allow-empty", "-m", "x"]);
+    let log = env.ok(&["op", "log", "--json"]);
+    for shown in [
+        "veyra fetch https://host.invalid/o.git side:new",
+        "veyra pull --no-rebase https://host.invalid/o.git side",
+        "veyra remote add other https://host.invalid/o.git",
+        "veyra -c url.https://host.invalid/.insteadOf=… commit",
+    ] {
+        assert!(log.contains(shown), "{shown}: {log}");
+    }
+    assert!(!format!("{:?}", all_files(&env.repo.join(".git/veyra"))).contains("TOKEN123"));
+    assert!(!env.read(".git/FETCH_HEAD").unwrap().contains("TOKEN123"));
+}
+
 /// All files below `dir`, as text.
 fn all_files(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();

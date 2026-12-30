@@ -466,7 +466,10 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
     let tracking = format!("refs/remotes/{remote}/{upstream_branch}");
     let ours = repo.head_commit_id()?.context("the branch has no commits")?;
     // (The fetch may be what makes the upstream drop commits.)
-    let fork_point = repo.fork_point(&tracking, ours)?;
+    let fork_point = match repo.config_bool("rebase.forkPoint") {
+        Some(false) => None,
+        _ => repo.fork_point(&tracking, ours)?,
+    };
     fetch(ctx, FetchArgs { remote: Some(remote.clone()), ..Default::default() })?;
     match repo.ref_target(&tracking)? {
         None => anstream::println!("{remote}/{upstream_branch} doesn't exist yet."),

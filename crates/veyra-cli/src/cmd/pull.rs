@@ -49,16 +49,27 @@ fn pull_way(options: Said, settings: Said) -> Way {
     }
 }
 
-/// `value`, which `from` has, as yes or no to a rebase.
-fn is_rebase(value: &str, from: &str) -> Result<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Ok(true),
-        "" | "false" | "no" | "off" | "0" => Ok(false),
-        "merges" | "m" | "interactive" | "i" => bail!(
-            "{from} is '{value}', and Veyra can't rebase in that way yet\n  \
-             hint: `--rebase=true` leaves merges out, and `--no-rebase` merges; `git pull` can do it"
-        ),
-        _ => bail!("{from} is '{value}', but only true and false mean something there"),
+/// What says whether to rebase, and where it says it: an option, or the name of a setting.
+struct Rebase {
+    value: String,
+    from: String,
+}
+
+impl Rebase {
+    /// Yes or no.
+    fn is_wanted(&self) -> Result<bool> {
+        let Rebase { value, from } = self;
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(true),
+            "" | "false" | "no" | "off" | "0" => Ok(false),
+            _ if self.is_special() => Ok(true),
+            _ => bail!("{from} is '{value}', but only true and false mean something there"),
+        }
+    }
+
+    /// Whether this stands for a way to rebase that only Git has.
+    fn is_special(&self) -> bool {
+        ["merges", "m", "interactive", "i"].iter().any(|way| self.value.eq_ignore_ascii_case(way))
     }
 }
 
@@ -67,18 +78,22 @@ fn setting(repo: &Repo, key: &str) -> Option<String> {
     repo.config_get(key).or_else(|| repo.config_bool(key).map(|value| value.to_string()))
 }
 
-/// What the settings say, for the current `branch`. `pull.rebase` doesn't matter `with_rebase` unset.
-fn settings(repo: &Repo, branch: Option<&str>, with_rebase: bool) -> Result<Said> {
+/// What `pull.ff` says.
+fn ff_setting(repo: &Repo) -> Result<Option<FastForward>> {
     let ff = setting(repo, "pull.ff").map(|value| match value.to_ascii_lowercase().as_str() {
         "only" => Ok(FastForward::Only),
         "true" | "yes" | "on" | "1" => Ok(FastForward::Allow),
         "" | "false" | "no" | "off" | "0" => Ok(FastForward::Never),
         _ => bail!("pull.ff is '{value}', but only true, false and only mean something there"),
     });
+    ff.transpose()
+}
+
+/// What the settings say about a rebase, for the current `branch`.
+fn rebase_setting(repo: &Repo, branch: Option<&str>) -> Option<Rebase> {
     let own = branch.map(|branch| format!("branch.{branch}.rebase"));
-    let keys = own.into_iter().chain(["pull.rebase".to_owned()]);
-    let found = keys.filter(|_| with_rebase).find_map(|key| Some((setting(repo, &key)?, key)));
-    Ok(Said { ff: ff.transpose()?, rebase: found.map(|(value, key)| is_rebase(&value, &key)).transpose()? })
+    let mut keys = own.into_iter().chain(["pull.rebase".to_owned()]);
+    keys.find_map(|key| Some(Rebase { value: setting(repo, &key)?, from: key }))
 }
 
 /// The ref here that follows what is going to be pulled, if it is a single branch of a remote with a name.
@@ -108,12 +123,17 @@ pub fn pull(ctx: &Ctx, args: PullArgs) -> Result<()> {
         (.., true) => Some(FastForward::Only),
         _ => None,
     };
-    let rebase = match (&args.rebase, args.no_rebase) {
-        (Some(value), _) => Some(is_rebase(value, "--rebase")?),
-        (None, true) => Some(false),
+    let option = match (&args.rebase, args.no_rebase) {
+        (Some(value), _) => Some(Rebase { value: value.clone(), from: "--rebase".to_owned() }),
+        (None, true) => Some(Rebase { value: "false".to_owned(), from: "--no-rebase".to_owned() }),
         (None, false) => None,
     };
-    let way = pull_way(Said { ff, rebase }, settings(&repo, branch.as_deref(), rebase.is_none())?);
+    let from_settings = if option.is_none() { rebase_setting(&repo, branch.as_deref()) } else { None };
+    let is_wanted = |rebase: &Option<Rebase>| rebase.as_ref().map(Rebase::is_wanted).transpose();
+    let way = pull_way(
+        Said { ff, rebase: is_wanted(&option)? },
+        Said { ff: ff_setting(&repo)?, rebase: is_wanted(&from_settings)? },
+    );
     let autostash = match (args.autostash, args.no_autostash) {
         (true, _) => true,
         (_, true) => false,
@@ -185,6 +205,16 @@ pub fn pull(ctx: &Ctx, args: PullArgs) -> Result<()> {
             if is_behind {
                 return merge(Some(FastForward::Allow));
             }
+            if let Some(Rebase { value, from }) = option.or(from_settings).filter(Rebase::is_special) {
+                if head.map_or(Ok(false), |head| repo.is_ancestor(theirs, head))? {
+                    return merge(Some(FastForward::Allow));
+                }
+                bail!(
+                    "{from} is '{value}', and Veyra can't rebase in that way yet. The new commits of {what} were fetched, but \
+                     nothing else is done yet\n  \
+                     hint: `--rebase=true` leaves merges out, and `--no-rebase` merges; `git pull` can do it"
+                );
+            }
             let options = RebaseOptions { fork_point, autostash, ..Default::default() };
             super::sequence::start_rebase(ctx, &repo, &what, theirs, options)
         }
@@ -242,6 +272,8 @@ fn refuse_diverged(
     if there == 0 {
         return Ok(());
     }
+    // (Whatever is chosen, it can't begin now.)
+    repo.refuse_while_stopped("pull")?;
     let here = repo.ahead_behind(head, theirs[0])?.0;
     bail!(
         "{} has {} that {what} doesn't have, and {what} has {}. They were fetched, {why}\n  \
@@ -294,11 +326,16 @@ mod tests {
 
     #[test]
     fn values_that_mean_nothing_are_refused() {
+        let rebase = |value: &str| Rebase { value: value.to_owned(), from: "pull.rebase".to_owned() };
         for (value, expected) in [("true", true), ("YES", true), ("1", true), ("", false), ("off", false)] {
-            assert_eq!(is_rebase(value, "pull.rebase").unwrap(), expected, "{value}");
+            assert_eq!(rebase(value).is_wanted().unwrap(), expected, "{value}");
+            assert!(!rebase(value).is_special(), "{value}");
         }
-        for value in ["merges", "i", "xyz", "2"] {
-            let said = is_rebase(value, "pull.rebase").unwrap_err().to_string();
+        for value in ["merges", "Interactive", "i"] {
+            assert!(rebase(value).is_wanted().unwrap() && rebase(value).is_special(), "{value}");
+        }
+        for value in ["xyz", "2"] {
+            let said = rebase(value).is_wanted().unwrap_err().to_string();
             assert!(said.contains("pull.rebase") && said.contains(value), "{said}");
         }
     }
