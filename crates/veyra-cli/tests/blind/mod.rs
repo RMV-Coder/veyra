@@ -506,3 +506,55 @@ fn guards_know_paths_with_brackets() {
     env.write("src/[id]/page.tsx", "check(); eval()\n");
     assert!(env.ok(&["analyze"]).contains("own rule"));
 }
+
+/// Names of submodules that aren't there, or that are only part of a path.
+#[test]
+fn submodule_commands_name_what_is_not_there() {
+    require_git!();
+    let env = Env::new();
+    let other = env.copy();
+    other.commit_file("x", "x\n", "x");
+    env.commit_file("src/f", "f\n", "base");
+    let url = other.repo.to_string_lossy().replace('\\', "/");
+    for path in ["lib", "deps/two"] {
+        env.git(&["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &url, path]);
+    }
+    env.git(&["commit", "-qm", "submodules"]);
+    let settings = |env: &Env| {
+        let list = env.git(&["config", "--list", "--local", "--name-only"]);
+        list.lines().filter(|key| key.starts_with("submodule.") && key.ends_with(".url")).collect::<Vec<_>>().join(" ")
+    };
+    for name in ["lib", "deps/two"] {
+        env.git(&["config", "--remove-section", &format!("submodule.{name}")]);
+    }
+    for args in ["init nope", "init lib nope", "update nope", "update --init nope", "update --init lib nope", "init li"]
+    {
+        let args: Vec<&str> = ["submodule"].into_iter().chain(args.split(' ')).collect();
+        let [veyra, git] = [true, false].map(|is_veyra| {
+            let env = env.copy();
+            let out = tool(&env, is_veyra, &args).output().unwrap();
+            let named = String::from_utf8_lossy(&out.stderr).contains(&format!("'{}'", args[args.len() - 1]));
+            (out.status.code(), named, settings(&env))
+        });
+        assert_eq!(veyra, git, "{args:?}");
+        assert_eq!(veyra, (Some(1), true, String::new()), "{args:?}");
+    }
+    let (lib, two) = ("submodule.lib.url", "submodule.deps/two.url");
+    let both = format!("{lib} {two}");
+    for (arg, expected) in
+        [("lib", lib), ("lib/", lib), ("deps", two), ("deps/two", two), (".", &both), ("src", ""), ("src/f", "")]
+    {
+        let args = ["submodule", "init", arg];
+        let found = [true, false].map(|is_veyra| {
+            let env = env.copy();
+            let out = tool(&env, is_veyra, &args).output().unwrap();
+            assert!(out.status.success(), "{arg}: {}", String::from_utf8_lossy(&out.stderr));
+            let mut found: Vec<String> = settings(&env).split(' ').map(str::to_owned).collect();
+            found.sort();
+            found
+        });
+        let mut expected: Vec<&str> = expected.split(' ').collect();
+        expected.sort();
+        assert!(found.iter().all(|found| *found == expected), "{arg}: {found:?}");
+    }
+}

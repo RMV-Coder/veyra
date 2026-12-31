@@ -1526,6 +1526,7 @@ pub fn submodule(ctx: &Ctx, command: crate::cli::SubmoduleCommand) -> Result<()>
         }
         SubmoduleCommand::Init { paths } => {
             veyra_core::worktree::refuse_magic(&paths)?;
+            let paths = super::pathspec(ctx, &repo, &paths)?;
             let names = journal(ctx, &repo, "submodule", false, || {
                 let names = repo.submodule_init(&paths)?;
                 let summary = format!("submodule init: {}", plural(names.len(), "submodule"));
@@ -1537,6 +1538,7 @@ pub fn submodule(ctx: &Ctx, command: crate::cli::SubmoduleCommand) -> Result<()>
         }
         SubmoduleCommand::Update { init, recursive, paths } => {
             veyra_core::worktree::refuse_magic(&paths)?;
+            let paths = super::pathspec(ctx, &repo, &paths)?;
             let changed = journal(ctx, &repo, "submodule", false, || {
                 let c = repo.submodule_update(init, recursive, &paths)?;
                 let n = c.len();

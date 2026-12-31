@@ -16,6 +16,7 @@ use gix::objs::tree::EntryKind;
 use crate::Repo;
 use crate::checkout::SwitchTarget;
 use crate::flat::FlatEntry;
+use crate::worktree::{PathArg, Pathspec};
 
 /// One submodule as the superproject sees it.
 #[derive(Debug, Clone)]
@@ -84,14 +85,29 @@ impl Repo {
         Ok(format!("{base}/{rest}"))
     }
 
+    /// The submodules that `only` means: by path, or by name. An argument that selects nothing in the index is a mistake.
+    fn submodules_in(&self, only: &Pathspec) -> Result<Vec<SubmoduleInfo>> {
+        let mut found = self.submodule_list()?;
+        let index = self.flat_index()?;
+        // (`lib/` is the submodule `lib`, too.)
+        let means = |arg: &PathArg, sm: &SubmoduleInfo| {
+            let path = if arg.is_written_as_directory() { format!("{}/", sm.path) } else { sm.path.clone() };
+            arg.matches(path.as_bytes().as_bstr()) || arg.text == sm.name
+        };
+        for arg in &only.args {
+            if !index.keys().any(|path| arg.matches(path.as_ref())) && !found.iter().any(|sm| means(arg, sm)) {
+                bail!("pathspec '{}' did not match any tracked file or submodule, so nothing was done", arg.text);
+            }
+        }
+        found.retain(|sm| only.args.is_empty() || only.args.iter().any(|arg| means(arg, sm)));
+        Ok(found)
+    }
+
     /// Record submodule URLs in `.git/config` (`git submodule init`). Returns the initialized names.
-    pub fn submodule_init(&self, only: &[String]) -> Result<Vec<String>> {
+    pub fn submodule_init(&self, only: &Pathspec) -> Result<Vec<String>> {
         let config = self.config_path(crate::config::Scope::Local)?;
         let mut done = Vec::new();
-        for sm in self.submodule_list()? {
-            if !only.is_empty() && !only.iter().any(|p| *p == sm.path || *p == sm.name) {
-                continue;
-            }
+        for sm in self.submodules_in(only)? {
             if self.config_get(&format!("submodule.{}.url", sm.name)).is_none() {
                 let url = self.resolve_submodule_url(&sm.url)?;
                 crate::config::set_in_file(&config, &format!("submodule.{}.url", sm.name), &url)?;
@@ -104,17 +120,14 @@ impl Repo {
 
     /// Clone missing submodules and check out the recorded commits (`git submodule update --init`).
     /// Returns `(path, commit)` for every submodule that changed.
-    pub fn submodule_update(&self, init: bool, recursive: bool, only: &[String]) -> Result<Vec<(String, ObjectId)>> {
+    pub fn submodule_update(&self, init: bool, recursive: bool, only: &Pathspec) -> Result<Vec<(String, ObjectId)>> {
         if init && !self.submodule_init(only)?.is_empty() {
             // `init` wrote URLs to .git/config; re-open so the configuration snapshot sees them.
             return Repo::open(self.workdir()?)?.submodule_update(false, recursive, only);
         }
         let workdir = self.workdir()?.to_owned();
         let mut changed = Vec::new();
-        for sm in self.submodule_list()? {
-            if !only.is_empty() && !only.iter().any(|p| *p == sm.path || *p == sm.name) {
-                continue;
-            }
+        for sm in self.submodules_in(only)? {
             let Some(target) = sm.recorded else { continue };
             let Some(url) = self.config_get(&format!("submodule.{}.url", sm.name)) else {
                 continue; // not initialized
@@ -143,7 +156,7 @@ impl Repo {
                 .with_context(|| format!("could not check out {} in submodule '{}'", crate::short(&target), sm.name))?;
             self.note_autostashes(sub.take_autostashes());
             if recursive {
-                sub.submodule_update(true, true, &[])?;
+                sub.submodule_update(true, true, &Pathspec::all())?;
             }
             changed.push((sm.path.clone(), target));
         }
