@@ -3,6 +3,37 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.4.2
+
+- **Fixed: `maintenance prune` deleted objects that were still in use.** This is in every version up to 1.4.1. It only happened
+  if somebody ran `veyra maintenance prune`. `maintenance run` packs everything first, so it didn't delete anything, and no
+  other command prunes. The command only looked at the worktree where it ran, and passed over what it couldn't read. By default
+  it only deletes what is older than two weeks, but these could be among it:
+  - commits and staged files of the other worktrees, if they were on no branch;
+  - the changes that `rebase --autostash` or `merge --autostash` had put aside, and commits that only a rebase, cherry-pick or
+    revert in progress still named;
+  - commits in a reflog that has a name or message with bytes that aren't UTF-8, such as `Jörg` in Latin-1;
+  - everything behind an object that was missing or damaged;
+  - the sides of conflicts that were resolved, and folders in a sparse index;
+  - what `undo` needs to bring back conflicts;
+  - old objects that a young one needs, which is kept itself.
+
+  Now it keeps what any worktree, reflog, index or operation in progress names, what Veyra's journal needs for `undo` and
+  checkpoints, and, as in Git, what an object needs that is too young to be deleted itself. If something is missing or can't be
+  read, it says what, and deletes nothing. [What prune keeps](docs/COMMANDS.md#what-prune-keeps) has the list.
+
+  **If you ran `maintenance prune`:** run `git fsck` in each worktree (`git worktree list` names them). If it reports nothing as
+  missing or broken, nothing that these worktrees use was lost. If it does, don't delete anything. A commit that was pushed is
+  still on the remote (`git fetch --refetch` gets everything again), or in another clone. If only a staged file is missing,
+  `git add` it again. If the `HEAD` of a linked worktree is gone (`fatal: bad object HEAD`), its files are still there: copy
+  them to a safe place before you repair or remove the worktree. An autostash or a stash that is missing can't be restored,
+  unless there is a backup of `.git`.
+- **Fixed: `maintenance pack-loose` and `maintenance run` could delete the only copy of an object** if the index of a pack was
+  there, but the pack itself wasn't. They only count packs that are there now.
+- **Fixed: `branch -d` and `-D` deleted a branch that another worktree has checked out,** or is rebasing or bisecting. That
+  worktree then had no commits any more, until `veyra undo`. It is refused now, as in Git.
+- `maintenance prune --dry-run` lists all objects that it would delete, not only the first 20.
+
 ## 1.4.1
 
 - **Fixed:** the tests pass with Git 2.55, too, where `git show <commit> -- <path>` also shows commits that don't change the path (Git

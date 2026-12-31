@@ -139,7 +139,7 @@ Veyra the others, too.
 | `git branch` / `-a` / `-v` | `veyra branch` / `branch list` | ✅ | `--json` |
 | `git branch --show-current` | `veyra branch --show-current` | ✅ | Prints the branch name even before the first commit. Detached HEAD prints nothing. With `--json`, the `branch` field is the name or `null`. |
 | `git branch <name> [start]` | `veyra branch <name>` / `branch create <name>` | ✅ | A branch literally named `list`, `create`, … needs the `create` form |
-| `git branch -d` / `-D` | `veyra branch -d/-D` / `branch delete [--force]` | ✅ | `veyra undo` restores deleted branches |
+| `git branch -d` / `-D` | `veyra branch -d/-D` / `branch delete [--force]` | ✅ | `veyra undo` restores deleted branches. As in Git, a branch that is checked out, being rebased or being bisected in any worktree isn't deleted |
 | `git branch -m` | `veyra branch -m` / `branch rename` | ✅ | Keeps the reflog and `branch.<name>.*` upstream config |
 | — | `veyra branch stale [--days N]` | ✅ | Age + merged status |
 | — | `veyra branch cleanup [--dry-run]` | ✅ | Deletes local branches fully merged into the default branch. `veyra undo` restores them. |
@@ -332,8 +332,8 @@ git gc --prune=now
 | `veyra explain <git command…>` | ✅ | What it does, risk, recovery, Veyra equivalent |
 | `git fsck [--full]` | `veyra doctor [--full]` | ✅ | `--full` reads back every object (blobs too), verifies packs and connectivity; objects a partial clone left on the remote and history cut off by a shallow clone are expected, not errors |
 | `git count-objects -v` | `veyra storage stats [--json]` | ✅ | |
-| `git gc` / `git maintenance run` | `veyra maintenance run [--prune-expire 2w]` | ✅ | Packs loose objects (Veyra's own pack writer, indexed by gitoxide), then prunes unreachable loose objects past the grace period. Reachability includes every ref, reflog entry, the index, in-progress state and Veyra's journal. Packs are never rewritten. |
-| `git prune` | `veyra maintenance prune [--expire 2w] [-n]` | ✅ | |
+| `git gc` / `git maintenance run` | `veyra maintenance run [--prune-expire 2w]` | ✅ | Packs loose objects (Veyra's own pack writer, indexed by gitoxide), then does what `maintenance prune` does. Objects that nothing needs are packed first, too, and packs are never rewritten, so those stay until `git gc` deletes them. To delete them without Git, run `veyra maintenance prune` before they are packed. |
+| `git prune` | `veyra maintenance prune [--expire 2w] [-n]` | ✅ | Deletes loose objects that are older than the grace period and that nothing needs. See [What prune keeps](#what-prune-keeps). |
 | — | `veyra serve [--port 7420] [--no-open]` | ✅ | A local, read-only web viewer: history with signature status, AI-assistance, intents, attestations, notes and per-file semantic changes; the undo journal with your current position; checkpoints with restore commands; intents and whether their guards hold; impact analysis; the branch tree. Binds to 127.0.0.1 only, needs the one-time key in the printed link (kept in the URL fragment), rejects foreign `Host` headers, and serves GET only. |
 | — | `veyra impact [--staged \| --commit R \| --branch [BASE]] [--tests] [--history N] [--json]` | ✅ | Changed symbols; files that import a changed file or mention a changed symbol (high / medium / low confidence, with the evidence for each); tests to run (tests among the dependents, tests named after changed files, in-file Rust tests); files usually changed together; a risk score with its reasons; and the analysis' limitations. Deterministic: no AI involved. |
 | — | `veyra verify --history [--rev R] [-n N]` | ✅ | Signature status of every commit (good / bad / unsigned) |
@@ -346,6 +346,24 @@ git gc --prune=now
 
 To see `impact`, `analyze`, `diff --semantic` and commit signatures on every pull request, use the
 Veyra review GitHub Action: [CI.md](CI.md).
+
+### What prune keeps
+
+`veyra maintenance prune` keeps all that `git prune` keeps, and more. In every worktree, also in locked ones and in those whose
+folder is gone, it keeps what these name, with everything behind it:
+
+* `HEAD`, all refs and all reflogs, and the index: what is staged, and the sides of conflicts that were resolved.
+* The files about what is in progress (a merge, rebase, cherry-pick, revert, `am` or bisection), such as an autostash or the list
+  of a rebase, and notes such as `ORIG_HEAD` and `FETCH_HEAD`. Git deletes most of what only these name.
+* Veyra's journal, so `undo`, `redo` and `checkpoint restore` work as before.
+* Objects that are younger than the grace period, and what those need, even if that is older.
+* The commits at the end of a shallow clone.
+
+If an object is missing or damaged, or a file can't be read, it isn't certain what else is in use. Then `prune` says what is
+wrong, deletes nothing, and exits with 1. `--dry-run` lists what would be deleted.
+
+As in Git, `prune` doesn't know about other repositories that borrow objects from this one (`git clone --shared` or
+`--reference`). Don't prune a repository that others borrow from.
 
 ## Plumbing
 

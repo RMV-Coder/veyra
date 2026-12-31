@@ -37,6 +37,7 @@ pub mod marks;
 pub mod merge;
 mod merge_names;
 pub mod names;
+pub mod needed;
 pub mod notes;
 pub mod objects;
 pub mod partial;

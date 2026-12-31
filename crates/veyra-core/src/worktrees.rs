@@ -132,8 +132,11 @@ impl Repo {
             let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|text| text.trim().to_owned());
             let rebased = ["rebase-merge/head-name", "rebase-apply/head-name"].into_iter().find_map(read);
             let rebased = rebased.and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
+            // (Also if the folder is gone, as it can be for a while if it is on another drive.)
+            let head = read("HEAD").and_then(|head| Some(head.strip_prefix("ref: refs/heads/")?.to_owned()));
+            let branch = worktree.branch.or(head);
             for (branch, how) in
-                [(worktree.branch, "checked out"), (rebased, "being rebased"), (read("BISECT_START"), "being bisected")]
+                [(branch, "checked out"), (rebased, "being rebased"), (read("BISECT_START"), "being bisected")]
             {
                 let path = worktree.path.clone();
                 out.extend(branch.map(|branch| BranchInUse { branch, path, how }));

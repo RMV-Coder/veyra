@@ -4,12 +4,13 @@
 //! Safety rules:
 //! * Packs are never rewritten or deleted.
 //! * A loose object is deleted only after a pack containing it was written *and indexed*,
-//!   or when it is unreachable from every ref, reflog entry, the index, in-progress state and
-//!   Veyra's journal, *and* older than the grace period.
+//!   or when it is not in use in any worktree (see [`crate::needed`]) *and* older than the grace period.
+//! * If it isn't certain what is in use, nothing is pruned.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use gix::ObjectId;
@@ -44,22 +45,66 @@ fn objects_dir(repo: &Repo) -> PathBuf {
 }
 
 /// Every loose object as `(id, path, size, modified)`.
-fn loose_objects(repo: &Repo) -> Result<Vec<(ObjectId, PathBuf, u64, std::time::SystemTime)>> {
+pub(crate) fn loose_objects(repo: &Repo) -> Result<Vec<(ObjectId, PathBuf, u64, SystemTime)>> {
     let mut out = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(objects_dir(repo)) else { return Ok(out) };
-    for dir in dirs.flatten() {
+    let is_gone = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
+    let dir = objects_dir(repo);
+    for dir in std::fs::read_dir(&dir).with_context(|| format!("could not read {}", dir.display()))? {
+        let dir = dir?;
         let name = dir.file_name().to_string_lossy().into_owned();
         if name.len() != 2 || !name.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        for file in std::fs::read_dir(dir.path())?.flatten() {
+        let files = match std::fs::read_dir(dir.path()) {
+            Err(err) if is_gone(&err) => continue,
+            files => files.with_context(|| format!("could not read {}", dir.path().display()))?,
+        };
+        for file in files {
+            let file = file?;
             let rest = file.file_name().to_string_lossy().into_owned();
             let Ok(id) = ObjectId::from_hex(format!("{name}{rest}").as_bytes()) else { continue };
-            let md = file.metadata()?;
-            out.push((id, file.path(), md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            let md = match file.metadata() {
+                Err(err) if is_gone(&err) => continue,
+                md => md.with_context(|| format!("could not read {}", file.path().display()))?,
+            };
+            out.push((id, file.path(), md.len(), md.modified()?));
         }
     }
     Ok(out)
+}
+
+/// A pack with an index.
+pub(crate) struct Pack {
+    pub path: PathBuf,
+    pub modified: SystemTime,
+}
+
+impl Pack {
+    /// All packs here. An index without its pack doesn't count: what it lists isn't there.
+    pub fn all(repo: &Repo) -> Result<Vec<Pack>> {
+        let dir = objects_dir(repo).join("pack");
+        let entries = match std::fs::read_dir(&dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.with_context(|| format!("could not read {}", dir.display()))?,
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|x| x == "pack") && path.with_extension("idx").exists() {
+                let modified = std::fs::metadata(&path).and_then(|md| md.modified());
+                let modified = modified.with_context(|| format!("could not read {}", path.display()))?;
+                out.push(Pack { path, modified });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn objects(&self, repo: &Repo) -> Result<Vec<ObjectId>> {
+        let path = self.path.with_extension("idx");
+        let index = gix::odb::pack::index::File::at(&path, repo.object_hash())
+            .map_err(|e| anyhow!("could not read pack index {}: {e}", path.display()))?;
+        Ok(index.iter().map(|entry| entry.oid).collect())
+    }
 }
 
 impl Repo {
@@ -91,14 +136,8 @@ impl Repo {
     /// Ids of every object in every pack index.
     fn packed_object_ids(&self) -> Result<HashSet<ObjectId>> {
         let mut out = HashSet::new();
-        let Ok(entries) = std::fs::read_dir(objects_dir(self).join("pack")) else { return Ok(out) };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "idx") {
-                let index = gix::odb::pack::index::File::at(&p, self.object_hash())
-                    .map_err(|e| anyhow!("could not read pack index {}: {e}", p.display()))?;
-                out.extend(index.iter().map(|entry| entry.oid));
-            }
+        for pack in Pack::all(self)? {
+            out.extend(pack.objects(self)?);
         }
         Ok(out)
     }
@@ -142,96 +181,21 @@ impl Repo {
         Ok((removed, bytes))
     }
 
-    /// Every object reachable from refs, reflogs, HEAD, the index and in-progress state.
-    pub fn reachable_objects(&self) -> Result<HashSet<ObjectId>> {
-        let mut roots: Vec<ObjectId> = Vec::new();
-        // All refs, including refs/veyra/keep and refs/stash.
-        for reference in self.git.references()?.all()? {
-            let reference = reference.map_err(|e| anyhow!("{e}"))?;
-            if let gix::refs::TargetRef::Object(id) = reference.target() {
-                roots.push(id.to_owned());
-            }
-        }
-        if let Some(h) = self.head_commit_id()? {
-            roots.push(h);
-        }
-        // Reflog entries (old and new values).
-        let logs = self.common_dir().join("logs");
-        let mut stack = vec![logs];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if let Ok(text) = std::fs::read_to_string(&p) {
-                    for line in text.lines() {
-                        for hex in line.split(' ').take(2) {
-                            if let Ok(id) = ObjectId::from_hex(hex.as_bytes())
-                                && !id.is_null()
-                            {
-                                roots.push(id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // In-progress state files.
-        for name in ["ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "FETCH_HEAD"] {
-            if let Ok(text) = std::fs::read_to_string(self.git_dir().join(name)) {
-                for word in text.split_whitespace() {
-                    if let Ok(id) = ObjectId::from_hex(word.as_bytes()) {
-                        roots.push(id);
-                    }
-                }
-            }
-        }
-
-        let mut seen: HashSet<ObjectId> = HashSet::new();
-        // The index's blobs.
-        for entry in self.load_index()?.entries() {
-            seen.insert(entry.id);
-        }
-        let mut todo = roots;
-        while let Some(id) = todo.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Ok(object) = self.git.find_object(id) else { continue };
-            match object.kind {
-                gix::objs::Kind::Commit => {
-                    let commit = object.into_commit();
-                    let decoded = commit.decode()?;
-                    todo.push(decoded.tree());
-                    todo.extend(decoded.parents());
-                }
-                gix::objs::Kind::Tree => {
-                    let tree = object.into_tree();
-                    for e in tree.decode()?.entries {
-                        if !e.mode.is_commit() {
-                            todo.push(e.oid.to_owned());
-                        }
-                    }
-                }
-                gix::objs::Kind::Tag => {
-                    todo.push(object.into_tag().target_id()?.detach());
-                }
-                gix::objs::Kind::Blob => {}
-            }
-        }
-        Ok(seen)
-    }
-
-    /// Delete unreachable loose objects older than `grace` seconds. Returns how many.
+    /// Delete loose objects that are older than `grace` seconds and not in use, see [`crate::needed`]. Returns which. If it
+    /// can't be found out what is in use, nothing is deleted.
     pub fn prune_loose(&self, grace: i64, dry_run: bool) -> Result<Vec<ObjectId>> {
-        let reachable = self.reachable_objects()?;
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(grace.max(0) as u64))
-            .unwrap_or(std::time::UNIX_EPOCH);
+        // (From before the search, so that what is written meanwhile is too young.)
+        let cutoff =
+            SystemTime::now().checked_sub(Duration::from_secs(grace.max(0) as u64)).unwrap_or(std::time::UNIX_EPOCH);
+        let needed = self.needed_objects(cutoff).map_err(|err| {
+            anyhow!(
+                "{err:#}\n  nothing was deleted, because it isn't certain what is still in use\n  \
+                 hint: `git fsck` in each worktree shows what is damaged"
+            )
+        })?;
         let mut pruned = Vec::new();
         for (id, path, _, modified) in loose_objects(self)? {
-            if reachable.contains(&id) || modified > cutoff {
+            if needed.contains(&id) || modified > cutoff {
                 continue;
             }
             if !dry_run {
@@ -243,5 +207,38 @@ impl Repo {
             pruned.push(id);
         }
         Ok(pruned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stash::tests::Fixture;
+
+    /// If a pack is gone, but not its index, what that lists is not packed.
+    #[test]
+    fn an_index_without_its_pack_does_not_count() {
+        let fx = Fixture::new();
+        fx.repo.pack_loose_objects().unwrap();
+        let pack = Pack::all(&fx.repo).unwrap().pop().unwrap();
+        let packed = pack.objects(&fx.repo).unwrap();
+        assert!(!packed.is_empty() && loose_objects(&fx.repo).unwrap().is_empty());
+        let ids: Vec<ObjectId> =
+            [("a", "base\n"), ("k", "new\n")].map(|(_, text)| fx.repo.write_blob(text.as_bytes()).unwrap()).into();
+        // The first one is in the pack, so it is only written once that is gone.
+        let index = std::fs::read(pack.path.with_extension("idx")).unwrap();
+        for entry in std::fs::read_dir(pack.path.parent().unwrap()).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::rename(&path, fx.repo.git_dir().join(path.file_name().unwrap())).unwrap();
+        }
+        let repo = Repo::open(fx.repo.workdir().unwrap()).unwrap();
+        repo.write_blob(b"base\n").unwrap();
+        std::fs::write(pack.path.with_extension("idx"), index).unwrap();
+        assert!(packed.contains(&ids[0]));
+        assert!(Pack::all(&repo).unwrap().is_empty());
+        assert_eq!(repo.storage_stats().unwrap().loose_also_packed, 0);
+        assert!(repo.pack_loose_objects().is_ok());
+        let repo = Repo::open(fx.repo.workdir().unwrap()).unwrap();
+        assert!(ids.iter().all(|id| repo.read_blob(*id).is_ok()));
     }
 }

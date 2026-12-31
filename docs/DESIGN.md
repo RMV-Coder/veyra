@@ -350,6 +350,10 @@ and worktree) match that operation's `after` view. Current state is snapshotted 
 `veyra op prune --older-than 14d` (and `checkpoint prune`) drops old records and rebuilds the keep
 commit. After that, `git gc` reclaims the space.
 
+`veyra maintenance prune` doesn't only rely on the keep refs. It reads the journals of all worktrees and keeps every object that
+they name, and what the files name that they saved: an index with conflicts, what was in progress, and the notes about a
+worktree that was removed (`needed.rs` in `veyra-core`).
+
 ---
 
 ## 5. Other Phase-1 subsystems

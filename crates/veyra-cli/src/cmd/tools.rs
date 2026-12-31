@@ -1183,7 +1183,7 @@ pub fn maintenance(ctx: &Ctx, command: crate::cli::MaintenanceCommand) -> Result
         }
         MaintenanceCommand::Prune { expire, dry_run } => {
             let pruned = repo.prune_loose(duration(&expire)?, dry_run)?;
-            for id in pruned.iter().take(20) {
+            for id in pruned.iter().take(if dry_run { usize::MAX } else { 20 }) {
                 anstream::println!("{} {id}", if dry_run { "would prune" } else { "pruned" });
             }
             anstream::println!(

@@ -131,6 +131,9 @@ fn delete(ctx: &Ctx, repo: &Repo, name: &str, force: bool) -> Result<()> {
     if repo.head_state()?.branch_short() == Some(name) {
         bail!("cannot delete branch '{name}': it is checked out");
     }
+    if let Some(used) = repo.branches_in_use()?.into_iter().find(|used| used.branch == name) {
+        bail!("cannot delete branch '{name}': it is {} in {}", used.how, used.path.display());
+    }
     if !force {
         let head = repo.head_commit_id()?;
         let merged = head.is_some_and(|h| repo.is_ancestor(target, h).unwrap_or(false));

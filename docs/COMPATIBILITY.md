@@ -201,6 +201,11 @@ and what is not supported yet.
   that the merge had changed, while Git refuses (`undo` brings them back); changes outside the sparse checkout aren't
   applied, while Git writes the files; and if the stash list can't be written, Veyra keeps the note about the autostash,
   while Git forgets it.
+* **Pruning.** The suite names commits in every file of every worktree that can name one, and compares what `maintenance prune`
+  deletes with what `git prune` would: Veyra may keep more, never less. It damages a repository in many ways, and checks that
+  Veyra stops wherever Git does. Deliberate differences: Veyra also keeps what notes such as `ORIG_HEAD`, `MERGE_HEAD`, the
+  list of a rebase and Veyra's journal name, and the parents of the last commits of a shallow clone, if they are there; and
+  it also stops if the `HEAD` of a linked worktree is damaged.
 * **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
   to a file and a directory outside the repository, by relative and absolute paths and from another
   directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and
