@@ -310,7 +310,6 @@ fn a_tag_is_shown_with_its_message() {
         &["no-message"],
         &["--stat", "long"],
         &["long", "--", "f"],
-        &["long", "--", "nowhere"],
         &["of-tag", "long", "HEAD"],
         &["HEAD", "v1", "of-file", "of-tree"],
         &["refs/tags/long"],
@@ -325,6 +324,12 @@ fn a_tag_is_shown_with_its_message() {
         assert_eq!(shown(&env, true, args), shown(&env, false, args), "{args:?}");
     }
     assert!(shown(&env, true, &["v1"]).starts_with("tag v1\nTagger: Test User <test@example.com>\nDate:   "));
+    // Not compared with Git: 2.55 also shows a commit that changes nothing in the paths, which 2.56 calls a mistake.
+    let only_tag = shown(&env, true, &["long", "--", "nowhere"]);
+    assert!(
+        only_tag.starts_with("tag long\n") && only_tag.ends_with("\n\nsubject\n\nbody\nof two lines"),
+        "{only_tag}"
+    );
 }
 
 #[test]
