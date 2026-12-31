@@ -186,12 +186,14 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     if repo.merge_head()?.is_some() || repo.pick_in_progress()?.is_some() || args.amend {
         bail!("--split can't be used while merging, cherry-picking or amending");
     }
-    if args.all {
-        repo.add_tracked(&veyra_core::worktree::Pathspec::all())?;
-    }
-    repo.refuse_conflicts("commit")?;
+    // Nothing is staged before the commits are approved.
+    let index = if args.all {
+        repo.flat_index_with_tracked_changes(&veyra_core::worktree::Pathspec::all())?
+    } else {
+        repo.refuse_conflicts("commit")?;
+        repo.flat_index()?
+    };
     let head = repo.flat_head()?;
-    let index = repo.flat_index()?;
     // Files, or hunks of files changed in several places: hunks of one file can go to different commits.
     let units = repo.change_units(&head, &index)?;
     if units.len() < 2 {
@@ -224,14 +226,20 @@ pub(crate) fn split_commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     let trailer = ("Assisted-by".to_owned(), assisted_by(&reply, &settings(&repo)));
     let mut chosen: Vec<&veyra_core::patch::ChangeUnit> = Vec::new();
     let marks = repo.index_marks()?;
+    let (staged, conflicts) = (repo.flat_index()?, repo.index_conflicts()?);
+    let start = repo.head_commit_id()?;
     for (c, ids) in plan.commits.iter().zip(&groups) {
         chosen.extend(units.iter().filter(|u| ids.contains(&u.id)));
         let partial = repo.apply_units(&head, &index, &chosen)?;
         repo.write_index_with_marks(&partial, &Default::default(), &marks, &Default::default())?;
         let message = veyra_core::commit::add_trailers(&c.message, std::slice::from_ref(&trailer));
         if let Err(err) = super::repo::commit(ctx, commit_args_like(&args, message)) {
-            // Put the full staged state back so nothing is lost; earlier commits stay (undoable).
-            repo.write_index_with_marks(&index, &Default::default(), &marks, &Default::default())?;
+            // Put back what was staged. If there are commits already, they stay (undoable), and the rest of the change is
+            // staged, so nothing is lost.
+            match repo.head_commit_id()? == start {
+                true => repo.write_index_with_marks(&staged, &Default::default(), &marks, &conflicts)?,
+                false => repo.write_index_with_marks(&index, &Default::default(), &marks, &Default::default())?,
+            }
             return Err(err);
         }
     }

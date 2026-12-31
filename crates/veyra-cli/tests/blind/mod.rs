@@ -67,8 +67,8 @@ fn rules_that_are_not_checked_out_count() {
 
         env.write("src/leak", "key = ACME-123456\n");
         env.refuses(&["security", "scan"], "", &case);
-        assert!(env.ok(&["analyze"]).contains("own rule"), "{case}");
         env.git(&["add", "src/leak"]);
+        assert!(env.ok(&["analyze"]).contains("own rule"), "{case}");
         env.refuses(&["security", "scan", "--staged"], "", &case);
         env.refuses(&["commit", "-m", "x"], "commit blocked", &case);
         env.refuses(&["commit", "-m", "x", "src/leak"], "commit blocked", &case);
@@ -376,4 +376,48 @@ fn files_that_are_not_scanned_are_named() {
     env.git(&["commit", "-qm", "without"]);
     let out = env.veyra(&["security", "scan"]).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Until the proposed commits are approved, `--split -a` changes nothing, as it says.
+#[test]
+fn a_split_that_is_not_made_stages_nothing() {
+    require_git!();
+    let start = Env::new();
+    let log = fake_ai(&start);
+    start.write("c.txt", "c\n");
+    start.write("a.txt", "a\n");
+    start.commit_file("b.txt", "b\n", "base");
+    start.git(&["add", "."]);
+    start.git(&["commit", "-qm", "others"]);
+    start.write("a.txt", "staged\n");
+    start.git(&["add", "a.txt"]);
+    start.write("a.txt", "new a\n");
+    start.write("b.txt", "new b\n");
+    let state =
+        |env: &Env| (env.git(&["ls-files", "-s"]), env.git(&["log", "--format=%s"]), env.git(&["status", "-s"]));
+    let before = state(&start);
+
+    let env = start.copy();
+    assert!(env.ok(&["commit", "--split", "-a", "--dry-run"]).contains("Would send"));
+    assert_eq!(state(&env), before, "a dry run");
+    // (There is nobody to ask.)
+    env.refuses(&["commit", "--split", "-a"], "", "not approved");
+    assert_eq!(state(&env), before, "not approved");
+    std::fs::create_dir_all(env.repo.join(".git/hooks")).unwrap();
+    write_script(&env.repo.join(".git/hooks/pre-commit"), "exit 1");
+    env.refuses(&["commit", "--split", "-a", "--yes"], "", "a hook refuses");
+    assert_eq!(state(&env), before, "a hook refuses");
+    // A plan that leaves out a file can't be used.
+    let env = start.copy();
+    env.write("c.txt", "new c\n");
+    let before = state(&env);
+    env.refuses(&["commit", "--split", "-a", "--yes"], "nothing was changed", "an unusable plan");
+    assert_eq!(state(&env), before, "an unusable plan");
+
+    let env = start.copy();
+    env.ok(&["commit", "--split", "-a", "--yes"]);
+    assert_eq!(env.git(&["log", "--format=%s", "-2"]), "docs: add b\nfeat: add a\n");
+    assert_eq!(env.git(&["show", "HEAD:a.txt"]) + &env.git(&["show", "HEAD:b.txt"]), "new a\nnew b\n");
+    env.assert_git_clean_and_valid();
+    assert!(log.exists());
 }

@@ -27,7 +27,7 @@ impl Env {
     }
 
     /// `veyra …` fails, and the message has `said` in it.
-    fn refuses(&self, args: &[&str], said: &str, case: &str) {
+    pub(super) fn refuses(&self, args: &[&str], said: &str, case: &str) {
         let out = self.veyra(args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).replace('\\', "/");
         assert!(!out.status.success() && err.contains(said), "{case}: {args:?}: {:?}\n{err}", out.status.code());
