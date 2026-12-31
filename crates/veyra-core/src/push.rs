@@ -12,8 +12,8 @@
 //!    remote is missing.
 //! 4. Read the `report-status` response and update remote-tracking refs for what was accepted.
 //!
-//! The packfile is written without deltas for now (correct, but larger than Git's). Delta
-//! compression via `gix-pack`'s output pipeline is a planned optimisation.
+//! In the packfile, each version of a file is a delta of the one before. The oldest version comes first, and only an object
+//! that is written already, or that the remote has, can be a base. So deltas never go in a circle, also if a file changes back.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -144,6 +144,28 @@ pub enum RefStatus {
     RejectedByRemote(String),
 }
 
+impl RefStatus {
+    /// A fixed name for it, for programs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            RefStatus::UpToDate => "up-to-date",
+            RefStatus::Updated { .. } => "updated",
+            RefStatus::Created => "created",
+            RefStatus::Deleted => "deleted",
+            RefStatus::RejectedLocally(_) => "rejected",
+            RefStatus::RejectedByRemote(_) => "remote-rejected",
+        }
+    }
+
+    /// Why it was refused, here or by the remote.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            RefStatus::RejectedLocally(why) | RefStatus::RejectedByRemote(why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RefResult {
     pub dst: String,
@@ -184,6 +206,8 @@ pub struct PushOutcome {
     pub pack_bytes: u64,
     /// How many objects were sent as deltas.
     pub deltas: usize,
+    /// What the remote wrote about it, line by line, such as the output of its hooks.
+    pub remote_says: Vec<String>,
 }
 
 impl PushOutcome {
@@ -218,20 +242,114 @@ pub fn pkt_line(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What the remote answers to a push.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Report {
+    /// What it says about the objects: `ok`, or what went wrong.
+    unpack: Option<String>,
+    /// What it says about each ref: `Err` is why it refused.
+    refs: BTreeMap<String, Result<(), String>>,
+    /// Text for people, line by line.
+    said: Vec<String>,
+}
+
+impl Report {
+    /// Read the data of pkt-lines. With `side_band`, their first byte says what they are: 1 for the report, which has pkt-lines
+    /// of its own, and 2 or 3 for text.
+    fn read(packets: &[Vec<u8>], side_band: bool) -> Report {
+        let (mut inner, mut text) = (Vec::new(), Vec::new());
+        for packet in packets {
+            match packet.split_first() {
+                _ if !side_band => inner.extend_from_slice(&pkt_line(packet)),
+                Some((1, data)) => inner.extend_from_slice(data),
+                Some((2 | 3, data)) => text.extend_from_slice(data),
+                _ => text.extend_from_slice(packet),
+            }
+        }
+        let mut report = Report::default();
+        let mut rest = &inner[..];
+        while let Some((len, after)) = rest.split_at_checked(4) {
+            let len = std::str::from_utf8(len).ok().and_then(|len| usize::from_str_radix(len, 16).ok()).unwrap_or(0);
+            // (A flush has the length 0.)
+            let Some((line, after)) = len.checked_sub(4).and_then(|len| after.split_at_checked(len)) else { break };
+            rest = after;
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim_end_matches('\n');
+            if let Some(result) = line.strip_prefix("unpack ") {
+                report.unpack = Some(result.to_owned());
+            } else if let Some(name) = line.strip_prefix("ok ") {
+                report.refs.insert(name.to_owned(), Ok(()));
+            } else if let Some(refused) = line.strip_prefix("ng ") {
+                let (name, reason) = refused.split_once(' ').unwrap_or((refused, "rejected"));
+                report.refs.insert(name.to_owned(), Err(reason.to_owned()));
+            }
+        }
+        // A line of progress is written over the one before with `\r`.
+        let text = String::from_utf8_lossy(&text);
+        let lines = text.lines().map(|line| line.trim_end().rsplit('\r').next().unwrap_or_default());
+        report.said = lines.map(str::to_owned).collect();
+        report
+    }
+
+    /// Why `name` isn't on the remote now what it should be, if it isn't.
+    fn refusal(&self, name: &str) -> Option<String> {
+        match (&self.unpack, self.refs.get(name)) {
+            (Some(unpack), _) if unpack != "ok" => Some(format!("the objects can't be unpacked there: {unpack}")),
+            (_, Some(Ok(()))) => None,
+            (_, Some(Err(reason))) => Some(reason.clone()),
+            (_, None) => Some("the remote didn't say what became of it".to_owned()),
+        }
+    }
+}
+
 /// Which objects to send, and good delta bases for them.
 #[derive(Debug, Default)]
 pub struct PackPlan {
+    /// In the order in which they are written. An object can only be a delta of one that comes before it.
     pub objects: Vec<ObjectId>,
     /// Object → the previous version of the same path (a delta base candidate).
     pub base_hints: HashMap<ObjectId, ObjectId>,
     /// Objects the remote is known to have (usable as bases of a thin pack).
     pub remote_has: HashSet<ObjectId>,
+    /// The remote reads deltas that say where in the pack their base is, and not only what it is called (`ofs-delta`).
+    pub offsets: bool,
 }
 
 /// Blobs larger than this are sent whole (deltifying them costs too much memory and time).
 const MAX_DELTA_SOURCE: usize = 32 * 1024 * 1024;
-/// Longest allowed chain of deltas within one pack.
-const MAX_DELTA_DEPTH: u32 = 16;
+/// Longest allowed chain of deltas within one pack (Git's default, too).
+const MAX_DELTA_DEPTH: u32 = 50;
+
+/// An object that is in the pack already.
+struct Written {
+    /// Where it begins.
+    at: u64,
+    /// How many deltas it takes to get it.
+    depth: u32,
+    /// The object that the chain of deltas begins with: in the pack as a whole, or only on the remote.
+    root: ObjectId,
+}
+
+impl PackPlan {
+    /// The object to store `id` as a delta of, if `written` is what the pack has so far.
+    fn base_of(
+        &self,
+        id: &ObjectId,
+        written: &HashMap<ObjectId, Written>,
+        in_pack: &HashSet<ObjectId>,
+    ) -> Option<ObjectId> {
+        let previous = *self.base_hints.get(id)?;
+        let Some(base) = written.get(&previous) else {
+            // What comes later in the pack may be a delta of this one.
+            return (self.remote_has.contains(&previous) && !in_pack.contains(&previous)).then_some(previous);
+        };
+        // The remote looks for a base that isn't in the pack by its name, and adds it. While a chain waits for that, a base
+        // in the pack that is only named counts as missing, too. If the remote has it from other commits (after a
+        // rebase, for example), it would be in the pack twice, which many servers refuse.
+        let seems_missing = !self.offsets && !in_pack.contains(&base.root);
+        Some(if seems_missing || base.depth >= MAX_DELTA_DEPTH { base.root } else { previous })
+    }
+}
 
 fn write_entry_header(w: &mut impl Write, type_code: u8, size: usize) -> std::io::Result<()> {
     // Type in bits 4-6 of the first byte, size as a little-endian base-128 varint.
@@ -248,13 +366,25 @@ fn write_entry_header(w: &mut impl Write, type_code: u8, size: usize) -> std::io
     w.write_all(&header)
 }
 
+/// How far before a delta its base begins (see `gitformat-pack`, "offset encoding"): 7 bits in each byte, the highest first, and
+/// one less in all but the last.
+fn encode_distance(mut distance: u64) -> Vec<u8> {
+    let mut bytes = vec![(distance & 0x7f) as u8];
+    while distance > 0x7f {
+        distance = (distance >> 7) - 1;
+        bytes.push(0x80 | (distance & 0x7f) as u8);
+    }
+    bytes.reverse();
+    bytes
+}
+
 /// Write a version-2 packfile containing `objects` without deltas. Returns the bytes written.
 pub fn write_pack(repo: &Repo, objects: &[ObjectId], out: impl Write) -> Result<u64> {
     let plan = PackPlan { objects: objects.to_vec(), ..Default::default() };
     write_pack_with_deltas(repo, &plan, out).map(|(bytes, _)| bytes)
 }
 
-/// Write a version-2 packfile for `plan`, storing blobs as `REF_DELTA`s against their previous
+/// Write a version-2 packfile for `plan`, storing blobs as deltas against their previous
 /// version when that is much smaller. Bases are either in this pack or on the remote (a "thin"
 /// pack, which receive-pack completes with `index-pack --fix-thin`). Returns (bytes, deltas).
 pub fn write_pack_with_deltas(repo: &Repo, plan: &PackPlan, out: impl Write) -> Result<(u64, usize)> {
@@ -264,7 +394,7 @@ pub fn write_pack_with_deltas(repo: &Repo, plan: &PackPlan, out: impl Write) -> 
     w.write_all(&(u32::try_from(plan.objects.len()).context("too many objects for one pack")?).to_be_bytes())?;
     let level = repo.git.pack_compression().unwrap_or_default();
     let in_pack: HashSet<ObjectId> = plan.objects.iter().copied().collect();
-    let mut depth: HashMap<ObjectId, u32> = HashMap::new();
+    let mut written: HashMap<ObjectId, Written> = HashMap::with_capacity(plan.objects.len());
     let mut deltas = 0usize;
     for id in &plan.objects {
         let object = repo.git.find_object(*id).with_context(|| format!("object {id} is missing locally"))?;
@@ -279,28 +409,36 @@ pub fn write_pack_with_deltas(repo: &Repo, plan: &PackPlan, out: impl Write) -> 
         let mut delta_entry: Option<(ObjectId, Vec<u8>)> = None;
         if object.kind == gix::objs::Kind::Blob
             && object.data.len() <= MAX_DELTA_SOURCE
-            && let Some(base_id) = plan.base_hints.get(id)
-            && (plan.remote_has.contains(base_id) || in_pack.contains(base_id))
-            && depth.get(base_id).copied().unwrap_or(0) < MAX_DELTA_DEPTH
-            && let Ok(base) = repo.git.find_object(*base_id)
+            && let Some(base_id) = plan.base_of(id, &written, &in_pack)
+            && let Ok(base) = repo.git.find_object(base_id)
             && base.kind == gix::objs::Kind::Blob
             && base.data.len() <= MAX_DELTA_SOURCE
             && let Some(delta) = crate::delta::create(&base.data, &object.data)
             && delta.len() < object.data.len() / 2
         {
             debug_assert_eq!(crate::delta::apply(&base.data, &delta).as_deref(), Some(&object.data[..]));
-            delta_entry = Some((*base_id, delta));
+            delta_entry = Some((base_id, delta));
         }
 
+        let mut entry = Written { at: w.written, depth: 0, root: *id };
         match delta_entry {
             Some((base_id, delta)) => {
-                write_entry_header(&mut w, 7, delta.len())?;
-                w.write_all(base_id.as_bytes())?;
+                let base = written.get(&base_id);
+                match base.filter(|_| plan.offsets) {
+                    Some(base) => {
+                        write_entry_header(&mut w, 6, delta.len())?;
+                        w.write_all(&encode_distance(entry.at - base.at))?;
+                    }
+                    None => {
+                        write_entry_header(&mut w, 7, delta.len())?;
+                        w.write_all(base_id.as_bytes())?;
+                    }
+                }
                 let mut deflate = gix::zlib::stream::deflate::Write::new(&mut w, level);
                 deflate.write_all(&delta)?;
                 deflate.flush()?;
                 drop(deflate);
-                depth.insert(*id, depth.get(&base_id).copied().unwrap_or(0) + 1);
+                (entry.depth, entry.root) = base.map_or((1, base_id), |base| (base.depth + 1, base.root));
                 deltas += 1;
             }
             None => {
@@ -311,11 +449,32 @@ pub fn write_pack_with_deltas(repo: &Repo, plan: &PackPlan, out: impl Write) -> 
                 drop(deflate);
             }
         }
+        written.insert(*id, entry);
     }
     let digest = std::mem::replace(&mut w.hasher, gix::hash::hasher(repo.object_hash())).try_finalize()?;
     w.inner.write_all(digest.as_bytes())?;
     w.inner.flush()?;
     Ok((w.written + digest.as_bytes().len() as u64, deltas))
+}
+
+/// `commits`, sorted so that none comes before its parents. `parents` has those of each.
+fn parents_first(commits: &[ObjectId], parents: &HashMap<ObjectId, Vec<ObjectId>>) -> Vec<ObjectId> {
+    let mut sorted = Vec::with_capacity(commits.len());
+    let mut done = HashSet::new();
+    let mut waiting = commits.to_vec();
+    while let Some(id) = waiting.last().copied() {
+        let before = waiting.len();
+        if !done.contains(&id) {
+            waiting.extend(parents[&id].iter().filter(|p| parents.contains_key(*p) && !done.contains(*p)));
+        }
+        if waiting.len() == before {
+            waiting.pop();
+            if done.insert(id) {
+                sorted.push(id);
+            }
+        }
+    }
+    sorted
 }
 
 impl Repo {
@@ -366,21 +525,19 @@ impl Repo {
             .collect();
         let walk = self.git.rev_walk(commit_wants).with_hidden(hidden.iter().copied()).all()?;
         let mut new_commits = Vec::new();
-        let mut new_set = HashSet::new();
+        let mut parents = HashMap::new();
         for info in walk {
             let info = info.map_err(|e| anyhow!("history traversal failed: {e}"))?;
-            new_set.insert(info.id);
+            parents.insert(info.id, self.commit_info(info.id)?.parents);
             new_commits.push(info.id);
         }
 
         // Everything in the trees of commits the remote already has (the boundary) is known there.
         let mut known: HashSet<ObjectId> = HashSet::new();
         let mut boundary: Vec<ObjectId> = Vec::new();
-        for c in &new_commits {
-            for p in self.commit_info(*c)?.parents {
-                if !new_set.contains(&p) && self.git.has_object(p) {
-                    boundary.push(p);
-                }
+        for p in new_commits.iter().flat_map(|c| &parents[c]) {
+            if !parents.contains_key(p) && self.git.has_object(*p) {
+                boundary.push(*p);
             }
         }
         boundary.sort();
@@ -393,7 +550,8 @@ impl Repo {
 
         seen.extend(known.iter().copied());
         let mut base_hints = HashMap::new();
-        for c in &new_commits {
+        // The oldest commits come first, so that the previous version of a file is in the pack before the next one.
+        for c in &parents_first(&new_commits, &parents) {
             if seen.insert(*c) {
                 out.push(*c);
             }
@@ -419,7 +577,7 @@ impl Repo {
                 }
             }
         }
-        Ok(PackPlan { objects: out, base_hints, remote_has: known })
+        Ok(PackPlan { objects: out, base_hints, remote_has: known, offsets: false })
     }
 
     /// Add `tree` and everything below it to `out`, skipping objects already in `seen`.
@@ -507,6 +665,10 @@ impl Repo {
             haves: remote_refs.values().copied().collect(),
             atomic: has_cap("atomic"),
             quiet: has_cap("quiet"),
+            // (Without `quiet`, the remote may write progress while nobody reads it yet, until it can't go on.)
+            side_band: has_cap("side-band-64k") && has_cap("quiet"),
+            offsets: has_cap("ofs-delta"),
+            thin: !has_cap("no-thin"),
             outcome: PushOutcome {
                 remote: remote_name.to_owned(),
                 url: url_display,
@@ -579,6 +741,12 @@ pub struct PushPlan<'repo> {
     /// The remote can do all of it or nothing.
     atomic: bool,
     quiet: bool,
+    /// The remote can send text for people next to its report.
+    side_band: bool,
+    /// See [`PackPlan::offsets`].
+    offsets: bool,
+    /// The remote completes packs with deltas of what it has.
+    thin: bool,
     outcome: PushOutcome,
 }
 
@@ -632,7 +800,11 @@ impl PushPlan<'_> {
 
         // ---- objects --------------------------------------------------------------------
         let wants: Vec<ObjectId> = commands.iter().filter_map(|c| c.new).collect();
-        let plan = if wants.is_empty() { PackPlan::default() } else { repo.pack_plan(&wants, &self.haves)? };
+        let mut plan = if wants.is_empty() { PackPlan::default() } else { repo.pack_plan(&wants, &self.haves)? };
+        plan.offsets = self.offsets;
+        if !self.thin {
+            plan.remote_has.clear();
+        }
 
         // ---- send -----------------------------------------------------------------------
         let null = ObjectId::null(repo.object_hash());
@@ -647,6 +819,9 @@ impl PushPlan<'_> {
         }
         if self.quiet {
             capabilities.push("quiet".into());
+        }
+        if self.side_band {
+            capabilities.push("side-band-64k".into());
         }
         capabilities.push(format!("agent=veyra/{}", env!("CARGO_PKG_VERSION")));
         for (i, RefResult { old, new, dst, .. }) in commands.iter().enumerate() {
@@ -669,37 +844,31 @@ impl PushPlan<'_> {
         drop(writer);
 
         // ---- report-status ----------------------------------------------------------------
-        let mut statuses: BTreeMap<String, Result<(), String>> = BTreeMap::new();
-        let mut line = String::new();
-        let mut unpack_error = None;
+        let mut packets = Vec::new();
+        let mut broken = None;
         loop {
-            line.clear();
-            let n =
-                reader.readline_str(&mut line).context("the remote closed the connection before reporting status")?;
-            if n == 0 {
+            match reader.readline() {
+                Some(Ok(Ok(line))) => packets.push(line.as_slice().unwrap_or_default().to_vec()),
+                Some(Ok(Err(err))) => broken = Some(anyhow!("{err}")),
+                Some(Err(err)) => broken = Some(err.into()),
+                None => break,
+            }
+            if broken.is_some() {
                 break;
             }
-            let text = line.trim_end_matches('\n');
-            if let Some(rest) = text.strip_prefix("unpack ") {
-                if rest != "ok" {
-                    unpack_error = Some(rest.to_owned());
-                }
-            } else if let Some(r) = text.strip_prefix("ok ") {
-                statuses.insert(r.to_owned(), Ok(()));
-            } else if let Some(rest) = text.strip_prefix("ng ") {
-                let (r, reason) = rest.split_once(' ').unwrap_or((rest, "rejected"));
-                statuses.insert(r.to_owned(), Err(reason.to_owned()));
-            }
         }
-        if let Some(err) = unpack_error {
-            bail!("the remote failed to unpack the objects: {err}");
+        let report = Report::read(&packets, self.side_band);
+        if report.unpack.is_none() && report.refs.is_empty() {
+            let mut what = "the remote closed the connection before reporting status".to_owned();
+            report.said.iter().for_each(|line| what += &format!("\n  remote: {}", line.escape_debug()));
+            return Err(broken.map_or_else(|| anyhow!("{what}"), |err| err.context(what.clone())));
         }
-
         for result in outcome.results.iter_mut().filter(|r| r.is_change()) {
-            if let Some(Err(reason)) = statuses.get(&result.dst) {
-                result.status = RefStatus::RejectedByRemote(reason.clone());
+            if let Some(reason) = report.refusal(&result.dst) {
+                result.status = RefStatus::RejectedByRemote(reason);
             }
         }
+        outcome.remote_says = report.said;
         Ok(())
     }
 }
@@ -868,6 +1037,191 @@ mod tests {
     fn pkt_lines_have_a_hex_length_prefix() {
         assert_eq!(pkt_line(b"a\n"), b"0006a\n");
         assert_eq!(pkt_line(b""), b"0004");
+    }
+
+    /// As `gitformat-pack` has them, also where one more byte is needed.
+    #[test]
+    fn distances_in_a_pack() {
+        for (distance, bytes) in [
+            (1, &[1][..]),
+            (127, &[0x7f]),
+            (128, &[0x80, 0]),
+            (255, &[0x80, 0x7f]),
+            (256, &[0x81, 0]),
+            (16_511, &[0xff, 0x7f]),
+            (16_512, &[0x80, 0x80, 0]),
+        ] {
+            assert_eq!(encode_distance(distance), bytes, "{distance}");
+        }
+    }
+
+    #[test]
+    fn commits_come_after_their_parents() {
+        let id = |c: char| ObjectId::from_hex(c.to_string().repeat(40).as_bytes()).unwrap();
+        // `f` merges `e` and `a`, and `b` to `e` are a long way from `a` to `f`. `0` isn't one of them.
+        let parents: HashMap<ObjectId, Vec<ObjectId>> = ["a0", "ba", "cb", "dc", "ed", "fae"]
+            .iter()
+            .map(|names| (id(names.chars().next().unwrap()), names.chars().skip(1).map(id).collect()))
+            .collect();
+        for commits in ["faedcb", "feadcb", "abcdef", "bdface"] {
+            let commits: Vec<ObjectId> = commits.chars().map(id).collect();
+            assert_eq!(parents_first(&commits, &parents), "abcdef".chars().map(id).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn reports_of_the_remote() {
+        let read = |packets: &[&[u8]], side_band| {
+            Report::read(&packets.iter().map(|p| p.to_vec()).collect::<Vec<_>>(), side_band)
+        };
+        let plain = read(&[b"unpack ok\n", b"ok refs/heads/a\n", b"ng refs/heads/b hook declined\n"], false);
+        assert_eq!(plain.refusal("refs/heads/a"), None);
+        assert_eq!(plain.refusal("refs/heads/b").as_deref(), Some("hook declined"));
+        assert!(plain.refusal("refs/heads/c").unwrap().contains("didn't say"));
+        assert!(plain.said.is_empty());
+
+        // The report and the text come in pieces of any size.
+        let packets: &[&[u8]] = &[
+            b"\x02Checking:  50%\rChecking: 100%, done.\nmain is ",
+            b"\x01000eunpack ok\n0014ok refs/he",
+            b"\x02closed\n\nask someone",
+            b"\x01",
+            b"\x01ads/a\n0022ng refs/heads/b hook declined\n0000",
+        ];
+        let report = read(packets, true);
+        assert_eq!(report.said, ["Checking: 100%, done.", "main is closed", "", "ask someone"]);
+        assert_eq!((report.unpack, report.refs), (plain.unpack, plain.refs));
+
+        let failed = read(&[b"\x01001aunpack index-pack died0022ng refs/heads/a unpacker error0000"], true);
+        assert!(failed.refusal("refs/heads/a").unwrap().ends_with("index-pack died"));
+        for nonsense in [&b"\x01"[..], b"\x010003", b"\x01zzzz", b"\x01ffff", b"\x01000", b""] {
+            assert_eq!(read(&[nonsense], true), Report::default(), "{nonsense:?}");
+        }
+    }
+
+    /// The base of each object in the pack for `plan` that is a delta.
+    fn bases(repo: &Repo, plan: &PackPlan) -> HashMap<ObjectId, ObjectId> {
+        let mut pack = Vec::new();
+        let (bytes, deltas) = write_pack_with_deltas(repo, plan, &mut pack).unwrap();
+        assert_eq!(bytes as usize, pack.len());
+        let (mut at, mut places, mut bases) = (12, HashMap::new(), HashMap::new());
+        for id in &plan.objects {
+            places.insert(at, *id);
+            let (start, kind) = (at, pack[at] >> 4 & 7);
+            while pack[at] & 0x80 != 0 {
+                at += 1;
+            }
+            at += 1;
+            match kind {
+                6 => {
+                    let mut distance = usize::from(pack[at] & 0x7f);
+                    while pack[at] & 0x80 != 0 {
+                        at += 1;
+                        distance = ((distance + 1) << 7) | usize::from(pack[at] & 0x7f);
+                    }
+                    at += 1;
+                    assert!(plan.offsets);
+                    bases.insert(*id, places[&(start - distance)]);
+                }
+                7 => {
+                    bases.insert(*id, ObjectId::try_from(&pack[at..at + 20]).unwrap());
+                    at += 20;
+                }
+                _ => {}
+            }
+            let mut inflate = gix::zlib::Decompress::new();
+            let mut out = vec![0; 1 << 20];
+            inflate.decompress(&pack[at..], &mut out, gix::zlib::FlushDecompress::None).unwrap();
+            at += inflate.total_in() as usize;
+        }
+        assert_eq!((at + 20, bases.len()), (pack.len(), deltas));
+        bases
+    }
+
+    /// The remote can put together every object of the pack for `plan`: each chain of deltas ends, not too far away, at an
+    /// object that is whole in the pack, or that the remote has. Returns how many objects are deltas.
+    fn check_chains(repo: &Repo, plan: &PackPlan) -> usize {
+        let bases = bases(repo, plan);
+        for id in &plan.objects {
+            let chain: Vec<_> = std::iter::successors(Some(*id), |id| bases.get(id).copied()).take(100).collect();
+            assert!(chain.len() <= MAX_DELTA_DEPTH as usize + 1, "{chain:?}");
+            let end = chain.last().unwrap();
+            assert!(plan.objects.contains(end) || plan.remote_has.contains(end), "{chain:?}");
+            // The remote looks for the bases that aren't in the pack by their names. If it has the base of a delta that
+            // waits for another one, it adds it to the pack, which has it already.
+            if !plan.offsets && !plan.objects.contains(end) {
+                assert!(chain.len() <= 2, "{chain:?}");
+            }
+        }
+        bases.len()
+    }
+
+    fn text(line: usize) -> String {
+        (0..300).map(|i| if i == 150 { format!("this is {line}\n") } else { format!("line {i}\n") }).collect()
+    }
+
+    /// Whatever the hints say: no circle, and nothing that isn't there.
+    #[test]
+    fn hints_for_deltas_that_go_in_a_circle() {
+        let fx = Fixture::new();
+        let blobs: Vec<ObjectId> = (0..5).map(|n| fx.repo.git.write_blob(text(n)).unwrap().detach()).collect();
+        let far = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();
+        // The objects of the pack, `<object><base>` for each hint, what the remote has, and how many deltas there can be.
+        for (objects, hints, remote_has, deltas) in [
+            ("01", "01 10", "", 1),
+            ("10", "01 10", "", 1),
+            ("012", "01 12 20", "", 1),
+            ("210", "01 12 20", "", 2),
+            ("0123", "10 21 32 03", "", 3),
+            ("0", "00", "", 0),
+            // On the remote, or nowhere.
+            ("012", "03 10 21", "3", 3),
+            ("01", "04 10", "", 1),
+            ("0", "0-", "-", 0),
+            // In the pack, although the remote has it.
+            ("01", "01", "1", 0),
+            ("10", "01", "1", 1),
+        ] {
+            let ids = |names: &str| {
+                names.bytes().map(|b| if b == b'-' { far } else { blobs[(b - b'0') as usize] }).collect::<Vec<_>>()
+            };
+            for offsets in [false, true] {
+                let plan = PackPlan {
+                    objects: ids(objects),
+                    base_hints: hints.split(' ').map(|hint| (ids(hint)[0], ids(hint)[1])).collect(),
+                    remote_has: ids(remote_has).into_iter().collect(),
+                    offsets,
+                };
+                assert_eq!(check_chains(&fx.repo, &plan), deltas, "{objects}: {hints} ({offsets})");
+            }
+        }
+    }
+
+    /// Each version is a delta of the one before, the oldest one of what the remote has, and a file that changes back costs
+    /// nothing. Every now and then, a chain of deltas starts again.
+    #[test]
+    fn every_version_of_a_file_is_a_delta_that_ends_somewhere() {
+        for (first, versions, deltas) in [
+            (0, vec![1, 0, 1], 1),
+            (0, vec![1, 2, 1], 2),
+            (0, vec![1, 2, 3, 1, 3, 2, 0], 3),
+            (0, (1..=60).collect(), 60),
+        ] {
+            let fx = Fixture::new();
+            let base = fx.commit(&[("f", &text(first))]);
+            let mut tip = base;
+            for version in &versions {
+                tip = fx.commit(&[("f", &text(*version))]);
+            }
+            let mut plan = fx.repo.pack_plan(&[tip], &[base]).unwrap();
+            // A new file in the history has nothing before it.
+            let mut from_the_start = fx.repo.pack_plan(&[tip], &[]).unwrap();
+            for offsets in [false, true] {
+                (plan.offsets, from_the_start.offsets) = (offsets, offsets);
+                assert_eq!(check_chains(&fx.repo, &plan), deltas, "{versions:?} ({offsets})");
+                assert_eq!(check_chains(&fx.repo, &from_the_start), deltas, "{versions:?} ({offsets})");
+            }
+        }
     }
 
     #[test]

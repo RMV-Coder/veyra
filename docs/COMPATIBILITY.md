@@ -73,6 +73,10 @@ and what is not supported yet.
   (`--force-with-lease=<ref>[:<expected>]`), one or several, by short and full names, with commits, tags, other expressions and
   nothing as what is expected, and with `--no-force-with-lease`. Deliberate differences: together with `--force` or `+`, the
   lease still counts, while Git forgets about it. And Veyra warns if a lease is for something that isn't pushed.
+* **What a push sends.** The suite pushes files that change and change back, are renamed there and back or swap, branches that
+  were rebased after a push, a file with 240 versions, and branches of random histories with merges, to repositories
+  that check all objects (`receive.fsckObjects`), keep the packs or unpack them, and read deltas with or without offsets. Then
+  `git fsck` has to find everything in order, no pack may have an object twice, and no chain of deltas may be longer than 50.
 * **Names in a push.** The suite pushes and deletes with short and full names (`x`, `heads/x`, `tags/x`, `refs/heads/x`,
   `HEAD`, a commit id, `x~1` and others) while the remote or the repository has a branch, a tag, both or neither of that
   name. It pushes and deletes several branches and tags at once, with one name among them that doesn't exist, is given twice

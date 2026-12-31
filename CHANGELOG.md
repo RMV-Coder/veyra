@@ -34,6 +34,20 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   bisecting. That worktree then had no commits any more, until `veyra undo`. `-d` and `-D` refuse it now, as in Git, and
   `branch cleanup` keeps it and says so.
 - `maintenance prune --dry-run` lists all objects that it would delete, not only the first 20.
+- **Fixed: some pushes were refused every time, with "the remote failed to unpack the objects" or, from GitHub, just "failed".**
+  Two kinds of branches were affected, since 1.1.0. In the first, a file had changed and changed back (also by a revert, a
+  rename there and back, or two files that swapped). `push` sends each version of a file as a change of the one before, and
+  with these files the changes went in a circle, so no remote could read them. The second is a branch that was rebased or
+  amended after a push. The remote still had the versions from the old commits, added them to the pack a second time, and
+  refused that if it checks what it gets, as GitHub seems to do. Now a version is only sent as a change of something that comes
+  before it in the pack, or that the remote has. **Nothing was damaged,** neither here nor on the remote, and `git push` of the
+  same branch was the way around it.
+- **Fixed:** a file with many versions was sent as one long chain of changes, which made it slow to read on the remote. A chain
+  has 50 of them at most now, as in Git.
+- **Fixed:** if the remote refuses a push, `push` says `[remote rejected]`, as Git does, and shows what the remote wrote about
+  it (`remote: …`), such as the output of a hook, which was lost. With `--json`, each ref has a `result` (`created`, `updated`,
+  `up-to-date`, `deleted`, `rejected` or `remote-rejected`) and a `reason`, and `remote_says` has the lines of the remote.
+  `status` is still there as it was. If the remote says nothing about a ref, it doesn't count as pushed any more.
 
 ## 1.4.1
 

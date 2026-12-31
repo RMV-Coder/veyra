@@ -358,8 +358,9 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
             "refs": outcome.results.iter().map(|r| json!({
                 "ref": r.dst, "source": r.src_label,
                 "old": r.old.map(|o| o.to_string()), "new": r.new.map(|n| n.to_string()),
-                "status": format!("{:?}", r.status),
+                "status": format!("{:?}", r.status), "result": r.status.name(), "reason": r.status.reason(),
             })).collect::<Vec<_>>(),
+            "remote_says": outcome.remote_says,
         }));
     } else {
         // With `-q`, only what went wrong.
@@ -386,9 +387,8 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
                     format!("{}...{}", short(r.old), short(r.new))
                 )),
                 RefStatus::Deleted => ui::red(&format!(" - {:<17} {dst}", "[deleted]")),
-                RefStatus::RejectedLocally(why) | RefStatus::RejectedByRemote(why) => {
-                    ui::red(&format!(" ! {:<17} {arrow} ({why})", "[rejected]"))
-                }
+                RefStatus::RejectedLocally(why) => ui::red(&format!(" ! {:<17} {arrow} ({why})", "[rejected]")),
+                RefStatus::RejectedByRemote(why) => ui::red(&format!(" ! {:<17} {arrow} ({why})", "[remote rejected]")),
             };
             anstream::println!("{line}");
         }
@@ -435,6 +435,16 @@ pub fn push(ctx: &Ctx, args: PushArgs) -> Result<()> {
     if !outcome.all_succeeded() {
         if outcome.results.iter().any(|r| matches!(&r.status, RefStatus::RejectedLocally(w) if w.starts_with("non-fast-forward") || w.starts_with("fetch first"))) {
             ui::hint("the remote has commits you don't have: `veyra pull`, then push again");
+        }
+        if outcome.results.iter().any(|r| matches!(r.status, RefStatus::RejectedByRemote(_))) {
+            for line in &outcome.remote_says {
+                let line = anstream::adapter::strip_str(line).to_string();
+                anstream::eprintln!("remote: {}", line.replace(|c: char| c.is_control() && c != '\t', ""));
+            }
+            ui::hint(&format!(
+                "'{remote_name}' itself refused this. Its hooks or its rules, for a protected branch, for example, can be \
+                 the reason. If `git push` can do it, please report that as a mistake in Veyra"
+            ));
         }
         return Err(crate::Reported.into());
     }

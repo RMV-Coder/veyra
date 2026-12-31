@@ -2245,11 +2245,15 @@ fn stash_pop_with_conflicts_keeps_the_entry() {
 fn install_hook(env: &Env, name: &str, body: &str) {
     let path = env.repo.join(".git").join("hooks").join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    write_script(&path, body);
+}
+
+fn write_script(path: &std::path::Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 
@@ -2849,6 +2853,280 @@ fn incremental_pushes_send_deltas() {
     assert!(bytes < 4_000, "an incremental push of a one-line edit should be tiny, was {bytes} bytes");
     git_in(&env, &bare, &["fsck", "--strict", "--no-dangling"]);
     assert_eq!(git_in(&env, &bare, &["show", "main:big.txt"]), edited, "the remote reconstructed the delta exactly");
+}
+
+/// 400 lines, of which one is `version`. So a version is worth sending as a change of another one.
+fn long_file(version: &str) -> String {
+    (0..400).map(|i| if i == 200 { format!("{version}\n") } else { format!("line {i}\n") }).collect()
+}
+
+/// `origin` as a server that checks all objects. It keeps the packs it gets, with what it had to add, or unpacks them.
+fn strict_origin(env: &Env, keeps_packs: bool) -> PathBuf {
+    let bare = bare_origin(env);
+    git_in(env, &bare, &["config", "receive.fsckObjects", "true"]);
+    git_in(env, &bare, &["config", "receive.unpackLimit", if keeps_packs { "1" } else { "10000" }]);
+    bare
+}
+
+/// `branch` arrived on the remote, everything there is sound, and no pack has an object twice. Returns how many deltas it takes
+/// at most to get an object.
+fn arrived(env: &Env, bare: &std::path::Path, branch: &str) -> usize {
+    assert_eq!(git_in(env, bare, &["rev-parse", branch]), env.git(&["rev-parse", branch]), "{branch}");
+    git_in(env, bare, &["fsck", "--strict", "--no-dangling"]);
+    let mut longest = 0;
+    for file in std::fs::read_dir(bare.join("objects/pack")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_none_or(|ext| ext != "idx") {
+            continue;
+        }
+        // <id> <type> <size> <size in the pack> <offset>, and for a delta its depth and its base.
+        let objects = git_in(env, bare, &["verify-pack", "-v", file.to_str().unwrap()]);
+        let objects: Vec<Vec<&str>> = objects.lines().map(|line| line.split_whitespace().collect()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for object in objects.iter().filter(|object| object[0].len() == 40) {
+            assert!(seen.insert(object[0]), "{} is there twice", object[0]);
+            longest = longest.max(object.get(5).map_or(0, |depth| depth.parse().unwrap()));
+        }
+    }
+    longest
+}
+
+/// Commit after commit, `<file>=<version>` for each file that changes and `!<file>` for one that goes away. `mark` makes the
+/// versions different from those of other branches.
+fn commit_versions(env: &Env, mark: &str, commits: &[&str]) {
+    for commit in commits {
+        for change in commit.split(' ') {
+            match change.split_once('=') {
+                Some((file, version)) => env.write(file, &long_file(&format!("{version} {mark}"))),
+                None => std::fs::remove_file(env.repo.join(&change[1..])).unwrap(),
+            }
+        }
+        env.git(&["add", "-A"]);
+        env.git(&["commit", "-qm", commit]);
+    }
+}
+
+/// Histories in which a delta of the previous version would go in a circle.
+const CHANGED_BACK: &[&[&str]] = &[
+    &["f=a", "f=b", "f=a"],
+    &["f=a", "f=b", "f=c", "f=a", "f=c"],
+    &["f=a g=b", "f=b g=a", "f=a g=b"],
+    &["f=a g=b", "f=b g=c", "f=c g=a"],
+    &["g=a", "!g h=b", "!h g=a"],
+    &["g=a", "!g h=b", "!h k=c", "!k g=a"],
+];
+
+/// Each version was a delta of the one before, in a circle, so the remote couldn't make sense of any of them.
+#[test]
+fn files_that_change_back_can_be_pushed() {
+    require_git!();
+    for keeps_packs in [false, true] {
+        let env = Env::new();
+        let bare = strict_origin(&env, keeps_packs);
+        commit_versions(&env, "", &["f=0"]);
+        env.git(&["push", "-q", "origin", "main"]);
+        for (i, commits) in CHANGED_BACK.iter().enumerate() {
+            let branch = format!("w{i}");
+            env.git(&["switch", "-qc", &branch, "main"]);
+            commit_versions(&env, &branch, commits);
+            env.ok(&["push", "origin", &branch]);
+            arrived(&env, &bare, &branch);
+        }
+        // The two sides of a merge have the same versions in another order.
+        env.git(&["switch", "-qc", "side", "main"]);
+        commit_versions(&env, "", &["k=x", "k=y", "k=z"]);
+        env.git(&["switch", "-qc", "merged", "main"]);
+        commit_versions(&env, "", &["k=z", "k=y"]);
+        env.git(&["merge", "-q", "-X", "theirs", "-m", "merge", "side"]);
+        env.ok(&["push", "origin", "merged"]);
+        arrived(&env, &bare, "merged");
+    }
+}
+
+/// After a rebase, the remote has the versions from the old commits already. It took them for what the deltas are missing, and so
+/// had them twice in the pack, which it refuses if it checks the objects, as GitHub seems to do.
+#[test]
+fn a_rebased_branch_can_be_pushed_to_a_remote_that_has_its_files() {
+    require_git!();
+    // (Without `ofs-delta`, the remote reads no deltas that say where in the pack their base is.)
+    for (keeps_packs, reads_offsets) in [(true, true), (false, false), (true, false)] {
+        let env = Env::new();
+        let bare = strict_origin(&env, keeps_packs);
+        if !reads_offsets {
+            git_in(&env, &bare, &["config", "repack.useDeltaBaseOffset", "false"]);
+        }
+        commit_versions(&env, "", &["f=0"]);
+        let histories: Vec<&[&str]> = [&["f=a", "f=b", "f=c"][..]].iter().chain(CHANGED_BACK).copied().collect();
+        let branches: Vec<_> = (0..histories.len()).map(|i| format!("w{i}")).collect();
+        for (branch, commits) in branches.iter().zip(histories) {
+            env.git(&["switch", "-qc", branch, "main"]);
+            commit_versions(&env, branch, commits);
+        }
+        env.git(&["push", "-q", "--all", "origin"]);
+        env.git(&["switch", "-q", "main"]);
+        commit_versions(&env, "", &["other=1"]);
+        env.git(&["push", "-q", "origin", "main"]);
+        for branch in &branches {
+            env.git(&["rebase", "-q", "main", branch]);
+            env.ok(&["push", "--force-with-lease", "origin", branch]);
+            arrived(&env, &bare, branch);
+        }
+    }
+}
+
+/// The ids of new commits, which `git fast-import` makes of `history`.
+fn import(env: &Env, history: &str) -> Vec<String> {
+    let [input, marks] = ["history", "marks"].map(|name| env.home.join(name));
+    std::fs::write(&input, history).unwrap();
+    let mut git = git_cmd(env, &["fast-import", "--quiet", &format!("--export-marks={}", marks.display())]);
+    git.stdin(std::fs::File::open(&input).unwrap());
+    run_ok(git, "git fast-import");
+    // `:<number> <id>`, in any order.
+    let marks = std::fs::read_to_string(&marks).unwrap();
+    let mut marks: Vec<(usize, &str)> =
+        marks.lines().map(|line| line[1..].split_once(' ').unwrap()).map(|(n, id)| (n.parse().unwrap(), id)).collect();
+    marks.sort();
+    marks.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+/// What makes `git fast-import` commit number `n` with these parents, in which `files` have these versions.
+fn import_commit(n: usize, parents: &[usize], files: &[(&str, String)]) -> String {
+    let mut out =
+        format!("commit refs/heads/any\nmark :{n}\ncommitter T <t@example.com> {} +0000\ndata 0\n", 1_700_000_000 + n);
+    for (parent, command) in parents.iter().zip(["from", "merge"]) {
+        out += &format!("{command} :{parent}\n");
+    }
+    for (file, version) in files {
+        let content = long_file(version);
+        out += &format!("M 100644 inline {file}\ndata {}\n{content}\n", content.len());
+    }
+    out + "\n"
+}
+
+/// A file with many versions is sent as deltas of deltas, but the chain ends somewhere: at an object that is sent whole, or that
+/// the remote has.
+#[test]
+fn a_long_history_is_pushed_in_short_chains_of_deltas() {
+    require_git!();
+    let env = Env::new();
+    let bare = strict_origin(&env, true);
+    let parents = |n| if n > 1 { vec![n - 1] } else { Vec::new() };
+    let history: String = (1..=240).map(|n| import_commit(n, &parents(n), &[("f", n.to_string())])).collect();
+    let commits = import(&env, &history);
+    for (branch, commit) in [("first", &commits[119]), ("rest", &commits[239])] {
+        env.git(&["branch", branch, commit]);
+        let out: serde_json::Value = serde_json::from_str(&env.ok(&["push", "--json", "origin", branch])).unwrap();
+        let depth = arrived(&env, &bare, branch);
+        assert!((10..=50).contains(&depth), "{branch}: {depth}");
+        // For each version a commit, a tree and a delta, and the file is hardly ever sent as a whole.
+        let bytes = out["bytes"].as_u64().unwrap();
+        assert!(bytes < 120 * 300 + 2 * long_file("0").len() as u64, "{branch}: {bytes}");
+    }
+}
+
+/// Branches of random commits, with one or two parents, in which a few files get one of a few versions.
+#[test]
+fn branches_of_any_history_can_be_pushed() {
+    require_git!();
+    for seed in 1..=4u64 {
+        let env = Env::new();
+        let bare = strict_origin(&env, seed % 2 == 0);
+        if seed > 2 {
+            git_in(&env, &bare, &["config", "repack.useDeltaBaseOffset", "false"]);
+        }
+        let mut state = seed;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let mut history = String::new();
+        for n in 1..=60 {
+            let mut parents = Vec::new();
+            if n > 1 {
+                // (More often one of the last commits, so that there are long branches.)
+                parents.push(n - 1 - random(n - 1).min(random(n - 1)));
+                let second = 1 + random(n - 1);
+                if random(4) == 0 && second != parents[0] {
+                    parents.push(second);
+                }
+            }
+            let files: Vec<_> =
+                (0..=random(2)).map(|_| (["f", "g", "dir/h"][random(3)], random(5).to_string())).collect();
+            history += &import_commit(n, &parents, &files);
+        }
+        let commits = import(&env, &history);
+        for step in 0..5 {
+            let branch = format!("b{}", random(3));
+            env.git(&["update-ref", &format!("refs/heads/{branch}"), &commits[random(commits.len())]]);
+            let out = env.veyra(&["push", "--force", "origin", &branch]).output().unwrap();
+            assert!(out.status.success(), "seed {seed}, step {step}: {out:?}");
+            arrived(&env, &bare, &branch);
+        }
+    }
+}
+
+/// Git says `[rejected]` if it doesn't even try, and `[remote rejected]` if the remote said no.
+#[test]
+fn a_push_says_when_the_remote_refuses_and_why() {
+    require_git!();
+    let env = Env::new();
+    let bare = bare_origin(&env);
+    env.commit_file("a", "1\n", "one");
+    env.ok(&["push", "origin", "main"]);
+    env.ok(&["branch", "x"]);
+    env.commit_file("a", "2\n", "two");
+    let hook = bare.join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    write_script(
+        &hook,
+        r"[ $1 = refs/heads/main ] || exit 0
+printf 'main is '; echo 'closed'
+printf '\033[31mreally\033[0m\007\n' >&2
+exit 1",
+    );
+    git_in(&env, &bare, &["config", "receive.advertiseAtomic", "false"]);
+    let push = |args: &[&str]| {
+        let out = env.veyra(&[&["push"], args].concat()).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    let [out, err] = push(&["origin", "main", "x"]);
+    assert!(out.contains(" ! [remote rejected] main -> main ("), "{out}");
+    assert!(out.contains(" * [new branch]      x -> x"), "{out}");
+    assert!(err.contains("remote: main is closed\n") && err.contains("remote: really\n"), "{err:?}");
+    assert!(err.contains("hint: 'origin' itself refused this"), "{err}");
+    let head = git_in(&env, &bare, &["rev-parse", "main"]);
+    assert_eq!(head, env.git(&["rev-parse", "origin/main"]));
+
+    let [out, _] = push(&["--json", "origin", "main", "x"]);
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let (main, x) = (&out["refs"][0], &out["refs"][1]);
+    assert_eq!((&main["result"], &x["result"]), (&"remote-rejected".into(), &"up-to-date".into()), "{out}");
+    let why = main["reason"].as_str().unwrap();
+    assert!(!why.is_empty() && x["reason"].is_null(), "{out}");
+    assert_eq!(main["status"], format!("RejectedByRemote({why:?})"), "scripts may read this");
+    assert_eq!(out["remote_says"][0], "main is closed");
+
+    // Refused here.
+    env.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    env.git(&["commit", "-q", "--amend", "-m", "other"]);
+    let [out, err] = push(&["origin", "main"]);
+    assert!(out.contains(" ! [rejected]        main -> main (non-fast-forward"), "{out}");
+    assert!(!err.contains("itself refused"), "{err}");
+    let [out, _] = push(&["--json", "origin", "main"]);
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["refs"][0]["result"], "rejected", "{out}");
+
+    // The remote doesn't take the objects.
+    git_in(&env, &bare, &["config", "receive.maxInputSize", "20"]);
+    env.git(&["branch", "big"]);
+    let [out, err] = push(&["origin", "big"]);
+    assert!(out.contains(" ! [remote rejected] big -> big (the objects can't be unpacked there: "), "{out}");
+    assert!(err.contains("remote: "), "{err}");
+    let [out, _] = push(&["--json", "origin", "big"]);
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["refs"][0]["result"], "remote-rejected", "{out}");
+    assert!(env.git(&["for-each-ref", "refs/remotes/origin/big"]).is_empty());
 }
 
 #[test]
