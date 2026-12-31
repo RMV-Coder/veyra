@@ -720,6 +720,28 @@ impl Repo {
             // As in Git, also with `force`.
             bail!("cannot replace the file '{to_rel}' by the directory '{from}'\n  hint: move the file away first");
         }
+        if to_rel != from && flat::path_is_within(to_rel.as_ref(), from) {
+            bail!("cannot move '{from}' to '{to_rel}', which is inside it");
+        }
+        // Nothing can be below a file, here or in the index.
+        for dir in flat::ancestors(&to_rel) {
+            let place = workdir.join(crate::repo::fs_path(dir.as_ref())?);
+            if flat.get(&dir).is_some_and(|entry| entry.kind == EntryKind::Commit) {
+                bail!("cannot move '{from}' to '{to_rel}': '{dir}' is a submodule");
+            }
+            if flat.contains_key(&dir) || place.symlink_metadata().is_ok() && !place.is_dir() {
+                bail!("cannot move '{from}' to '{to_rel}': '{dir}' is a file\n  hint: move that away first");
+            }
+        }
+        let moves_file = moved.iter().any(|(path, _)| path == from);
+        if let Some(below) =
+            flat.keys().find(|p| moves_file && **p != to_rel && flat::path_is_within(p.as_ref(), to_rel.as_ref()))
+        {
+            bail!(
+                "cannot move '{from}' to '{to_rel}', which is a directory in the index, with '{below}'\n  \
+                 hint: `veyra rm --cached -r '{to_rel}'` takes it out of the index"
+            );
+        }
         self.before_moving(&from.to_owned(), &to_rel)?;
         self.note_writing();
         // Moving something onto a link replaces the link, except on Windows if it leads to a directory.

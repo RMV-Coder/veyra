@@ -718,3 +718,41 @@ fn adding_a_marked_file_is_refused_as_in_git() {
         }
     }
 }
+
+/// `mv` says what is in the way before it changes anything.
+#[test]
+fn moving_below_a_file_is_refused() {
+    require_git!();
+    let env = Env::new();
+    for path in ["src/f", "src/g", "other/g", "gone/x"] {
+        env.write(path, "1\n");
+    }
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "base"]);
+    // (Only in the index.)
+    std::fs::remove_dir_all(env.repo.join("gone")).unwrap();
+    let state = |env: &Env| (env.git(&["ls-files", "-s"]), env.git(&["status", "-s"]));
+    let before = state(&env);
+    for (args, why) in [
+        ("mv other/g src/f/z", "'src/f' is a file"),
+        ("mv other src/f/z", "'src/f' is a file"),
+        ("mv -f other/g src/f/y/z", "'src/f' is a file"),
+        ("mv other/g gone/x/y", "'gone/x' is a file"),
+        ("mv src/f src/f/z", "inside it"),
+        ("mv src src/new", "inside it"),
+        ("mv src src", "inside it"),
+        ("mv other/g gone", "'gone/x'"),
+    ] {
+        let args: Vec<&str> = args.split(' ').collect();
+        let copy = env.copy();
+        copy.refuses(&args, why, "");
+        assert_eq!(state(&copy), before, "{args:?}");
+        assert!(!copy.repo.join("gone").exists(), "{args:?}");
+        if args[args.len() - 1] != "gone" && args[args.len() - 1] != "gone/x/y" {
+            assert!(!tool(&env.copy(), false, &args).output().unwrap().status.success(), "{args:?}");
+        }
+    }
+    env.ok(&["mv", "other", "src/new"]);
+    env.ok(&["mv", "src/f", "src/new/f"]);
+    assert!(env.repo.join("src/new/f").is_file() && env.repo.join("src/new/g").is_file());
+}
