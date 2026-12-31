@@ -34,6 +34,7 @@ pub mod index;
 pub mod listing;
 pub mod log;
 pub mod magic;
+pub mod mailmap;
 pub mod maintenance;
 pub mod marks;
 pub mod merge;

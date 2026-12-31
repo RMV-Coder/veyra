@@ -13,6 +13,7 @@ use gix::bstr::{BStr, BString, ByteSlice, ByteVec};
 use crate::Repo;
 use crate::dates::DateFormat;
 use crate::history::DescribeOptions;
+use crate::mailmap::Mailmap;
 use crate::names::Tag;
 use crate::pattern::{Pattern, first_match};
 use crate::sign::VerifyOutcome;
@@ -428,7 +429,7 @@ pub struct Printer<'repo> {
     pub style: Style,
     now: i64,
     colours: Colours,
-    mailmap: OnceCell<gix::mailmap::Snapshot>,
+    mailmap: OnceCell<Mailmap>,
     /// The notes by commit, for each of the refs of the style.
     notes: OnceCell<Vec<HashMap<ObjectId, ObjectId>>>,
     /// The commits whose parents a shallow clone doesn't have.
@@ -502,13 +503,9 @@ impl<'repo> Printer<'repo> {
 
     /// `person` with the name and address from `.mailmap`.
     fn mapped(&self, person: &Person) -> Person {
-        let mailmap = self.mailmap.get_or_init(|| self.repo.git().open_mailmap());
-        let signature =
-            gix::actor::SignatureRef { name: person.name.as_bstr(), email: person.email.as_bstr(), time: "0 +0000" };
-        match mailmap.try_resolve(signature) {
-            Some(new) => Person { name: new.name, email: new.email, ..person.clone() },
-            None => person.clone(),
-        }
+        let mailmap = self.mailmap.get_or_init(|| self.repo.mailmap());
+        let (name, email) = mailmap.person(person.name.as_bstr(), person.email.as_bstr());
+        Person { name: name.into(), email: email.into(), ..person.clone() }
     }
 
     fn date(&self, person: &Person, format: &DateFormat) -> String {

@@ -9,9 +9,10 @@ use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use veyra_core::commit::CommitInfo;
 use veyra_core::dates::{self, DateFormat};
 use veyra_core::log::{LogQuery, Order, Revisions, Same};
+use veyra_core::mailmap::Mailmap;
 use veyra_core::pattern::{Pattern, Syntax};
 use veyra_core::pretty::{Format, Label, LabelKind, Named, Searched, Style, has_labels, has_notes};
-use veyra_core::{BString, HeadState, ObjectId, Repo, gix, names};
+use veyra_core::{BString, HeadState, ObjectId, Repo, names};
 
 use crate::{Ctx, ui};
 
@@ -283,7 +284,7 @@ pub struct Filter {
     all: bool,
     invert: bool,
     /// The names to look for are those from `.mailmap`.
-    mailmap: Option<gix::mailmap::Snapshot>,
+    mailmap: Option<Mailmap>,
 }
 
 impl Filter {
@@ -306,7 +307,7 @@ impl Filter {
             }),
             all: choice.all_match,
             invert: choice.invert_grep,
-            mailmap: mailmap.then(|| repo.git().open_mailmap()),
+            mailmap: mailmap.then(|| repo.mailmap()),
         };
         let Searched { author, committer, message } = filter.searched.as_ref();
         let is_empty = [author, committer, message].iter().all(|patterns| patterns.is_empty());
@@ -325,9 +326,11 @@ impl Filter {
             if patterns.is_empty() {
                 return Ok(true);
             }
-            let person = gix::actor::SignatureRef { name: name.into(), email: email.into(), time: "0 +0000" };
-            let line = match self.mailmap.as_ref().and_then(|mailmap| mailmap.try_resolve(person)) {
-                Some(new) => format!("{} <{}>", new.name, new.email),
+            let line = match &self.mailmap {
+                Some(mailmap) => {
+                    let (name, email) = mailmap.person(name.into(), email.into());
+                    format!("{name} <{email}>")
+                }
                 None => format!("{name} <{email}>"),
             };
             any(patterns, |pattern| pattern.is_match(&line))

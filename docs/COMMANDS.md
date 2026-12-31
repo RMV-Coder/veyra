@@ -157,6 +157,7 @@ The last option counts, then the setting, then `grep.extendedRegexp=true`. Each 
 `\w`, `\b`, `[[:alpha:]]`, `.` and `-i` know the letters of all languages on every system; with Git, that depends on the locale.
 On macOS, Git uses the system's own library, which reads `\d`, and `\w`, `\b`, `\<` and `\1` after `-E`, in another way. Veyra
 reads them there as Git does on Linux and Windows.
+In a line that isn't UTF-8, Veyra looks at every character, as Git does on Windows. On Linux and macOS, Git finds less in such a line.
 A pattern that Git's own library would refuse on some systems, such as `a**`, works. If a pattern has so many ways to match
 that it would take forever, `grep` stops with an error. With `-w`, Git only tries the longest match at each place, and
 Veyra the others, too.

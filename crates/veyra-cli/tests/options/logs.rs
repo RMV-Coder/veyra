@@ -471,8 +471,52 @@ fn tags_are_shown_in_every_format() {
     ];
     let mut lines: Vec<String> =
         formats.iter().flat_map(|format| objects.map(|objects| format!("show -s {format} {objects}"))).collect();
-    lines.extend(["show v1", "show --stat of-tag", "show v1 -- nosuch", "show --oneline v1 -- a"].map(String::from));
+    lines.extend(["show v1", "show --stat of-tag", "show --oneline v1 -- a"].map(String::from));
     prints_like_git(&env, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    // Not compared with Git: 2.55 also shows a commit that changes nothing in the paths, which 2.56 calls a mistake.
+    let only_tag = env.ok(&["show", "v1", "--", "nosuch"]);
+    assert!(only_tag.starts_with("tag v1\n") && !only_tag.contains("commit "), "{only_tag}");
+}
+
+/// Upper and lower case don't count when a line of `.mailmap` is looked for, but only a line with a new address changes one.
+#[test]
+fn names_are_looked_up_as_in_git() {
+    require_git!();
+    let env = Env::new();
+    for (name, email) in [
+        ("Ann", "ann@old.example"),
+        ("ANN", "Ann@Old.Example"),
+        ("bob", "BOB@X"),
+        ("Carl", "carl@x"),
+        ("cARL", "CARL@X"),
+        ("Other", "carl@x"),
+        ("Dora", "DORA@x"),
+        ("Eve", "eve@x"),
+        ("Eve B", "EVE@x"),
+        ("Fay", "fay@x"),
+        ("Gus", "gus@x"),
+        ("Nobody", "nobody@x"),
+    ] {
+        let (name, email) = (format!("user.name={name}"), format!("user.email={email}"));
+        env.git(&["-c", &name, "-c", &email, "commit", "-q", "--allow-empty", "-m", "one"]);
+    }
+    env.write(
+        ".mailmap",
+        "Proper Ann <ANN@OLD.example>\n<bob@new> <Bob@x>\nCarl C <carl@new> CARL <carl@X>\n\
+         New Dora <DORA@X> dora <Dora@x>\n<eve@new> EVE <eve@x>\nCarl D <carl@newer> Carl <carl@x>\n\
+         New Fay <fay@x>\n<fay@new> <fay@x>\n<gus@new> Gus <gus@x>\nNew Gus <gus@x>\n",
+    );
+    prints_like_git(
+        &env,
+        &[
+            "log --format=%an|%ae|%aN|%aE|%cN|%cE",
+            "log",
+            "log --author=Proper --format=%aE",
+            "log --author=@Old --format=%aE",
+            "log --author=eve@new --format=%aN",
+            "log --committer=CARL@X --format=%cN",
+        ],
+    );
 }
 
 #[test]
@@ -1172,8 +1216,8 @@ fn what_was_searched_for_has_a_colour() {
         "--grep=^c",
         "--grep=^tab",
         "--grep=b*",
-        "--grep=f.",
-        "-E --grep=(t|a)+",
+        "--grep=e.",
+        "-E --grep=(w|g)+",
         "-F --grep=.",
         "-i --grep=MERGE",
         "--all-match --grep=body --grep=c6",
@@ -1194,6 +1238,10 @@ fn what_was_searched_for_has_a_colour() {
     ] {
         lines.push(format!("log --color=always {options} main"));
         lines.push(format!("log {options} main"));
+    }
+    // On other systems, Git uses their library for patterns. Those find little in a line that isn't UTF-8, and not all the same.
+    if cfg!(windows) {
+        lines.extend(["--grep=f.", "-E --grep=(t|a)+"].map(|options| format!("log --color=always {options} main")));
     }
     lines.extend(
         [
