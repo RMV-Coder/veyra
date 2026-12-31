@@ -48,6 +48,8 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   it (`remote: …`), such as the output of a hook, which was lost. With `--json`, each ref has a `result` (`created`, `updated`,
   `up-to-date`, `deleted`, `rejected` or `remote-rejected`) and a `reason`, and `remote_says` has the lines of the remote.
   `status` is still there as it was. If the remote says nothing about a ref, it doesn't count as pushed any more.
+- **Fixed:** if the remote stopped a push before it had everything, because it was too large, for example, `push` only said that
+  the pipe was closed. Now it shows the remote's reason here, too.
 
 ## 1.4.1
 

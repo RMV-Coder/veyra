@@ -3127,6 +3127,23 @@ exit 1",
     let out: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(out["refs"][0]["result"], "remote-rejected", "{out}");
     assert!(env.git(&["for-each-ref", "refs/remotes/origin/big"]).is_empty());
+
+    // It stops reading long before it has all of them.
+    let mut state = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    });
+    std::fs::write(env.repo.join("noise"), noise.take(4_000_000).collect::<Vec<_>>()).unwrap();
+    env.git(&["add", "noise"]);
+    env.git(&["commit", "-qm", "noise"]);
+    env.git(&["branch", "bigger"]);
+    let [out, err] = push(&["origin", "bigger"]);
+    assert!(
+        out.contains(" ! [remote rejected] bigger -> bigger (the objects can't be unpacked there: "),
+        "{out} {err}"
+    );
+    assert!(err.contains("remote: "), "{err}");
 }
 
 #[test]

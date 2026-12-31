@@ -824,23 +824,32 @@ impl PushPlan<'_> {
             capabilities.push("side-band-64k".into());
         }
         capabilities.push(format!("agent=veyra/{}", env!("CARGO_PKG_VERSION")));
-        for (i, RefResult { old, new, dst, .. }) in commands.iter().enumerate() {
-            let mut line = format!("{} {} {dst}", old.unwrap_or(null), new.unwrap_or(null)).into_bytes();
-            if i == 0 {
-                line.push(0);
-                line.extend_from_slice(capabilities.join(" ").as_bytes());
+        let mut send = || -> Result<(u64, usize)> {
+            for (i, RefResult { old, new, dst, .. }) in commands.iter().enumerate() {
+                let mut line = format!("{} {} {dst}", old.unwrap_or(null), new.unwrap_or(null)).into_bytes();
+                if i == 0 {
+                    line.push(0);
+                    line.extend_from_slice(capabilities.join(" ").as_bytes());
+                }
+                line.push(b'\n');
+                writer.write_all(&pkt_line(&line))?;
             }
-            line.push(b'\n');
-            writer.write_all(&pkt_line(&line))?;
+            writer.write_all(b"0000")?;
+            let sent = if wants.is_empty() { (0, 0) } else { write_pack_with_deltas(repo, &plan, &mut writer)? };
+            writer.flush()?;
+            Ok(sent)
+        };
+        let mut unsent = None;
+        match send() {
+            Ok((bytes, deltas)) => {
+                outcome.pack_bytes = bytes;
+                outcome.objects_sent = plan.objects.len();
+                outcome.deltas = deltas;
+            }
+            // The remote doesn't want the rest, because the pack is too large, for example. Its report says why.
+            Err(err) if is_closed(&err) => unsent = Some(err),
+            Err(err) => return Err(err),
         }
-        writer.write_all(b"0000")?;
-        if !wants.is_empty() {
-            let (bytes, deltas) = write_pack_with_deltas(repo, &plan, &mut writer)?;
-            outcome.pack_bytes = bytes;
-            outcome.objects_sent = plan.objects.len();
-            outcome.deltas = deltas;
-        }
-        writer.flush()?;
         drop(writer);
 
         // ---- report-status ----------------------------------------------------------------
@@ -861,7 +870,7 @@ impl PushPlan<'_> {
         if report.unpack.is_none() && report.refs.is_empty() {
             let mut what = "the remote closed the connection before reporting status".to_owned();
             report.said.iter().for_each(|line| what += &format!("\n  remote: {}", line.escape_debug()));
-            return Err(broken.map_or_else(|| anyhow!("{what}"), |err| err.context(what.clone())));
+            return Err(broken.or(unsent).map_or_else(|| anyhow!("{what}"), |err| err.context(what.clone())));
         }
         for result in outcome.results.iter_mut().filter(|r| r.is_change()) {
             if let Some(reason) = report.refusal(&result.dst) {
@@ -871,6 +880,13 @@ impl PushPlan<'_> {
         outcome.remote_says = report.said;
         Ok(())
     }
+}
+
+/// Whether something couldn't be written because the other side doesn't read any more.
+fn is_closed(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    let mut kinds = err.chain().filter_map(|err| err.downcast_ref::<std::io::Error>()).map(std::io::Error::kind);
+    kinds.any(|kind| matches!(kind, BrokenPipe | ConnectionAborted | ConnectionReset))
 }
 
 /// The refs that `specs` change on `remote`, which has the refs `there`.
