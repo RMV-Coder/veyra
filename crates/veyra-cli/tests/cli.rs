@@ -13760,4 +13760,5 @@ fn autostashes_come_back_in_a_linked_worktree() {
 
 mod dropped;
 mod options;
+mod policy;
 mod prune;

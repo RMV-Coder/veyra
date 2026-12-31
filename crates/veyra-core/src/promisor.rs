@@ -213,7 +213,7 @@ impl Repo {
                     .get(gix::bstr::BString::from(".veyra/scopes.toml").as_bstr())
                     .context("the repository has no .veyra/scopes.toml, so --scope names can't be resolved")?;
                 repo.ensure_objects([entry.id])?;
-                let scopes = crate::sparse::Scopes::parse(&repo.read_blob(entry.id)?.to_str_lossy())?;
+                let scopes = crate::sparse::Scopes::from_blob(&repo, entry.id)?;
                 Some(scopes.get(&name)?.paths.clone())
             }
         };

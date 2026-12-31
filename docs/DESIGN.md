@@ -368,6 +368,8 @@ worktree that was removed (`needed.rs` in `veyra-core`).
   warn.
 * False positives are allowlisted by **fingerprint** (a hash of rule, path and matched text) in the
   committed `.veyra/secrets.toml`, so the allowlist itself never contains the secret.
+* Only a missing `.veyra/secrets.toml` means that there are no rules of the project's own. One that can't be read stops the
+  commit. The same goes for the other files in `.veyra/`.
 * `veyra security scan` scans the worktree, the index or a revision.
 * Secret scanning is a safety net, not a guarantee. It complements dedicated scanners and does not
   replace them.

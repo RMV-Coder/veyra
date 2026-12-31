@@ -241,6 +241,10 @@ impl Scopes {
         toml::from_str(text).context("invalid .veyra/scopes.toml")
     }
 
+    pub(crate) fn from_blob(repo: &Repo, id: gix::ObjectId) -> Result<Scopes> {
+        Scopes::parse(&crate::worktree::settings_text(&repo.read_blob(id)?, ".veyra/scopes.toml")?)
+    }
+
     pub fn get(&self, name: &str) -> Result<&Scope> {
         self.scopes.get(name).with_context(|| {
             format!("no scope named '{name}' (defined: {})", self.scopes.keys().cloned().collect::<Vec<_>>().join(", "))
@@ -398,7 +402,7 @@ impl Repo {
                 let entry = flat
                     .get(BString::from(".veyra/scopes.toml").as_bstr())
                     .context("the repository has no .veyra/scopes.toml, so --scope names can't be resolved")?;
-                let scopes = Scopes::parse(&repo.read_blob(entry.id)?.to_str_lossy())?;
+                let scopes = Scopes::from_blob(&repo, entry.id)?;
                 scopes.get(&name)?.paths.clone()
             }
         };

@@ -6,6 +6,7 @@
 //! Nothing here is heuristic or AI-driven: a guard either holds or it doesn't.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -254,8 +255,16 @@ pub fn new_id() -> String {
 /// The intent files in `<root>/.veyra/intents`.
 pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(root.join(INTENTS_DIR)) else {
-        return Ok(out);
+    let dir = root.join(INTENTS_DIR);
+    let is_missing = |err: std::io::Error| matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let entries = match std::fs::read_dir(&dir) {
+        // (Not if there is something else in its place. Here, "not a directory" is about `.veyra`.)
+        Err(_) if dir.symlink_metadata().is_err_and(is_missing) => return Ok(out),
+        entries => entries.with_context(|| {
+            format!(
+                "could not read {INTENTS_DIR}, so nothing was done\n  hint: it has to be a folder that you may read"
+            )
+        })?,
     };
     for entry in entries {
         let path = entry?.path();
@@ -267,11 +276,12 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// All intents in `<root>/.veyra/intents`, sorted by creation date then id. This follows links: for
-/// a repository, first check that none of the [`files`] leads out of it.
-pub fn load_all(root: &Path) -> Result<Vec<(PathBuf, Intent)>> {
+/// a repository, first check that none of the [`files`] leads out of it. `decode` gets a file's content and its name.
+pub fn load_all(root: &Path, decode: impl Fn(&[u8], &str) -> Result<String>) -> Result<Vec<(PathBuf, Intent)>> {
     let mut out = Vec::new();
     for path in files(root)? {
-        let text = std::fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
+        let data = std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+        let text = decode(&data, &path.display().to_string())?;
         let intent = Intent::from_toml(&text).with_context(|| format!("invalid intent file {}", path.display()))?;
         out.push((path, intent));
     }
@@ -403,7 +413,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let intent = payment_intent();
         save(dir.path(), &intent).unwrap();
-        let all = load_all(dir.path()).unwrap();
+        let all = load_all(dir.path(), |data, _| Ok(String::from_utf8(data.to_vec())?)).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(find(&all, "int-8a").unwrap().1.id, "int-8a92c1");
         assert!(find(&all, "int-zz").is_err());

@@ -6,7 +6,7 @@
 //! Veyra and Git agreeing on what is "modified", especially on Windows.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1350,7 +1350,14 @@ impl Repo {
     pub fn read_settings(&self, path: &str) -> Result<Option<String>> {
         let file = self.workdir()?.join(path);
         self.refuse_outside(&file)?;
-        Ok(std::fs::read_to_string(file).ok())
+        match std::fs::read(&file) {
+            Ok(data) => settings_text(&data, path).map(Some),
+            // (On Windows, a file in the place of the folder is "not found", too.)
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+            Err(err) => Err(err).with_context(|| {
+                format!("could not read {path}, so nothing was done\n  hint: it has to be a file that you may read")
+            }),
+        }
     }
 
     /// Fail if `file`, in the working tree, is a link out of the repository (or to nowhere), or is
@@ -1880,9 +1887,44 @@ fn retry_while_files_change<T>(attempts: usize, mut scan: impl FnMut() -> Result
     )
 }
 
+/// The text of a settings file (`.veyra/…`), called `name`. It is UTF-8, with or without a byte order mark, or UTF-16 with
+/// one, as some Windows programs write it. Anything else is an error, because without its settings a check could pass that
+/// shouldn't.
+pub fn settings_text(data: &[u8], name: &str) -> Result<String> {
+    let utf16 = |data: &[u8], read: fn([u8; 2]) -> u16| {
+        let units = data.chunks(2).map(|unit| unit.try_into().map_or(0xd800, read));
+        char::decode_utf16(units).collect::<Result<String, _>>().ok()
+    };
+    let text = match data {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(data.to_vec()).ok(),
+    };
+    text.with_context(|| format!("{name} isn't text in UTF-8, so nothing was done\n  hint: save it as UTF-8"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_text_or_an_error() {
+        let utf16 = |unit: fn(u16) -> [u8; 2]| {
+            "\u{feff}a = \"\u{f6}\u{1f980}\"".encode_utf16().flat_map(unit).collect::<Vec<u8>>()
+        };
+        let text = "a = \"\u{f6}\u{1f980}\"";
+        for data in
+            [text.as_bytes(), format!("\u{feff}{text}").as_bytes(), &utf16(u16::to_le_bytes), &utf16(u16::to_be_bytes)]
+        {
+            assert_eq!(settings_text(data, "x").unwrap(), text, "{data:?}");
+        }
+        assert_eq!(settings_text(b"", "x").unwrap(), "");
+        for data in [&b"a = \"\xf6\""[..], b"\xef\xbb\xbf\xff", b"\xff\xfea", b"\xff\xfea\0\0\xd8", b"\xfe\xff\xd8\0"] {
+            let err = settings_text(data, "the-file").unwrap_err().to_string();
+            assert!(err.contains("the-file") && err.contains("save it as UTF-8"), "{data:?}: {err}");
+        }
+    }
 
     /// The error gix's status produces when a file shrinks between its `stat` and its read: it
     /// hashes exactly the length the `stat` reported, and the stream ends early. This is the very

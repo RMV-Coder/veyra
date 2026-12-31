@@ -418,6 +418,11 @@ Committed, shared policy:
 |---|---|
 | `.veyra/intents/*.toml` | Intent records (see DESIGN.md §5.2) |
 | `.veyra/secrets.toml` | `allow = [fingerprints]`, `exclude_paths = [globs]`, `[[rule]]` custom patterns |
+| `.veyra/analyzers.toml` | Rules of this repository for `veyra analyze` (see PLUGINS.md) |
+| `.veyra/scopes.toml` | Named sets of directories for `clone --scope` and `sparse set --scope` |
+
+They are text in UTF-8 (UTF-16 with a byte order mark is read, too). One that can't be read, or has a mistake in it, stops the
+commands that need it, `veyra commit` among them: a check never passes because its rules couldn't be read.
 
 ## Environment
 

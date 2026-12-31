@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::gix::objs::tree::EntryKind;
+use veyra_core::worktree::settings_text;
 use veyra_core::{FlatTree, ObjectId, Repo, flat};
 use veyra_intent::{FileSource, Intent};
 use veyra_security::{Confidence, Finding, Policy, Scanner};
@@ -93,7 +94,7 @@ pub(crate) fn load_intents(repo: &Repo) -> Result<Vec<(std::path::PathBuf, Inten
     for file in veyra_intent::files(root)? {
         repo.refuse_outside(&file)?;
     }
-    veyra_intent::load_all(root)
+    veyra_intent::load_all(root, settings_text)
 }
 
 /// Write `intent` to its file in the working tree.
@@ -131,12 +132,15 @@ fn print_findings(findings: &[Finding]) {
 
 /// Load intents from `.veyra/intents/*.toml` entries of a flat tree.
 fn intents_in(source: &TreeSource<'_>) -> Result<Vec<Intent>> {
-    let files: Vec<(String, String)> = source
-        .paths()
-        .into_iter()
-        .filter(|p| p.starts_with(veyra_intent::INTENTS_DIR) && p.ends_with(".toml"))
-        .filter_map(|p| source.read(&p).map(|t| (p, t)))
-        .collect();
+    let mut files = Vec::new();
+    for path in source.paths() {
+        if path.starts_with(veyra_intent::INTENTS_DIR) && path.ends_with(".toml") {
+            // (As for any other file, `read` would leave out what isn't text.)
+            let entry = source.flat.get(path.as_bytes().as_bstr()).context("the path comes from there")?;
+            let text = settings_text(&source.repo.read_blob(entry.id)?, &path)?;
+            files.push((path, text));
+        }
+    }
     veyra_intent::load_from_texts(&files)
 }
 

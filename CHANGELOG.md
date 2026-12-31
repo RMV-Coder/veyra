@@ -26,6 +26,13 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   the message, as in Git, also for a tag of a tag, of a folder or of a file. (The last two failed.)
 - **Fixed:** `for-each-ref --format` printed a field that it didn't know as it was typed, with exit code 0. Now that is an error.
   `%(upstream)`, with `:short`, `:track` and `:trackshort`, is new, and so are `%%` and characters such as `%09`.
+- **Fixed: a policy file that Veyra couldn't read counted as none.** If `.veyra/secrets.toml` was saved in another encoding than
+  UTF-8 (such as UTF-16, which Windows PowerShell writes), or couldn't be opened, `veyra commit` left out the project's own rules
+  without a word, and a secret that they are there for got into the commit. The same went for the rules of `analyze`
+  (`.veyra/analyzers.toml`), for `sparse set --scope` and `clone --scope` (`.veyra/scopes.toml`), and for staged or committed
+  intents (`.veyra/intents/`), whose guards then "held". Now such a file stops the command, and the message says which file it is
+  and what to do. Only a file that isn't there means that there are no rules. UTF-8 with a byte order mark and UTF-16 with one
+  are read now.
 - `--json` with a command that has no JSON output still changes nothing, but now there is a warning on stderr.
 
 ## 1.4.2
