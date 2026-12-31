@@ -421,3 +421,37 @@ fn a_split_that_is_not_made_stages_nothing() {
     env.assert_git_clean_and_valid();
     assert!(log.exists());
 }
+
+/// The page of a commit says that the intents can't be read, and has everything else.
+#[test]
+fn serve_shows_that_an_intent_file_is_broken() {
+    require_git!();
+    use std::io::BufRead;
+    let env = Env::with_policies();
+    env.git(&["commit", "-q", "--allow-empty", "-m", "about it\n\nIntent: int-keep"]);
+    env.write(".veyra/intents/broken.toml", "id = \n");
+    let mut cmd = env.veyra(&["serve", "--no-open", "--port", "0"]);
+    let mut child = KillOnDrop(cmd.stdout(std::process::Stdio::piped()).spawn().unwrap());
+    let mut line = String::new();
+    std::io::BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let url = line.split_whitespace().last().unwrap();
+    let port: u16 = url.split(':').nth(2).unwrap().split('/').next().unwrap().parse().unwrap();
+    let token = url.split("token=").nth(1).unwrap();
+    let page = |rev: &str| -> serde_json::Value {
+        let id = env.git(&["rev-parse", rev]);
+        let head = format!("Host: 127.0.0.1:{port}\r\nX-Veyra-Token: {token}\r\nConnection: close");
+        let (status, body) = http(port, &format!("GET /api/commit/{} HTTP/1.1\r\n{head}\r\n\r\n", id.trim()));
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let commit = page("HEAD");
+    assert_eq!((&commit["summary"], &commit["intents"][0]["id"]), (&"about it".into(), &"int-keep".into()));
+    assert!(commit["intents_error"].as_str().unwrap().contains("broken.toml"), "{commit}");
+    assert_eq!(page("HEAD~1")["intents_error"], serde_json::Value::Null, "there is nothing to say about intents");
+    std::fs::remove_file(env.repo.join(".veyra/intents/broken.toml")).unwrap();
+    let commit = page("HEAD");
+    assert_eq!(
+        (&commit["intents"][0]["title"], &commit["intents_error"]),
+        (&"Keep it".into(), &serde_json::Value::Null)
+    );
+}

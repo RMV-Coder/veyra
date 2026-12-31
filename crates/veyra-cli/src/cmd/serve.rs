@@ -411,7 +411,12 @@ fn commit(repo: &Repo, spec: &str) -> Result<Value> {
             })
         })
         .collect();
-    let all_intents = super::tools::load_intents(repo).unwrap_or_default();
+    // (The page is about the commit, so it's there without them, too.)
+    let (all_intents, intents_error) = match super::tools::load_intents(repo) {
+        Ok(intents) => (intents, None),
+        Err(_) if intent_ids.is_empty() => Default::default(),
+        Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+    };
     let intents: Vec<Value> = intent_ids
         .iter()
         .map(|iid| match all_intents.iter().find(|(_, i)| i.id == *iid) {
@@ -438,6 +443,7 @@ fn commit(repo: &Repo, spec: &str) -> Result<Value> {
         "assisted": assisted,
         "structural": structural,
         "intents": intents,
+        "intents_error": intents_error,
         "signature": signature,
         "attestations": attestations,
         "note": repo.note(veyra_core::notes::DEFAULT_NOTES_REF, id)?,
@@ -524,8 +530,10 @@ fn intents(repo: &Repo) -> Result<Value> {
     let source = crate::cmd::tools::WorktreeSource::new(repo)?;
     let mut out = Vec::new();
     for (path, i) in super::tools::load_intents(repo)? {
-        let violations: Vec<String> =
-            i.verify(&source).map(|v| v.into_iter().map(|x| x.detail).collect()).unwrap_or_default();
+        let violations: Vec<String> = match i.verify(&source) {
+            Ok(violations) => violations.into_iter().map(|v| v.detail).collect(),
+            Err(err) => vec![format!("its guards could not be checked: {err:#}")],
+        };
         let guards: Vec<Value> = i
             .guards
             .iter()
