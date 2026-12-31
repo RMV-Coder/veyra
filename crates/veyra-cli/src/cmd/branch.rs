@@ -789,13 +789,21 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
 fn cleanup(ctx: &Ctx, repo: &Repo, dry_run: bool) -> Result<()> {
     let base_name = repo.default_branch()?.context("no default branch (main/master) to compare against")?;
     let base = repo.ref_target(&format!("refs/heads/{base_name}"))?.context("default branch vanished")?;
-    let merged: Vec<_> = repo
+    let mut merged: Vec<_> = repo
         .branches(false)?
         .into_iter()
         .filter(|b| !b.is_head && b.name != base_name && repo.is_ancestor(b.target, base).unwrap_or(false))
         .collect();
+    let in_use = repo.branches_in_use()?;
+    merged.retain(|b| {
+        let used = in_use.iter().find(|used| used.branch == b.name);
+        if let Some(used) = used {
+            anstream::println!("Kept {}: it is {} in {}", b.name, used.how, used.path.display());
+        }
+        used.is_none()
+    });
     if merged.is_empty() {
-        anstream::println!("No branches are fully merged into {base_name}.");
+        anstream::println!("No branches to delete that are merged into {base_name} and not in use.");
         return Ok(());
     }
     if dry_run {

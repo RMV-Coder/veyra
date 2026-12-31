@@ -118,7 +118,7 @@ impl Search<'_> {
         self.read_git_dir(&common, "")?;
         // All that there are notes about, also if the worktree is locked or its folder is gone.
         for (id, dir) in entries(&common.join("worktrees"))? {
-            if dir.is_dir() {
+            if std::fs::metadata(&dir).with_context(|| format!("could not read {}", dir.display()))?.is_dir() {
                 self.read_git_dir(&dir, &format!("worktrees/{id}/"))?;
             }
         }

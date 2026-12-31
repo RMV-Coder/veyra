@@ -142,7 +142,7 @@ Veyra the others, too.
 | `git branch -d` / `-D` | `veyra branch -d/-D` / `branch delete [--force]` | ✅ | `veyra undo` restores deleted branches. As in Git, a branch that is checked out, being rebased or being bisected in any worktree isn't deleted |
 | `git branch -m` | `veyra branch -m` / `branch rename` | ✅ | Keeps the reflog and `branch.<name>.*` upstream config |
 | — | `veyra branch stale [--days N]` | ✅ | Age + merged status |
-| — | `veyra branch cleanup [--dry-run]` | ✅ | Deletes local branches fully merged into the default branch. `veyra undo` restores them. |
+| — | `veyra branch cleanup [--dry-run]` | ✅ | Deletes local branches fully merged into the default branch, except those that a worktree uses. `veyra undo` restores them. |
 | — | `veyra branch compare <branch> [base]` | ✅ | Ahead/behind, merge base, changed files and a suggestion. `--json`. |
 | — | `veyra branch graph` | ✅ | The branch tree by commit ancestry (not names), with ahead/behind counts |
 | — | `veyra branch explain [name]` | ✅ | Base, ahead/behind, areas touched, predicted conflicts (in-memory merge, writes nothing), suggested action |

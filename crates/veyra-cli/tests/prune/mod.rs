@@ -765,4 +765,12 @@ fn a_branch_that_another_worktree_uses_is_not_deleted() {
             }
         }
     }
+    // All of them are merged into `main`.
+    let left = |env: &Env| env.git(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+    let all = left(&env);
+    env.veyra(&["branch", "cleanup", "--dry-run"]).assert().success().stdout(predicates::str::contains("delete free"));
+    assert_eq!(left(&env), all);
+    env.veyra(&["branch", "cleanup"]).assert().success();
+    assert_eq!(left(&env).split_whitespace().collect::<Vec<_>>(), ["bisected", "main", "out", "rebased"]);
+    env.veyra(&["branch", "cleanup"]).assert().success();
 }

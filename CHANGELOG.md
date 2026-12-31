@@ -30,8 +30,9 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   unless there is a backup of `.git`.
 - **Fixed: `maintenance pack-loose` and `maintenance run` could delete the only copy of an object** if the index of a pack was
   there, but the pack itself wasn't. They only count packs that are there now.
-- **Fixed: `branch -d` and `-D` deleted a branch that another worktree has checked out,** or is rebasing or bisecting. That
-  worktree then had no commits any more, until `veyra undo`. It is refused now, as in Git.
+- **Fixed: `branch -d`, `-D` and `branch cleanup` deleted a branch that another worktree has checked out,** or is rebasing or
+  bisecting. That worktree then had no commits any more, until `veyra undo`. `-d` and `-D` refuse it now, as in Git, and
+  `branch cleanup` keeps it and says so.
 - `maintenance prune --dry-run` lists all objects that it would delete, not only the first 20.
 
 ## 1.4.1
