@@ -5,10 +5,12 @@ mod analysis;
 mod branch;
 mod gitx;
 mod history;
+mod log;
 mod lstree;
 mod pull;
 mod remote;
 mod repo;
+pub mod revs;
 mod safety;
 mod sequence;
 mod serve;
@@ -92,8 +94,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Discard { paths } => repo::restore(ctx, crate::cli::RestoreArgs { paths, ..Default::default() }),
         Unstage { paths } => repo::restore(ctx, crate::cli::RestoreArgs { paths, staged: true, ..Default::default() }),
         Commit(args) => repo::commit(ctx, args),
-        Log(args) => history::log(ctx, args),
-        Show(args) => history::show(ctx, args),
+        Log(args) => log::log(ctx, args),
+        RevList(args) => log::rev_list(ctx, args),
+        Reflog(args) => log::reflog(ctx, args),
+        Show(args) => log::show(ctx, args),
         Diff(args) => history::diff(ctx, args),
         Blame { file, rev, lines } => history::blame(ctx, &file, rev, lines),
         Clean { force, dry_run, d, quiet: _, paths } => repo::clean(ctx, force, dry_run, d, paths),

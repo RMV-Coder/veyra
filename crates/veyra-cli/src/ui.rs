@@ -49,12 +49,13 @@ pub fn dim(s: &str) -> String {
     paint(Style::new().dimmed(), s)
 }
 
-/// Print `bytes` as they are, for programs. A Windows console only takes text: there, what isn't text is replaced.
+/// Print `bytes` as they are, for programs. A Windows console only takes text: there, what isn't text is replaced. It also may not know
+/// the escape codes for colours, which `anstream` takes care of.
 pub fn raw(bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{IsTerminal, Write};
     let mut out = std::io::stdout().lock();
     if cfg!(windows) && out.is_terminal() {
-        return out.write_all(String::from_utf8_lossy(bytes).as_bytes());
+        return anstream::AutoStream::always(out).write_all(String::from_utf8_lossy(bytes).as_bytes());
     }
     out.write_all(bytes)
 }
@@ -63,6 +64,20 @@ static PRINTED_JSON: AtomicBool = AtomicBool::new(false);
 
 pub fn has_printed_json() -> bool {
     PRINTED_JSON.load(Ordering::Relaxed)
+}
+
+/// Does the output have colours if nothing else is asked for? It is a terminal then, and `NO_COLOR` isn't set.
+pub fn has_colours() -> bool {
+    anstream::AutoStream::choice(&std::io::stdout()) != anstream::ColorChoice::Never
+}
+
+/// Print `bytes` for a command that only reads. If nobody reads them any more, as in `veyra log | head -1`, that's the end, and no
+/// error. (A command that changes something has to go on to the end.)
+pub fn out(bytes: &[u8]) -> anyhow::Result<()> {
+    match raw(bytes) {
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        result => Ok(result?),
+    }
 }
 
 /// Print a value as pretty JSON.

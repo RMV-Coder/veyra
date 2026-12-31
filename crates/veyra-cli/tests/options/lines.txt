@@ -45,40 +45,40 @@ init -q ../b2
 = ls-tree -r --name-only HEAD
 
 [1.5.0] Log and formats
-~ log --author=Test
-~ log --grep=one
-~ log --since=2020-01-01
-~ log --until=2030-01-01
-~ log --format=%H
-~ log --pretty=oneline
-~ log --date=short
-~ log --merges
-~ log --no-merges
-~ log --first-parent
-~ log --reverse
-~ log --skip=1
-~ log --decorate
-~ log --abbrev-commit
-~ log --branches
-~ log --tags
-~ log --remotes
-~ log side --not main
-~ log --no-walk
-~ log --date-order
-~ log --topo-order
-~ log --left-right main...side
-~ log --cherry-pick main...side
-~ log --show-signature
-~ show -s
-~ show --format=%H
-~ bisect visualize --oneline
-~ rev-list HEAD
-~ rev-list --count HEAD
-~ rev-list --all
-~ rev-list -n 1 HEAD
-~ rev-list --left-right --count main...side
-~ rev-list --objects HEAD
-~ reflog
+= log --author=Test
+= log --grep=one
+= log --since=2020-01-01
+= log --until=2030-01-01
+= log --format=%H
+= log --pretty=oneline
+= log --date=short
+= log --merges
+= log --no-merges
+= log --first-parent
+= log --reverse
+= log --skip=1
+= log --decorate
+= log --abbrev-commit
+= log --branches
+= log --tags
+= log --remotes
+= log side --not main
+= log --no-walk
+= log --date-order
+= log --topo-order
+= log --left-right main...side
+= log --cherry-pick main...side
+= log --show-signature
+= show -s
+= show --format=%H
+= bisect visualize --oneline
+= rev-list HEAD
+= rev-list --count HEAD
+= rev-list --all
+= rev-list -n 1 HEAD
+= rev-list --left-right --count main...side
+= rev-list --objects HEAD
+= reflog
 
 [1.6.0] Questions from scripts
 ~ status -s -b

@@ -18,6 +18,8 @@ pub struct Repo {
     pub(crate) saving: std::sync::Mutex<Option<crate::saving::Saving>>,
     /// Another file to use as the index, see [`Self::with_index_file`].
     index_file: Option<PathBuf>,
+    /// See [`Self::short_id`].
+    pub(crate) short_ids: crate::listing::ShortIds,
 }
 
 /// Where `HEAD` points.
@@ -103,6 +105,7 @@ impl Repo {
             autostashes: Default::default(),
             saving: Default::default(),
             index_file: None,
+            short_ids: Default::default(),
         }
     }
 

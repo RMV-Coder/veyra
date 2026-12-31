@@ -13,6 +13,7 @@ use gix::objs::WriteTo;
 
 use crate::Repo;
 use crate::commit::CommitInfo;
+use crate::diff::NewSide;
 use crate::worktree::Pathspec;
 
 /// A set of commits: those that can be reached from `tips`, but not from `hidden`.
@@ -25,6 +26,8 @@ pub struct Revisions {
     /// Commits that were read to find the `hidden` ones of `A...B`. What is known before the walk can
     /// decide which side of a merge it follows, see `Walk::simplify`.
     pub read: Vec<ObjectId>,
+    /// The `A` of each `A...B`. They are among the `tips`, too.
+    pub left: Vec<ObjectId>,
 }
 
 impl Revisions {
@@ -33,8 +36,70 @@ impl Revisions {
         self.tips.extend(other.tips);
         self.hidden.extend(other.hidden);
         self.read.extend(other.read);
+        self.left.extend(other.left);
+    }
+
+    /// The same revisions, but what was asked for is hidden and the other way round, as after `--not`.
+    pub fn negated(self) -> Revisions {
+        Revisions { tips: self.hidden, hidden: self.tips, read: self.read, left: Vec::new() }
     }
 }
+
+/// The order in which [`Repo::log_query`] gives the commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    /// The newest first, as the walk comes across them. If a clock was wrong, a commit can come before its child.
+    #[default]
+    Newest,
+    /// `--date-order`: the newest first, but no commit before its children.
+    Date,
+    /// `--author-date-order`: the same with the time when the change was made.
+    AuthorDate,
+    /// `--topo-order`: no commit before its children, and the commits of a branch stay together.
+    Topological,
+}
+
+/// How [`Repo::log_query`] treats commits of one side of `A...B` that make the same change as one of the other side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Same {
+    #[default]
+    Show,
+    /// `--cherry-mark`
+    Mark,
+    /// `--cherry-pick`
+    LeaveOut,
+}
+
+/// What is special about a commit in the list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mark {
+    /// Nothing. In `A...B` it is on the side of `B`.
+    #[default]
+    Right,
+    /// In `A...B`, it is on the side of `A`.
+    Left,
+    /// There is one with the same change on the other side.
+    Same,
+    /// It isn't in the range, but a parent of a commit that is. In `A...B`, it can also be on the side of `A`.
+    Boundary { is_left: bool },
+}
+
+/// What [`LogEntry::links`] has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Links {
+    /// Nothing.
+    #[default]
+    None,
+    /// The commits with which a graph connects this one: its parents, as far as they are shown.
+    Lines,
+    /// All parents, also those that aren't shown.
+    Parents,
+    /// The commits of which this one is a parent, the oldest first, also those that aren't shown.
+    Children,
+}
+
+/// Is this commit one of those that are asked for?
+pub type CommitFilter<'a> = dyn Fn(&CommitInfo) -> Result<bool> + 'a;
 
 /// What [`Repo::log_query`] looks for.
 #[derive(Default)]
@@ -43,21 +108,46 @@ pub struct LogQuery<'a> {
     /// Only commits that change something in these paths.
     pub paths: Option<&'a Pathspec>,
     /// Only commits for which this is true.
-    pub filter: Option<&'a dyn Fn(&CommitInfo) -> bool>,
-    /// At most this many commits.
+    pub filter: Option<&'a CommitFilter<'a>>,
+    /// Leave out this many commits at the start, and give at most `limit` of the others.
+    pub skip: usize,
     pub limit: Option<usize>,
-    /// Like Git's `--topo-order`: no commit comes before its children, and the commits of a branch stay
-    /// together. Otherwise the newest commit comes first.
-    pub topological: bool,
+    /// The other way round, once `skip` and `limit` have chosen the commits.
+    pub reverse: bool,
+    pub order: Order,
+    /// Only the commits that are given, and not their history. Without `Order`s, they come as they are given if this is
+    /// `Some(false)`, and sorted if it is `Some(true)`. Those that are hidden are left out.
+    pub no_walk: Option<bool>,
+    /// Follow only the first parent of merges.
+    pub first_parent: bool,
+    /// Only commits with at least and with at most so many parents.
+    pub min_parents: usize,
+    pub max_parents: Option<usize>,
+    /// Stop at commits that are older than this.
+    pub since: Option<i64>,
+    /// Only commits that aren't newer than this.
+    pub until: Option<i64>,
+    /// Only the commits of this side of `A...B`, [`Mark::Left`] or [`Mark::Right`].
+    pub side: Option<Mark>,
+    pub same: Same,
+    /// Only commits that are an ancestor or a descendant of one of these. If there are none here, of what is hidden.
+    pub ancestry: Option<Vec<ObjectId>>,
+    /// Then give the parents of the commits, too, as far as they aren't among them.
+    pub boundary: bool,
+    /// What to find out for [`LogEntry::links`].
+    pub links: Links,
 }
 
 /// A commit that [`Repo::log_query`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub id: ObjectId,
-    /// The commits that a graph connects this one with: its parents, as far as they are shown. Instead of
-    /// a parent that doesn't change the paths, it's the next one that does. Empty if not `topological`.
+    /// Its parents or children, see [`LogQuery::links`]. Instead of a parent that doesn't change the paths, it's the next one
+    /// that does.
     pub links: Vec<ObjectId>,
+    pub mark: Mark,
+    /// Which revision led to this commit: its place among the `tips`, or after all of them among the `hidden`.
+    pub source: Option<usize>,
 }
 
 impl Repo {
@@ -83,7 +173,8 @@ impl Repo {
             let mut commits = self.git.revision_graph(commit_graph.as_ref());
             let bases = self.git.merge_bases_many_with_graph(tips[0], &tips[1..], &mut commits)?;
             let hidden = bases.into_iter().map(|id| id.detach()).collect();
-            Ok(Revisions { tips, hidden, read: commits.detach().into_keys().collect() })
+            let left = vec![tips[0]];
+            Ok(Revisions { tips, hidden, read: commits.detach().into_keys().collect(), left })
         };
         // The dots can also be in the text that a commit is searched by, as in `:/wait... what`.
         range().or_else(|err| self.revisions_without_range(spec).map_err(|_| anyhow!("{err} (in '{spec}')")))
@@ -124,64 +215,206 @@ impl Repo {
     pub fn log_query(&self, query: &LogQuery) -> Result<Vec<LogEntry>> {
         let commit_graph = self.git.commit_graph_if_enabled()?;
         let mut walk = Walk::new(self, commit_graph.as_ref(), query)?;
-        let passes = |id: ObjectId| -> Result<bool> {
-            Ok(match query.filter {
-                Some(filter) => filter(&self.commit_info(id)?),
-                None => true,
-            })
-        };
         let limit = query.limit.unwrap_or(usize::MAX);
-        let mut entries = Vec::new();
+        let mut left = HashSet::new();
+        let mut same = HashSet::new();
+        let mut order = Vec::new();
+        let mut ends = vec![None; walk.nodes.len()];
 
-        if query.revisions.hidden.is_empty() && !query.topological {
+        let given = query.no_walk;
+        let needs_all = match query.links {
+            Links::None => false,
+            Links::Parents => query.paths.is_some(),
+            Links::Lines | Links::Children => true,
+        };
+        let is_simple =
+            query.revisions.left.is_empty() && query.side != Some(Mark::Left) && query.ancestry.is_none() && !needs_all;
+        let has_start = given.is_some() || !query.revisions.hidden.is_empty();
+        if query.ancestry.as_ref().is_some_and(Vec::is_empty) && !has_start {
+            bail!("--ancestry-path needs a commit where the range starts, such as A in A..B");
+        }
+        let mut children: HashMap<usize, Vec<ObjectId>> = HashMap::new();
+        let mut chosen = Vec::new();
+        if let Some(sorted) = given {
+            order = walk.given(&query.revisions.tips, sorted)?;
+            order.retain(|n| !query.revisions.hidden.contains(&walk.nodes[*n].id));
+        } else if query.revisions.hidden.is_empty() && is_simple && query.order == Order::Newest {
             // The walk comes across the commits in the order that is asked for, so it can stop at the limit.
-            while entries.len() < limit
+            let mut skip = query.skip;
+            while chosen.len() < limit
                 && let Some(n) = walk.next()?
             {
-                let Node { id, shown, .. } = walk.nodes[n];
-                if shown && passes(id)? {
-                    entries.push(LogEntry { id, links: Vec::new() });
+                if walk.passes(n, query)? {
+                    match skip.checked_sub(1) {
+                        Some(rest) => skip = rest,
+                        None => chosen.push(n),
+                    }
                 }
             }
-            return Ok(entries);
+        } else {
+            while let Some(n) = walk.next()? {
+                order.push(n);
+            }
+            // If a clock was wrong, the walk can come across a commit before it knows that it is hidden.
+            order.retain(|n| !walk.nodes[*n].hidden);
+            if let Some(relatives) = &query.ancestry {
+                walk.keep_relatives(
+                    &mut order,
+                    if relatives.is_empty() { &query.revisions.hidden } else { relatives },
+                )?;
+            }
+            left = walk.reachable(&query.revisions.left);
+            if query.same != Same::Show && !left.is_empty() {
+                same = walk.same_changes(&order, &left, query.paths)?;
+            }
+            order = walk.sorted(&order, query.order)?;
+            for n in order.iter().rev().filter(|_| query.links == Links::Children) {
+                for parent in walk.linked_parents(*n) {
+                    children.entry(*parent).or_default().push(walk.nodes[*n].id);
+                }
+            }
+        }
+        if chosen.is_empty() {
+            let mark = |n: &usize| if left.contains(n) { Mark::Left } else { Mark::Right };
+            let mut passing = HashSet::new();
+            for n in &order {
+                // (Commits that are only named have no side.)
+                let is_wanted = given.is_some()
+                    || query.side.is_none_or(|side| side == mark(n))
+                        && !(query.same == Same::LeaveOut && same.contains(n));
+                if is_wanted && walk.passes(*n, query)? {
+                    passing.insert(*n);
+                }
+            }
+            if query.links == Links::Lines {
+                // Where the lines of a graph end that lead to a commit.
+                ends = vec![None; walk.nodes.len()];
+                for n in walk.sorted(&order, Order::Topological)?.into_iter().rev() {
+                    ends[n] = match walk.followed(n) {
+                        _ if walk.nodes[n].shown => passing.contains(&n).then_some(n),
+                        [parent] => ends[*parent],
+                        _ => None,
+                    };
+                }
+            }
+            chosen = order.into_iter().filter(|n| passing.contains(n)).skip(query.skip).take(limit).collect();
         }
 
+        let mut entries = Vec::with_capacity(chosen.len());
+        let mut boundary: Vec<usize> = Vec::new();
+        let mut known_boundary = HashSet::new();
+        let shown: HashSet<usize> = chosen.iter().copied().collect();
+        for n in chosen {
+            let mut links = Vec::new();
+            let parents = match query.links {
+                Links::Parents | Links::Children => walk.next_parents(n),
+                Links::None | Links::Lines => walk.parents(n).to_vec(),
+            };
+            for parent in &parents {
+                // (Lines also lead to commits that the limit leaves out: without them, a merge would look like any other commit.)
+                let end = ends.get(*parent).copied().flatten();
+                let is_shown = shown.contains(parent) || end.is_some_and(|end| shown.contains(&end));
+                let outside = (query.boundary && !is_shown).then_some(*parent);
+                if let Some(outside) = outside.filter(|outside| known_boundary.insert(*outside)) {
+                    boundary.push(outside);
+                }
+                if let Some(end) = outside.or(end.filter(|_| walk.followed(n).contains(parent)))
+                    && query.links == Links::Lines
+                    && !links.contains(&walk.nodes[end].id)
+                {
+                    links.push(walk.nodes[end].id);
+                }
+            }
+            let mark = match () {
+                _ if same.contains(&n) => Mark::Same,
+                _ if left.contains(&n) => Mark::Left,
+                _ => Mark::Right,
+            };
+            entries.push(LogEntry { id: walk.nodes[n].id, links, mark, source: walk.nodes[n].source });
+        }
+        boundary.reverse();
+        // What both sides lead to counts as left.
+        let behind_left: HashSet<usize> =
+            left.iter().filter(|n| !walk.nodes[**n].hidden).flat_map(|n| walk.counted_parents(*n)).copied().collect();
+        let by = if query.order == Order::Newest { Order::Topological } else { query.order };
+        for n in walk.sorted(&boundary, by)? {
+            let Node { id, source, .. } = walk.nodes[n];
+            let is_left = behind_left.contains(&n) || query.revisions.left.contains(&id);
+            entries.push(LogEntry { id, links: Vec::new(), mark: Mark::Boundary { is_left }, source });
+        }
+        for entry in &mut entries {
+            match query.links {
+                Links::None | Links::Lines => {}
+                Links::Parents => {
+                    let parents = walk.numbers.get(&entry.id).map(|n| walk.next_parents(*n)).unwrap_or_default();
+                    entry.links = parents.into_iter().map(|n| walk.nodes[n].id).collect();
+                }
+                Links::Children => {
+                    let children = walk.numbers.get(&entry.id).and_then(|n| children.remove(n));
+                    entry.links = children.unwrap_or_default();
+                }
+            }
+        }
+        if query.reverse {
+            entries.reverse();
+        }
+        Ok(entries)
+    }
+
+    /// The hidden commits right behind those of the range, whatever the filter and the limit of `query` leave out.
+    pub fn commits_behind(&self, query: &LogQuery) -> Result<Vec<ObjectId>> {
+        let commit_graph = self.git.commit_graph_if_enabled()?;
+        let mut walk = Walk::new(self, commit_graph.as_ref(), query)?;
         let mut order = Vec::new();
         while let Some(n) = walk.next()? {
             order.push(n);
         }
-        // If a clock was wrong, the walk can come across a commit before it knows that it is hidden.
-        order.retain(|n| !walk.nodes[*n].hidden);
-        // Where the lines of a graph end that lead to a commit.
-        let mut ends = vec![None; walk.nodes.len()];
-        if query.topological {
-            order = walk.topological(&order);
-            for n in order.iter().rev() {
-                ends[*n] = match walk.followed(*n) {
-                    _ if walk.nodes[*n].shown => passes(walk.nodes[*n].id)?.then_some(*n),
-                    [parent] => ends[*parent],
-                    _ => None,
-                };
-            }
-            order.retain(|n| ends[*n] == Some(*n));
+        let in_range = order.into_iter().filter(|n| !walk.nodes[*n].hidden);
+        let behind = in_range.flat_map(|n| walk.followed(n)).filter(|n| walk.nodes[**n].hidden);
+        let mut found: Vec<ObjectId> = behind.map(|n| walk.nodes[*n].id).collect();
+        found.sort_unstable();
+        found.dedup();
+        Ok(found)
+    }
+
+    /// Does `commit` change something in `paths`? For a merge: compared with all of its parents.
+    pub fn changes_paths(&self, commit: &CommitInfo, paths: &Pathspec) -> Result<bool> {
+        let new = self.flat_from_tree(commit.tree)?;
+        let differs = |old: &crate::FlatTree| {
+            crate::flat::diff(old, &new).iter().any(|change| paths.matches(change.path.as_ref()))
+        };
+        if commit.parents.is_empty() || self.shallow_boundary()?.contains(&commit.id) {
+            return Ok(differs(&crate::FlatTree::new()));
         }
-        for n in order {
-            if entries.len() >= limit {
-                break;
+        for parent in &commit.parents {
+            if !differs(&self.flat_from_commit(*parent)?) {
+                return Ok(false);
             }
-            let Node { id, shown, .. } = walk.nodes[n];
-            if !shown || !query.topological && !passes(id)? {
-                continue;
-            }
-            let mut links = Vec::new();
-            for end in walk.followed(n).iter().filter_map(|parent| ends[*parent]) {
-                if !links.contains(&walk.nodes[end].id) {
-                    links.push(walk.nodes[end].id);
-                }
-            }
-            entries.push(LogEntry { id, links });
         }
-        Ok(entries)
+        Ok(true)
+    }
+
+    /// A name for the change that a commit makes: the same one for commits that make the same change to the same files. As
+    /// in `git patch-id`, line numbers and white space don't count.
+    fn change_id(&self, commit: ObjectId, paths: Option<&Pathspec>) -> Result<ObjectId> {
+        let parent = self.git.find_commit(commit)?.parent_ids().next().map(|id| id.detach());
+        let old = parent.map(|parent| self.flat_from_commit(parent)).transpose()?.unwrap_or_default();
+        let mut changes = crate::flat::diff(&old, &self.flat_from_commit(commit)?);
+        changes.retain(|change| paths.is_none_or(|paths| paths.matches(change.path.as_ref())));
+        let mut text = Vec::new();
+        for file in self.diff_changes(&changes, NewSide::Objects, 3)? {
+            let kind = |entry: Option<crate::FlatEntry>| entry.map_or("", |entry| crate::diff::mode_str(entry.kind));
+            text.push_str(format!("{}\0{} {}\0", file.path, kind(file.old), kind(file.new)));
+            if file.binary {
+                let id = |entry: Option<crate::FlatEntry>| entry.map_or(String::new(), |entry| entry.id.to_string());
+                text.push_str(format!("{} {}\0", id(file.old), id(file.new)));
+            }
+            for line in file.hunks.lines().filter(|line| !line.starts_with("@@")) {
+                text.extend(line.bytes().filter(|c| !c.is_ascii_whitespace()));
+                text.push(b'\n');
+            }
+        }
+        self.hash_blob(&text)
     }
 
     /// The commits that can be reached from `tips`, but not from `hidden`, the newest first.
@@ -237,6 +470,8 @@ struct Node {
     only_parent: Option<usize>,
     /// With paths: what they select in its tree (see [`Selection::of`]). `None` until that is needed.
     content: Option<Option<ObjectId>>,
+    /// Which revision led to it, as far as that is known by now: see [`LogEntry::source`].
+    source: Option<usize>,
 }
 
 /// Goes through the history from the newest commit to the oldest, and finds out on the way what is hidden.
@@ -257,6 +492,10 @@ struct Walk<'a> {
     oldest: Option<i64>,
     /// How many commits were visited since only hidden ones are left in the queue.
     surplus: usize,
+    first_parent: bool,
+    /// See [`Walk::simplify`].
+    all_sides: bool,
+    since: Option<i64>,
 }
 
 impl<'a> Walk<'a> {
@@ -277,14 +516,22 @@ impl<'a> Walk<'a> {
             visible: 0,
             oldest: None,
             surplus: 0,
+            first_parent: query.first_parent,
+            all_sides: query.ancestry.is_some(),
+            since: query.since,
         };
-        let Revisions { tips, hidden, read } = &query.revisions;
+        let Revisions { tips, hidden, read, .. } = &query.revisions;
         for id in hidden.iter().chain(tips).chain(read) {
             let n = walk.number(*id);
             walk.read(n)?;
         }
-        for id in hidden {
+        for (i, id) in tips.iter().enumerate() {
             let n = walk.number(*id);
+            walk.nodes[n].source.get_or_insert(i);
+        }
+        for (i, id) in hidden.iter().enumerate() {
+            let n = walk.number(*id);
+            walk.nodes[n].source.get_or_insert(tips.len() + i);
             walk.nodes[n].start = true;
             walk.hide_with_parents(n)?;
         }
@@ -307,6 +554,7 @@ impl<'a> Walk<'a> {
                 shown: false,
                 only_parent: None,
                 content: None,
+                source: None,
             });
             self.nodes.len() - 1
         })
@@ -331,12 +579,193 @@ impl<'a> Walk<'a> {
         self.nodes[n].commit.as_ref().map_or(&[], |(_, parents)| parents)
     }
 
+    /// The parents that are looked at if the commit isn't hidden.
+    fn counted_parents(&self, n: usize) -> &[usize] {
+        let parents = self.parents(n);
+        if self.first_parent { &parents[..parents.len().min(1)] } else { parents }
+    }
+
     /// The parents with which the history goes on.
     fn followed(&self, n: usize) -> &[usize] {
         match &self.nodes[n].only_parent {
             Some(parent) => std::slice::from_ref(parent),
-            None => self.parents(n),
+            None => self.counted_parents(n),
         }
+    }
+
+    /// The parents that `--parents` and `--children` know: all of them, unless one alone explains the content of the paths.
+    fn linked_parents(&self, n: usize) -> &[usize] {
+        self.nodes[n].only_parent.as_ref().map_or(self.parents(n), std::slice::from_ref)
+    }
+
+    /// The parents of a commit. Instead of one that doesn't change the paths, it's the next commit that does or that is hidden.
+    fn next_parents(&self, n: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (i, parent) in self.linked_parents(n).iter().enumerate() {
+            let mut end = Some(*parent);
+            while let Some(at) = end
+                && self.selection.is_some()
+                && (i == 0 || !self.first_parent)
+                && !self.nodes[at].hidden
+                && !self.nodes[at].shown
+            {
+                end = match self.followed(at) {
+                    [] => None,
+                    [parent] => Some(*parent),
+                    _ => break,
+                };
+            }
+            found.extend(end.filter(|end| !found.contains(end)));
+        }
+        found
+    }
+
+    /// The time when a commit was made, if it was read.
+    fn time(&self, n: usize) -> i64 {
+        self.nodes[n].commit.as_ref().map_or(0, |(time, _)| *time)
+    }
+
+    /// Does the query ask for this commit? (Its place in the history aside.)
+    fn passes(&self, n: usize, query: &LogQuery) -> Result<bool> {
+        let Node { id, shown, .. } = self.nodes[n];
+        let (time, parents) = (self.time(n), self.parents(n).len());
+        let is_wanted = shown
+            && query.until.is_none_or(|until| time <= until)
+            && query.since.is_none_or(|since| time >= since)
+            && parents >= query.min_parents
+            && query.max_parents.is_none_or(|max| parents <= max);
+        Ok(is_wanted && query.filter.map_or(Ok(true), |filter| filter(&self.repo.commit_info(id)?))?)
+    }
+
+    /// The commits `ids`, each one once: as given, or the newest first.
+    fn given(&mut self, ids: &[ObjectId], sorted: bool) -> Result<Vec<usize>> {
+        let mut found = Vec::new();
+        for id in ids {
+            let n = self.number(*id);
+            if !found.contains(&n) {
+                self.simplify(n)?;
+                found.push(n);
+            }
+        }
+        if sorted {
+            found.sort_by_key(|n| Reverse(self.time(*n)));
+        }
+        Ok(found)
+    }
+
+    /// The commits that were visited and can be reached from `ids`.
+    fn reachable(&self, ids: &[ObjectId]) -> HashSet<usize> {
+        let mut todo: Vec<usize> = ids.iter().filter_map(|id| self.numbers.get(id).copied()).collect();
+        let mut found = HashSet::new();
+        while let Some(n) = todo.pop() {
+            if self.nodes[n].visited && found.insert(n) {
+                todo.extend(self.counted_parents(n));
+            }
+        }
+        found
+    }
+
+    /// Keep only what is an ancestor or a descendant of one of `ids` in `order`.
+    fn keep_relatives(&mut self, order: &mut Vec<usize>, ids: &[ObjectId]) -> Result<()> {
+        let among: HashSet<usize> = order.iter().copied().collect();
+        let is_given = |n: &usize| ids.contains(&self.nodes[*n].id);
+        let given: Vec<ObjectId> =
+            ids.iter().copied().filter(|id| self.numbers.get(id).is_some_and(|n| among.contains(n))).collect();
+        let mut related = self.reachable(&given);
+        // The descendants: the parents come first in the topological order that is turned round.
+        let mut descendants: HashSet<usize> = HashSet::new();
+        for n in self.topological(order).into_iter().rev() {
+            if is_given(&n)
+                || self.counted_parents(n).iter().any(|parent| is_given(parent) || descendants.contains(parent))
+            {
+                descendants.insert(n);
+            }
+        }
+        related.extend(descendants);
+        order.retain(|n| related.contains(n));
+
+        // Merges are now only compared with the parents that are left, if there are any.
+        let left: HashSet<usize> = order.iter().copied().collect();
+        let has_paths = self.selection.is_some();
+        for n in order.iter().copied().filter(|_| has_paths) {
+            let mut parents = self.counted_parents(n).to_vec();
+            if parents.len() < 2 {
+                continue;
+            }
+            let is_left = |parent: &usize| left.contains(parent) || self.nodes[*parent].start;
+            if parents.iter().any(is_left) {
+                parents.retain(is_left);
+            }
+            let content = self.content(n)?;
+            let mut shown = false;
+            for parent in parents {
+                shown |= self.content(parent)? != content;
+            }
+            self.nodes[n].shown = shown;
+        }
+        Ok(())
+    }
+
+    /// The commits in `order` that make the same change as one of the other side. Merges make none.
+    fn same_changes(&self, order: &[usize], left: &HashSet<usize>, paths: Option<&Pathspec>) -> Result<HashSet<usize>> {
+        let mut changes: HashMap<ObjectId, [Vec<usize>; 2]> = HashMap::new();
+        for n in order.iter().filter(|n| self.parents(**n).len() < 2) {
+            let change = self.repo.change_id(self.nodes[*n].id, paths)?;
+            changes.entry(change).or_default()[usize::from(left.contains(n))].push(*n);
+        }
+        let on_both_sides = changes.into_values().filter(|sides| sides.iter().all(|side| !side.is_empty()));
+        Ok(on_both_sides.flatten().flatten().collect())
+    }
+
+    /// The commits `order`, which are as they were visited, in another order.
+    fn sorted(&self, order: &[usize], by: Order) -> Result<Vec<usize>> {
+        let time = |n: usize| match by {
+            Order::AuthorDate => self.repo.commit_info(self.nodes[n].id).map(|info| info.author_time),
+            _ => Ok(self.time(n)),
+        };
+        if by == Order::Newest {
+            return Ok(order.to_vec());
+        }
+        if by == Order::Topological {
+            return Ok(self.topological(order));
+        }
+        let mut children = self.children(order);
+        let mut ready = BinaryHeap::new();
+        let mut added = 0;
+        for n in order.iter().copied().filter(|n| children[*n] == Some(0)) {
+            ready.push((time(n)?, Reverse(added), n));
+            added += 1;
+        }
+        let mut sorted = Vec::with_capacity(order.len());
+        while let Some((_, _, n)) = ready.pop() {
+            sorted.push(n);
+            for parent in self.linked_parents(n) {
+                if let Some(children) = &mut children[*parent] {
+                    *children -= 1;
+                    if *children == 0 {
+                        ready.push((time(*parent)?, Reverse(added), *parent));
+                        added += 1;
+                    }
+                }
+            }
+        }
+        Ok(sorted)
+    }
+
+    /// How many children each commit has in `order`. `None` for those that aren't in it.
+    ///
+    /// As in Git, a merge comes before all of its parents, also if only the first one was followed and another tip led to them.
+    fn children(&self, order: &[usize]) -> Vec<Option<usize>> {
+        let mut children = vec![None; self.nodes.len()];
+        for n in order {
+            children[*n] = Some(0);
+        }
+        for parent in order.iter().flat_map(|n| self.linked_parents(*n)) {
+            if let Some(children) = &mut children[*parent] {
+                *children += 1;
+            }
+        }
+        children
     }
 
     /// Hide a commit, and everything before it as far as it was read.
@@ -377,9 +806,14 @@ impl<'a> Walk<'a> {
             self.nodes[n].visited = true;
             if !self.nodes[n].hidden {
                 self.visible -= 1;
+                if self.since.is_some_and(|since| time < since) {
+                    // As in Git, the history ends here, even if a clock was wrong and there are newer ones behind it.
+                    continue;
+                }
                 self.oldest = Some(self.oldest.map_or(time, |oldest| oldest.min(time)));
                 self.simplify(n)?;
                 for parent in self.followed(n).to_vec() {
+                    self.nodes[parent].source = self.nodes[parent].source.or(self.nodes[n].source);
                     self.enqueue(parent)?;
                 }
                 return Ok(Some(n));
@@ -411,6 +845,8 @@ impl<'a> Walk<'a> {
     /// one only: the others didn't add anything that is still there. A hidden parent doesn't count for
     /// this, or it would hide what the other parents changed in the range. But the commit where the
     /// range starts does count: compared with that one, nothing changed.
+    ///
+    /// With `all_sides`, the history goes on with all of them, and a merge is shown if it differs from any.
     fn simplify(&mut self, n: usize) -> Result<()> {
         if self.selection.is_none() {
             self.nodes[n].shown = true;
@@ -418,16 +854,17 @@ impl<'a> Walk<'a> {
         }
         let content = self.content(n)?;
         let mut parents = Vec::new();
-        for parent in self.parents(n).to_vec() {
+        for parent in self.counted_parents(n).to_vec() {
             self.read(parent)?;
             let counts = !self.nodes[parent].hidden || self.nodes[parent].start;
             parents.push((parent, counts, self.content(parent)? == content));
         }
-        let same = parents.iter().find(|(_, counts, same)| *counts && *same);
+        let same = parents.iter().find(|(_, counts, same)| *counts && *same && !self.all_sides);
         let shown = match parents[..] {
             [] => content.is_some(), // compared with an empty tree
             [(_, _, same)] => !same,
             _ if same.is_some() => false,
+            _ if self.all_sides => parents.iter().any(|(_, _, same)| !same),
             _ => parents.iter().any(|(_, counts, same)| *counts || !same),
         };
         self.nodes[n].only_parent = same.map(|(parent, ..)| *parent);
@@ -451,20 +888,12 @@ impl<'a> Walk<'a> {
     /// Sort `order`, the commits as they were visited, so that no commit comes before its children. A
     /// branch is followed as far as possible, and after a merge its last parent comes first.
     fn topological(&self, order: &[usize]) -> Vec<usize> {
-        let mut children = vec![None; self.nodes.len()];
-        for n in order {
-            children[*n] = Some(0);
-        }
-        for parent in order.iter().flat_map(|n| self.followed(*n)) {
-            if let Some(children) = &mut children[*parent] {
-                *children += 1;
-            }
-        }
+        let mut children = self.children(order);
         let mut ready: Vec<usize> = order.iter().rev().copied().filter(|n| children[*n] == Some(0)).collect();
         let mut sorted = Vec::with_capacity(order.len());
         while let Some(n) = ready.pop() {
             sorted.push(n);
-            for parent in self.followed(n) {
+            for parent in self.linked_parents(n) {
                 if let Some(children) = &mut children[*parent] {
                     *children -= 1;
                     if *children == 0 {
@@ -590,7 +1019,13 @@ mod tests {
         fn graph(&self, tips: &[usize], hidden: &[usize], paths: &[&str]) -> Vec<(usize, Vec<usize>)> {
             let paths = self.paths(paths);
             let revisions = self.revisions(tips, hidden);
-            let query = LogQuery { revisions, paths: Some(&paths), topological: true, ..Default::default() };
+            let query = LogQuery {
+                revisions,
+                paths: Some(&paths),
+                order: Order::Topological,
+                links: Links::Lines,
+                ..Default::default()
+            };
             let entries = self.repo.log_query(&query).unwrap().into_iter();
             entries.map(|e| (self.number(e.id), e.links.into_iter().map(|id| self.number(id)).collect())).collect()
         }
@@ -752,15 +1187,16 @@ mod tests {
         for n in 0..4 {
             history.commit(n as i64, &(0..n).rev().take(1).collect::<Vec<_>>(), &[]);
         }
-        let odd = |c: &CommitInfo| c.message.starts_with("c1") || c.message.starts_with("c3");
-        let query = |topological| LogQuery {
+        let odd = |c: &CommitInfo| Ok(c.message.starts_with("c1") || c.message.starts_with("c3"));
+        let query = |order| LogQuery {
             revisions: history.revisions(&[3], &[]),
             filter: Some(&odd),
-            topological,
+            order,
+            links: Links::Lines,
             ..Default::default()
         };
-        assert_eq!(history.log(query(false)), [3, 1]);
-        let entries = history.repo.log_query(&query(true)).unwrap();
+        assert_eq!(history.log(query(Order::Newest)), [3, 1]);
+        let entries = history.repo.log_query(&query(Order::Topological)).unwrap();
         assert_eq!(entries.iter().map(|e| (history.number(e.id), e.links.len())).collect::<Vec<_>>(), [(3, 0), (1, 0)]);
     }
 
@@ -807,8 +1243,8 @@ mod tests {
             let hidden_too = reachable(&hidden);
             let expected: Vec<usize> = reachable(&tips).difference(&hidden_too).copied().collect();
 
-            for topological in [false, true] {
-                let query = |limit| LogQuery { revisions: history.revisions(&tips, &hidden), limit, topological, ..Default::default() };
+            for order in [Order::Newest, Order::Topological] {
+                let query = |limit| LogQuery { revisions: history.revisions(&tips, &hidden), limit, order, ..Default::default() };
                 let shown = history.log(query(None));
                 let mut sorted = shown.clone();
                 sorted.sort_unstable();
@@ -817,7 +1253,7 @@ mod tests {
 
                 for (i, n) in shown.iter().enumerate() {
                     let (before, rest) = shown.split_at(i);
-                    if topological {
+                    if order == Order::Topological {
                         prop_assert!(!before.iter().any(|child| commits[*n].1.contains(child)), "a parent before {n}: {shown:?}");
                     } else {
                         // It's the newest of those given, and of the parents of those already shown.

@@ -30,7 +30,14 @@ pub struct BlameLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphRow {
     /// A commit line: graph prefix and the index of the commit in the input.
-    Commit { prefix: String, index: usize },
+    Commit {
+        prefix: String,
+        index: usize,
+        /// How many lanes go on after the edges below it.
+        lanes: usize,
+        /// How many columns the graph takes beside the text of the commit.
+        width: usize,
+    },
     /// A connector line between commits (`|\`, `|/`).
     Edge(String),
 }
@@ -143,10 +150,12 @@ pub fn render_graph(commits: &[LogEntry]) -> Vec<GraphRow> {
             lanes.len() - 1
         });
         let prefix = "| ".repeat(col) + "* " + &"| ".repeat(lanes.len() - col - 1);
-        rows.push(GraphRow::Commit { prefix, index });
+        let (place, before) = (rows.len(), lanes.len());
+        rows.push(GraphRow::Commit { prefix, index, lanes: 0, width: 0 });
 
         // The lane goes on with the first parent, the others open new lanes to the right of it.
         lanes.splice(col..=col, commit.links.iter().copied());
+        let columns = 2 * before.max(lanes.len());
         if commit.links.len() > 1 {
             rows.push(edge("| ".repeat(col) + "|" + &"\\ ".repeat(lanes.len() - col - 1)));
         } else if commit.links.is_empty() && col < lanes.len() {
@@ -163,6 +172,9 @@ pub fn render_graph(commits: &[LogEntry]) -> Vec<GraphRow> {
             for i in (left + 1..right).rev() {
                 rows.push(edge("| ".repeat(i - 1) + "|/" + &"| ".repeat(lanes.len() - i)));
             }
+        }
+        if let GraphRow::Commit { lanes: after, width, .. } = &mut rows[place] {
+            (*after, *width) = (lanes.len(), columns);
         }
     }
     rows
@@ -182,18 +194,29 @@ mod tests {
     }
 
     fn commit(n: u8, links: &[u8]) -> LogEntry {
-        LogEntry { id: id(n), links: links.iter().map(|p| id(*p)).collect() }
+        LogEntry { id: id(n), links: links.iter().map(|p| id(*p)).collect(), mark: Default::default(), source: None }
     }
 
     fn render(commits: &[LogEntry]) -> String {
         render_graph(commits)
             .into_iter()
             .map(|r| match r {
-                GraphRow::Commit { prefix, index } => format!("{}{}", prefix, index),
+                GraphRow::Commit { prefix, index, .. } => format!("{}{}", prefix, index),
                 GraphRow::Edge(e) => e,
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Text of several lines goes on beside the edges, and then beside the lanes that are left.
+    #[test]
+    fn a_commit_knows_what_stands_beside_its_text() {
+        let commits = [commit(4, &[3, 2]), commit(2, &[1]), commit(3, &[1]), commit(1, &[])];
+        let rows = render_graph(&commits).into_iter().filter_map(|row| match row {
+            GraphRow::Commit { lanes, width, .. } => Some((lanes, width)),
+            GraphRow::Edge(_) => None,
+        });
+        assert_eq!(rows.collect::<Vec<_>>(), [(2, 4), (2, 4), (1, 4), (0, 2)]);
     }
 
     #[test]
@@ -277,7 +300,7 @@ mod tests {
             let mut places = Vec::new();
             for row in render_graph(&commits) {
                 rows.push(match row {
-                    GraphRow::Commit { prefix, index } => {
+                    GraphRow::Commit { prefix, index, .. } => {
                         prop_assert_eq!(index, places.len());
                         places.push(rows.len());
                         prefix.into_bytes()

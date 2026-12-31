@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
-use gix::bstr::ByteSlice;
+use gix::bstr::{BStr, ByteSlice};
 
 use crate::{HeadState, Repo, flat};
 
@@ -296,18 +296,22 @@ impl Repo {
         let committer = decoded.committer()?;
         let author_time = author.time()?;
         let committer_time = committer.time()?;
+        let text = |bytes: &BStr| {
+            let encoding = decoded.encoding.map(|name| name.as_bytes()).unwrap_or_default();
+            crate::text::decoded(bytes, encoding).unwrap_or_else(|| bytes.to_str_lossy().into_owned())
+        };
         Ok(CommitInfo {
             id,
             tree: decoded.tree(),
             parents: decoded.parents().collect(),
-            author_name: author.name.to_str_lossy().into_owned(),
-            author_email: author.email.to_str_lossy().into_owned(),
+            author_name: text(author.name),
+            author_email: text(author.email),
             author_time: author_time.seconds,
             author_offset: author_time.offset,
-            committer_name: committer.name.to_str_lossy().into_owned(),
-            committer_email: committer.email.to_str_lossy().into_owned(),
+            committer_name: text(committer.name),
+            committer_email: text(committer.email),
             committer_time: committer_time.seconds,
-            message: decoded.message.to_str_lossy().into_owned(),
+            message: text(decoded.message),
         })
     }
 

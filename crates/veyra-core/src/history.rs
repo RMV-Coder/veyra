@@ -21,6 +21,11 @@ pub struct DescribeOptions {
     pub long: bool,
     /// Fall back to the abbreviated id when no tag is found.
     pub always: bool,
+    /// How many characters of the id to print at least. With 0, only the name of the tag.
+    pub abbrev: Option<usize>,
+    /// Consider only tags that match one of these patterns, and none of the others.
+    pub matching: Vec<String>,
+    pub excluded: Vec<String>,
 }
 
 /// Commits reachable from `tip` but not from any of `hidden`.
@@ -33,7 +38,15 @@ impl Repo {
     pub fn describe(&self, commit: ObjectId, options: &DescribeOptions) -> Result<Option<String>> {
         // Tagged commits (annotated first, as Git prefers them).
         let mut tagged: HashMap<ObjectId, (bool, String)> = HashMap::new();
+        let matches = |patterns: &[String], name: &str| {
+            let mode = gix::glob::wildmatch::Mode::empty();
+            patterns.iter().any(|pattern| gix::glob::wildmatch(pattern.as_str().into(), name.into(), mode))
+        };
         for (name, id) in self.tags()? {
+            if !(options.matching.is_empty() || matches(&options.matching, &name)) || matches(&options.excluded, &name)
+            {
+                continue;
+            }
             let annotated = self.git.find_object(id)?.kind == gix::object::Kind::Tag;
             if !annotated && !options.tags {
                 continue;
@@ -58,8 +71,9 @@ impl Repo {
             }
         }
         candidates.sort();
-        let abbrev = crate::short(&commit);
+        let abbrev = self.short_id(commit, options.abbrev)?;
         Ok(match candidates.first() {
+            Some((_, name, _)) if options.abbrev == Some(0) => Some(name.clone()),
             Some((0, name, _)) if !options.long => Some(name.clone()),
             Some((n, name, _)) => Some(format!("{name}-{n}-g{abbrev}")),
             None if options.always => Some(abbrev),

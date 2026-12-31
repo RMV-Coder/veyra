@@ -30,6 +30,8 @@ fancy-regex = "0.22"
 globset = "0.4"
 similar = "2"
 jiff = "0.2"
+encoding_rs = "0.8"
+unicode-width = "0.2"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 anstream = "0.6"
 anstyle = "1"

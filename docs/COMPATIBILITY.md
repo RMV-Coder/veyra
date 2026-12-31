@@ -14,7 +14,7 @@ and what is not supported yet.
   that people and programs often use and that Veyra 1.3 refused, and seven that stay refused (see
   [below](#what-stays-refused)). It runs each with both tools in the same repository and compares the output, for commands that
   only read, or else the exit code, the refs, the index, the files, the config and what is in progress. The list also says
-  which ones don't work yet. 1.4 took the first 35.
+  which ones don't work yet. 1.4 took the first 35, and 1.5 the next 34.
 * **History limits.** The suite compares the commits selected by `veyra log --oneline -2`
   and other numeric limits with Git, including zero and counts larger than the history.
 * **Ranges and paths in the history.** The suite compares the commits that `veyra log` and `git log` show, and their
@@ -24,6 +24,17 @@ and what is not supported yet.
   definitions in Git's documentation, also with wrong clocks. Deliberate differences: a name that is both a
   revision and a file is taken as the revision (Git refuses it without `--`); `--graph` draws a merge of more than two parents without Git's `*-.`. In a bare repository,
   `log` takes no paths.
+* **Options for the history.** The suite compares the output of `log`, `show`, `rev-list`, `reflog` and `bisect visualize`, byte for
+  byte: about 150 ways to choose commits in a history with a merge, the same change on two branches, tags and remote branches; all
+  formats and placeholders over commits with subjects of several lines, no message, another encoding, notes, trailers and
+  `.mailmap`, with and without colours; graphs of two lanes; signatures; text that isn't UTF-8; the parents, children and names of commits (`--parents`,
+  `--children`, `--source`, `%S`) next to ranges, paths and limits; and all formats of dates. Git's answers to `--since=<text>` at several times are in the
+  unit tests. Deliberate differences: `--graph` puts a commit on one line and draws edges its own way; dates so far back that Git's
+  arithmetic overflows are the start of time; with `--ancestry-path` and paths, `--parents` and `--children` don't add merges that
+  change nothing in these paths; paths count with `--no-walk`, whatever else is given; `--disk-usage` and `--bisect` are refused; and `reflog expire` and `delete` are,
+  because `undo` needs the reflog. In a shallow clone, `--pretty=raw` doesn't name the parents that are missing, and `--decorate`
+  doesn't say `grafted`. `--all` starts from the HEAD of this worktree, not from those of the others. A commit without a valid
+  date has that of 1970. `log -g` has no `--grep-reflog`. `log -p`, `--name-only`, `--follow`, `-S`, `-G` and `-L` don't work yet.
 * **Diffstats.** The suite compares `veyra log --stat` (full and `--oneline`, with counts and
   revisions) with `git log --stat`: root, merge, empty and binary commits, scaled graphs and
   shortened long paths.

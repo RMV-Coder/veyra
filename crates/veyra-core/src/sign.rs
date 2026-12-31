@@ -36,11 +36,36 @@ pub struct VerifyOutcome {
     pub trust: String,
     pub signer: Option<String>,
     pub key: Option<String>,
+    /// The fingerprint of the key, and of the main key if it is a subkey.
+    pub fingerprint: Option<String>,
+    pub primary_fingerprint: Option<String>,
     /// The verifier's human-readable output.
     pub output: String,
 }
 
+impl VerifyOutcome {
+    /// The letter that `%G?` stands for in a format: `G` for a good signature, `U` for one of somebody unknown, `B` for a bad one, `X` for
+    /// one that has expired, `Y` or `R` for one with a key that has expired or was revoked, and `E` if it can't be checked.
+    pub fn letter(&self) -> char {
+        match self.status.as_str() {
+            "good" if matches!(self.trust.as_str(), "undefined" | "never") => 'U',
+            "good" => 'G',
+            "bad" => 'B',
+            "expired" => 'X',
+            "expiredkey" => 'Y',
+            "revokedkey" => 'R',
+            _ => 'E',
+        }
+    }
+}
+
 fn to_outcome(o: gix::commit::verify::Outcome) -> VerifyOutcome {
+    let mut output = o.output.to_str_lossy().trim().to_owned();
+    // `ssh-keygen` says that in another run, whose output isn't here: the signature is good, but nobody knows whose it is.
+    let is_good_ssh = o.format == gix::objs::signature::Format::Ssh && format!("{:?}", o.status) == "Good";
+    if is_good_ssh && o.signer.is_none() {
+        output += "\nNo principal matched.";
+    }
     VerifyOutcome {
         format: format!("{:?}", o.format).to_lowercase(),
         valid: o.is_valid(),
@@ -48,7 +73,9 @@ fn to_outcome(o: gix::commit::verify::Outcome) -> VerifyOutcome {
         trust: format!("{:?}", o.trust_level).to_lowercase(),
         signer: o.signer.map(|s| s.to_str_lossy().into_owned()),
         key: o.key.map(|s| s.to_str_lossy().into_owned()),
-        output: o.output.to_str_lossy().trim().to_owned(),
+        fingerprint: o.fingerprint.map(|s| s.to_str_lossy().into_owned()),
+        primary_fingerprint: o.primary_key_fingerprint.map(|s| s.to_str_lossy().into_owned()),
+        output,
     }
 }
 
@@ -197,7 +224,35 @@ fn expand_home(path: &str) -> String {
 mod tests {
     use gix::objs::WriteTo;
 
-    use super::encoder_message;
+    use super::{VerifyOutcome, encoder_message};
+
+    #[test]
+    fn each_result_has_gits_letter() {
+        for (status, trust, letter) in [
+            ("good", "ultimate", 'G'),
+            ("good", "marginal", 'G'),
+            ("good", "undefined", 'U'),
+            ("bad", "undefined", 'B'),
+            ("expired", "fully", 'X'),
+            ("expiredkey", "fully", 'Y'),
+            ("revokedkey", "fully", 'R'),
+            ("error", "undefined", 'E'),
+            ("unknown", "undefined", 'E'),
+        ] {
+            let outcome = VerifyOutcome {
+                format: "ssh".into(),
+                valid: false,
+                status: status.into(),
+                trust: trust.into(),
+                signer: None,
+                key: None,
+                fingerprint: None,
+                primary_fingerprint: None,
+                output: String::new(),
+            };
+            assert_eq!(outcome.letter(), letter, "{status} {trust}");
+        }
+    }
 
     const HEADER: &str = "object 0000000000000000000000000000000000000000\ntype commit\ntag t\n";
 

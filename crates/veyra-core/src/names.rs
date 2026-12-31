@@ -10,6 +10,7 @@ use gix::object::Kind;
 use crate::Repo;
 use crate::listing::path_in_tree;
 use crate::log::{Revisions, is_shorthand};
+use crate::pretty::Person;
 
 /// What a name stands for, see [`Repo::named`].
 #[derive(Debug, Clone)]
@@ -22,11 +23,11 @@ pub enum Named {
 /// An annotated tag, see [`Repo::tags_at`].
 #[derive(Debug, Clone)]
 pub struct Tag {
-    pub name: String,
-    /// Name, address, and when (seconds and offset). Very old tags have none.
-    pub tagger: Option<(String, String, i64, i32)>,
+    pub(crate) name: BString,
+    /// Very old tags have none.
+    pub(crate) tagger: Option<Person>,
     /// With the signature, if there is one.
-    pub message: BString,
+    pub(crate) message: Option<BString>,
 }
 
 /// The trees that `diff` compares.
@@ -125,11 +126,12 @@ impl Repo {
                 .with_context(|| format!("the tag {object} is damaged"))?;
             let tagger = tag.tagger()?.map(|tagger| -> Result<_> {
                 let time = tagger.time()?;
-                Ok((tagger.name.to_str_lossy().into(), tagger.email.to_str_lossy().into(), time.seconds, time.offset))
+                let (name, email) = (tagger.name.to_owned(), tagger.email.to_owned());
+                Ok(Person { name, email, seconds: time.seconds, offset: time.offset })
             });
             // (The parsed message is without the signature.)
-            let message = raw.data.split_once_str("\n\n").map(|(_, message)| message.into()).unwrap_or_default();
-            tags.push(Tag { name: tag.name.to_str_lossy().into(), tagger: tagger.transpose()?, message });
+            let message = raw.data.split_once_str("\n\n").map(|(_, message)| message.into());
+            tags.push(Tag { name: tag.name.to_owned(), tagger: tagger.transpose()?, message });
             object = tag.target();
         }
     }
@@ -194,7 +196,7 @@ impl Repo {
 
 /// The two parts of a name like `HEAD:a/b` or `:2:a/b`: what the path is in, without the colon after it, and the path. `None` for
 /// all others, such as `HEAD^{/fix: that}` or `:/fix`, which look for a commit by its message.
-fn split_path(name: &str) -> Option<(&str, &str)> {
+pub fn split_path(name: &str) -> Option<(&str, &str)> {
     if let Some(rest) = name.strip_prefix(':') {
         return match rest.as_bytes() {
             [b'/', ..] => None,

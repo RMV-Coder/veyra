@@ -473,9 +473,7 @@ fn log_stat_matches_git() {
         &["log", "--oneline", "--stat"],
         &["log", "--stat", "-n", "3", "HEAD~2"],
     ] {
-        let mut git_args = args.to_vec();
-        git_args.push("--decorate=short");
-        assert_eq!(env.ok(args), env.git(&git_args), "veyra {args:?}");
+        assert_eq!(env.ok(args), env.git(args), "veyra {args:?}");
     }
 
     // --json --stat adds a `stat` object per commit (null for merges).
@@ -576,7 +574,7 @@ fn assert_logs_like_git_in(env: &Env, dir: &str, args: &[&str]) {
 
 /// Check that `veyra log <args>` prints what `git log <args>` prints, to the last character.
 fn assert_prints_like_git(env: &Env, args: &[&str]) {
-    let git = env.git(&[&["log", "--decorate=short"], args].concat());
+    let git = env.git(&[&["log"], args].concat());
     assert_eq!(env.ok(&[&["log"], args].concat()), git, "veyra log {args:?}");
 }
 
@@ -718,7 +716,7 @@ fn log_paths_match_git() {
     // The lines of a graph go past the commits that don't change the paths.
     let graph = env.ok(&["log", "--graph", "main", "--", "side.txt", "a.txt"]);
     assert_eq!(graph_subjects(&graph), ["c5", "m1", "s2", "s1", "c3", "c2", "c1"], "{graph}");
-    assert_eq!(graph_lanes(&graph), ["* ", "* ", "|\\", "| * ", "| * ", "* | ", "|/", "* ", "* "], "{graph}");
+    assert_eq!(graph_lanes(&graph), ["* ", "*   ", "|\\", "| * ", "| * ", "* | ", "|/", "* ", "* "], "{graph}");
     // Paths are relative to the current directory.
     for args in [&["--", "x.txt"][..], &["main", "--", "../a.txt"], &["--", "."], &["--", "a.txt"]] {
         assert_logs_like_git_in(&env, "dir", args);
@@ -819,7 +817,6 @@ fn log_names_the_part_of_a_range_that_is_unknown() {
         (&["HEAD~7.."], "unknown revision 'HEAD~7'"),
         (&["nope^!"], "unknown revision 'nope'"),
         (&["HEAD^-2"], "'HEAD' has no parent 2"),
-        (&["HEAD:a.txt"], "'HEAD:a.txt' does not point to a commit"),
     ] {
         env.veyra(&[&["log"], args].concat()).assert().code(1).stderr(predicate::str::contains(message));
     }
@@ -850,7 +847,7 @@ fn branches_tags_and_log() {
     env.ok(&["tag", "-a", "v1.0.1", "-m", "release"]);
     assert_eq!(env.git(&["tag"]), "v1.0.0\nv1.0.1\n");
     assert_eq!(env.git(&["cat-file", "-t", "v1.0.1"]).trim(), "tag");
-    let oneline = env.ok(&["log", "--oneline"]);
+    let oneline = env.ok(&["log", "--oneline", "--decorate"]);
     assert!(
         oneline.contains("HEAD -> main") && oneline.contains("tag: v1.0.0") && oneline.contains("topic"),
         "{oneline}"

@@ -69,12 +69,13 @@ pub fn shortlog(ctx: &Ctx, spec: Option<String>, summary: bool, numbered: bool, 
 pub fn describe(ctx: &Ctx, revision: Option<String>, tags: bool, long: bool, always: bool, dirty: bool) -> Result<()> {
     let repo = ctx.repo()?;
     let commit = repo.rev_parse_commit(revision.as_deref().unwrap_or("HEAD"))?;
-    let name = repo.describe(commit, &DescribeOptions { tags, long, always })?.with_context(|| {
-        format!(
-            "no tags can describe {}\n  hint: --tags uses lightweight tags too; --always falls back to the id",
-            veyra_core::short(&commit)
-        )
-    })?;
+    let name =
+        repo.describe(commit, &DescribeOptions { tags, long, always, ..Default::default() })?.with_context(|| {
+            format!(
+                "no tags can describe {}\n  hint: --tags uses lightweight tags too; --always falls back to the id",
+                veyra_core::short(&commit)
+            )
+        })?;
     let suffix = if dirty && revision.is_none() {
         let s = repo.status()?;
         if s.staged.is_empty() && s.worktree.is_clean() { "" } else { "-dirty" }
@@ -246,6 +247,7 @@ pub fn bisect(ctx: &Ctx, command: BisectCommand) -> Result<()> {
             let s = bisect_mark(ctx, &repo, "skip", revision.as_deref())?;
             report_bisect(&repo, &s)?;
         }
+        BisectCommand::Visualize(args) => return super::log::bisect_visualize(ctx, *args),
         BisectCommand::Run { command } => {
             let cmdline = command.join(" ");
             loop {

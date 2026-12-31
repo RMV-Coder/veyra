@@ -254,7 +254,7 @@ fn json_is_printed_or_missed() {
         ("status --json", true),
         ("branch --json", true),
         ("log --json", true),
-        ("show v1 --json", false),
+        ("show v1 --json", true),
         ("tag -d t1 --json", false),
     ] {
         let out = env.run(&format!("v {command}"));

@@ -3,6 +3,7 @@
 
 mod daily;
 mod fetch;
+mod logs;
 mod merges;
 mod objects;
 mod paths;

@@ -3,6 +3,40 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.5.0
+
+The history: 34 more command lines of Git that Veyra refused. The suite compares what they print with Git's output, byte for byte.
+
+- **Changed: `log` shows the names of branches and tags only on a terminal,** as Git does, so that scripts get what Git gives them.
+  `--decorate` shows them everywhere, and `log.decorate` sets the default. Short ids are as long as Git makes them
+  (`core.abbrev`), and not always 7 characters.
+
+**New options and commands**
+
+- `log` finds commits by `--author`, `--committer` and `--grep` (with `-i`, `-E`, `-F`, `-P`, `--all-match`, `--invert-grep`), and shows
+  in colour what it found. `--since` and `--until` take all dates that Git understands, such as `"2 weeks ago"`.
+- `--merges`, `--no-merges`, `--min-parents`, `--max-parents`, `--first-parent` (with `--stat`, merges are compared with it),
+  `--ancestry-path` and `--skip` choose commits, too.
+- It starts from `--branches`, `--tags`, `--remotes` and `--glob`, all with patterns, without what comes after `--exclude` or
+  `--not`, and `--no-walk` shows only the commits that are named.
+- `--reverse`, `--date-order`, `--author-date-order` and `--topo-order` say in which order.
+- For `A...B`: `--left-right`, `--left-only`, `--right-only`, `--cherry-pick`, `--cherry-mark`, `--cherry`, and `--boundary`.
+- `--format` and `--pretty` take all formats of Git, with placeholders, colours, columns, trailers and names from
+  `pretty.<name>`. `--date` takes all formats of dates. `--abbrev-commit`, `--abbrev`, `--decorate`, `--decorate-refs`, `--notes`,
+  `--mailmap`, `--source` and `--show-signature` are there, too, and the settings `format.pretty`, `log.date`, `log.decorate`,
+  `log.abbrevCommit`, `log.showSignature` and `log.mailmap`.
+- `show` takes the same formats, and `-s` leaves out the changes.
+- New: `rev-list` for scripts, `reflog` (`show`, `list`, `exists`) and `log -g` for where a branch has been, and
+  `bisect visualize`, which prints what is left to test.
+- `show`, `reflog` and `log -g` print JSON with `--json`. Before, `show --json` printed plain text.
+- `color.diff` and `color.ui` decide about the colours of `log`, `show` and `reflog`, as in Git. `NO_COLOR` still turns them off.
+
+**Fixed**
+
+- Messages and names in another encoding than UTF-8 are read as what the commit says they are, everywhere in Veyra. Characters like
+  `é` in old commits became `�`.
+- A graph with `-n` still shows the lanes of a merge whose other side is left out.
+
 ## 1.4.4
 
 - **Fixed:** the tests pass with Git 2.55, too, where `git show <tag> -- <path>` also shows a commit that doesn't change the path (Git

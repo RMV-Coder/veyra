@@ -28,6 +28,12 @@ impl Repo {
         }
     }
 
+    /// Where the notes are that `log` shows with the commits.
+    pub fn notes_ref(&self) -> String {
+        let name = std::env::var("GIT_NOTES_REF").ok().filter(|name| !name.is_empty());
+        name.or_else(|| self.config_get("core.notesRef")).unwrap_or_else(|| DEFAULT_NOTES_REF.into())
+    }
+
     /// All notes on `notes_ref`: `(annotated object, note blob)`.
     pub fn notes(&self, notes_ref: &str) -> Result<Vec<(ObjectId, ObjectId)>> {
         let Some(tip) = self.ref_target(notes_ref)? else { return Ok(Vec::new()) };

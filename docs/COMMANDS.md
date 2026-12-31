@@ -96,25 +96,50 @@ error before anything happens. `archive` takes magic in the top directory of the
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | `-N` (e.g. `-2`), `-n N` and `--max-count=N` are equivalent. Last count wins. Decorations. `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
+| `git log [revs] [-n N] [--oneline] [--all]` | `veyra log …` | ✅ | `-N` (e.g. `-2`), `-n N` and `--max-count=N` are equivalent. Last count wins. Which commits, in which order and how they are written: [below](#log-show-rev-list-and-reflog). `--json`. `--trailer Intent=<id>`. `--all` hides `refs/veyra/*`. |
 | `git log A..B` / `A...B` / `^A B` / `A^!` | `veyra log A..B` … | ✅ | Every range of `git log`, several at once and with all options: `A..B` (in B but not in A), `A..`, `..B`, `A...B` (in only one of them), `^A` (not in A), `A^!` (only A), `A^@` (its parents), `A^-<n>` |
 | `git log [revs] -- <paths>` | `veyra log [revs] -- <paths>` | ✅ | The commits that change these files or directories, with Git's default history simplification. Wildcards work as in Git. `--` is optional before paths that exist. With `--stat`, only files in the paths are listed. |
-| `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's; works with ranges, paths, `-n` and `--trailer` |
-| `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
-| `git show [<object>…] [-- <paths>]` | `veyra show … [--stat]` | ✅ | Commits, ranges (`A..B`), tags (an annotated one with its message, and then what it is for), folders and files of a commit (`HEAD~2:src/main.rs`, printed byte for byte), several at once. With paths, only these files of a commit. `--stat` uses the same layout as `log --stat` |
+| `git log --graph` | `veyra log --graph` | ✅ | Topological order unless another is asked for, lanes drawn Veyra's own way, and one line for each commit unless another format is asked for (`--format`, `--pretty`) |
+| `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`, unless `--first-parent` is there. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
+| `git show [<object>…] [-s] [--format=<format>] [-- <paths>]` | `veyra show … [--stat]` | ✅ | Commits, ranges (`A..B`), tags (an annotated one with its message, and then what it is for), folders and files of a commit (`HEAD~2:src/main.rs`, printed byte for byte), several at once. With paths, only these files of a commit. `--stat` uses the same layout as `log --stat` |
 | `git ls-tree` | see [Plumbing](#plumbing) | | |
 | `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` / `a...b` / `a^!` | `veyra diff …` | ✅ | `a...b` is what `b` has changed since the two went apart, `a^!` what the commit `a` changed. `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. `--staged` names files in conflict as unmerged, like Git. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
-| `git reflog` | `veyra op log` | ✅ | Records *every* operation, including staging and uncommitted files |
+| `git reflog [show] [<ref>]` / `list` / `exists`, `git log -g` | `veyra reflog …`, `veyra log -g` | ✅ | Where a branch, or HEAD, has been, with the options of `log`. `veyra op log` tells more: *every* operation, including staging and uncommitted files. `reflog expire` and `delete` are refused, because `undo` and lost commits need the reflog |
 | `git shortlog [-s] [-n] [-e] [range]` | `veyra shortlog` | ✅ | Output matches `git shortlog`; `--json`. One range, written as for `log` |
 | `git describe [--tags] [--long] [--always] [--dirty]` | `veyra describe` | ✅ | Same names as `git describe` |
 | `git grep [-G \| -E \| -F \| -P] [-i] [-w] [-n] [-l] [-c] [--cached] [--full-name] [rev] [-- paths]` | `veyra grep` | ✅ | Searches the current directory unless paths say otherwise (`-- :/` for everything), and prints paths as they are written there, as in Git. `--full-name`, and always `--json`, gives them from the top of the repository. `--name-only` is `-l`, as in Git. Exits 1 when nothing matches, like Git. How patterns are read is [below](#patterns) |
-| `git bisect start/good/bad/skip/run/log/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. |
+| `git bisect start/good/bad/skip/run/log/visualize/reset` | `veyra bisect …` | ✅ | Picks the commit that splits the candidates most evenly, merges included. `run`: exit 0 good, 125 skip, 1–127 bad. Every step is journaled. The session is Git's (`BISECT_*` files, `refs/bisect/*`), so either tool can continue or reset it. `visualize` (`view`) prints the `log` of the commits that are left, with its options, and opens no window. |
 | `git format-patch [-o dir] [--stdout] <range>` | `veyra format-patch` | ✅ | mbox files that `git am` applies |
 | `git apply [--cached\|--index] [--check] [-R]` | `veyra apply` | ✅ | Git and plain unified diffs. Hunks apply at their position or where their context matches exactly, never fuzzily; nothing is written unless every file applies. Binary patches are refused. Journaled. |
 | `git am <mbox>…` | `veyra am` | ✅ | Reads `git format-patch` output (author, date, subject, body); one journaled commit per patch |
 | `git notes add/append/show/list/remove [--ref R]` | `veyra notes …` | ✅ | Git's notes layout (`refs/notes/commits` by default); `git notes show` reads Veyra's notes. `add`/`append` take `-m` / `--message` and `-F file` (`-F -` reads standard input), several of them becoming paragraphs in command-line order, cleaned like Git (trailing whitespace and surplus blank lines go, `#` lines stay); an empty note adds no note |
 | — | `veyra diff --semantic` / `--functions` [`--json`] | ✅ | Functions, methods, classes and types that were added, removed, modified, had their signature changed, were only reformatted, or renamed (renames need a token-identical, non-trivial body). Rust, TypeScript/TSX, JavaScript, Python, Go, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, Bash, Lua and Elixir (Tree-sitter). Other files are listed as unsupported. |
+
+### `log`, `show`, `rev-list` and `reflog`
+
+These options are Git's. `log` and `rev-list` take all of them, and `reflog` and `log -g` those that have a meaning for a list of
+entries. `show` takes revisions and ranges, and the last row:
+
+| What | Options |
+|---|---|
+| Where to start | Revisions and ranges, `--all`, `--branches[=<pattern>]`, `--tags[=…]`, `--remotes[=…]`, `--glob=…`, `--exclude=…`, `--not`, `--no-walk[=unsorted]` |
+| Which commits | `-n`, `--skip`, `--since` (`--after`), `--until` (`--before`), `--author`, `--committer`, `--grep`, `--all-match`, `--invert-grep`, `-i`, `-E`, `-F`, `-P`, `--basic-regexp`, `--merges`, `--no-merges`, `--min-parents`, `--max-parents`, `--first-parent`, `--ancestry-path[=<commit>]`, `--boundary` |
+| For `A...B` | `--left-right`, `--left-only`, `--right-only`, `--cherry-pick`, `--cherry-mark`, `--cherry` |
+| Order | `--reverse`, `--date-order`, `--author-date-order`, `--topo-order` |
+| How they are written | `--format`, `--pretty` (also names from `pretty.<name>`), `--oneline`, `--date`, `--relative-date`, `--abbrev-commit`, `--abbrev=<n>`, `--decorate[=short\|full\|auto\|no]`, `--decorate-refs`, `--decorate-refs-exclude`, `--show-signature`, `--notes`, `--mailmap`, `--source` (`log`), `--color` |
+
+Patterns are read [as for `grep`](#patterns). `--grep` also looks in the notes that are shown. With colours, a commit that is written
+in several lines shows what `--author`, `--committer` and `--grep` found, in the colour of `color.grep.matchSelected` or
+`color.grep.match`. `--since` and `--until` take what Git takes, such as `2026-12-24`, `yesterday`,
+`"2 weeks ago"` or `"last friday"`. The settings `log.date`, `log.decorate`, `log.abbrevCommit`, `log.showSignature`, `log.mailmap`,
+`format.pretty`, `core.abbrev`, `core.notesRef`, `notes.displayRef` and `i18n.logOutputEncoding` count, too, and `color.diff` or else
+`color.ui` for the colours.
+
+With `--json`, `log` and `show` print one array of commits. `reflog` and `log -g` print the same, and each commit has a `reflog` with
+`selector`, `name`, `email`, `time` and `message`. `rev-list` has no `--json`.
+
+As with Git, the names of branches and tags are only next to a commit if the output goes to a terminal, or with `--decorate`.
 
 ### Patterns
 
@@ -382,6 +407,7 @@ Plumbing commands keep their Git names at the top level (hidden from the main he
 | `git rev-parse <spec>` | `veyra rev-parse [--short]` | ✅ |
 | `git cat-file -t/-s/-p` | `veyra cat-file` | ✅ |
 | `git hash-object [-w]` | `veyra hash-object` | ✅ (applies the clean filter inside a worktree, like Git) |
+| `git rev-list …` | `veyra rev-list` | ✅ (the options [above](#log-show-rev-list-and-reflog), and `--count`, `--objects`, `--no-object-names`, `--parents`, `--children`, `--timestamp`, `--header`, `--no-commit-header`, `--graph`, `--quiet`, `--stdin`). It is for scripts, so `--decorate`, `--source`, `--notes` and `--mailmap` are refused, as in Git, and no settings count |
 | `git ls-files [-s]` | `veyra ls-files` | ✅ |
 | `git ls-tree [-r] [-t] [-d] [-l] [-z] [--name-only] [--full-name] [--full-tree] <tree> [paths]` | `veyra ls-tree` | ✅ |
 | `git show-ref` | `veyra show-ref` | ✅ |

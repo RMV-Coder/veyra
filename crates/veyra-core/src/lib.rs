@@ -15,9 +15,11 @@ pub mod attest;
 pub mod autostash;
 pub mod bundle;
 pub mod checkout;
+pub mod colour;
 pub mod commit;
 pub mod config;
 pub mod conflicts;
+pub mod dates;
 pub mod delta;
 pub mod diff;
 pub mod fetch;
@@ -45,11 +47,13 @@ pub mod patch;
 pub mod patches;
 pub mod pattern;
 pub mod pick;
+pub mod pretty;
 pub mod progress;
 pub mod promisor;
 pub mod push;
 mod racy;
 mod receive;
+pub mod reflog;
 pub mod refs;
 pub mod release;
 pub mod remote;
@@ -61,7 +65,9 @@ pub mod sign;
 pub mod sparse;
 pub mod stash;
 pub mod submodules;
+pub mod text;
 pub mod time;
+pub mod trailers;
 pub mod worktree;
 pub mod worktrees;
 
@@ -72,7 +78,7 @@ pub use repo::{HeadState, Repo};
 /// Re-export of the gitoxide crate so downstream crates use the exact same version.
 pub use gix;
 pub use gix::ObjectId;
-pub use gix::bstr::{BStr, BString, ByteSlice};
+pub use gix::bstr::{BStr, BString, ByteSlice, ByteVec};
 pub use veyra_semantic as semantic_engine;
 
 /// Short, human-friendly form of an object id (git's default abbreviation length).

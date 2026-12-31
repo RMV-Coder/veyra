@@ -6,7 +6,9 @@
 //!
 //! What `\w`, `[[:alpha:]]` or `.` find in text that isn't English depends on the system with Git. Here, it is always Unicode.
 
+use std::cmp::Reverse;
 use std::iter::Peekable;
+use std::ops::Range;
 use std::str::Chars;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -97,6 +99,22 @@ impl Pattern {
         // (Looking for words takes longer.)
         Ok(any(&self.alternatives)? && self.words.as_deref().map_or(Ok(true), any)?)
     }
+}
+
+/// The first place in `line`, from `from` on, where one of `patterns` is. Of several that start there, it's the longest.
+pub fn first_match(patterns: &[Pattern], line: &str, from: usize) -> Result<Option<Range<usize>>> {
+    let mut found: Option<Range<usize>> = None;
+    for pattern in patterns.iter().flat_map(|pattern| &pattern.alternatives) {
+        let next = pattern
+            .find_from_pos(line, from)
+            .context("this pattern has too many ways to match, so the search was given up")?;
+        let Some(next) = next.map(|next| next.range()) else { continue };
+        let place = |range: &Range<usize>| (range.start, Reverse(range.end));
+        if found.as_ref().is_none_or(|found| place(&next) < place(found)) {
+            found = Some(next);
+        }
+    }
+    Ok(found)
 }
 
 /// `c` as a character that means nothing else, also between brackets.

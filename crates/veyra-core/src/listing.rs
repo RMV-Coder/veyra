@@ -1,5 +1,7 @@
 //! What is in a tree (`ls-tree`), and how names are written for programs.
 
+use std::cell::{Cell, OnceCell};
+
 use anyhow::Result;
 use gix::ObjectId;
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -15,6 +17,38 @@ pub struct TreeLine {
     pub id: ObjectId,
     /// From the top of the tree.
     pub path: BString,
+}
+
+/// So many ids are looked up one by one, before a list of all objects is made for the others.
+const FEW: u64 = 200;
+/// About so many objects can be listed in the time that it takes to look up one id.
+const LISTED_MEANWHILE: u64 = 500;
+/// Such a list has no more ids than this.
+const MOST_LISTED: u64 = 5_000_000;
+
+/// What [`Repo::short_id`] keeps for the next id.
+#[derive(Default)]
+pub(crate) struct ShortIds {
+    /// The repository as it was when the first id was shortened.
+    git: OnceCell<gix::Repository>,
+    /// How many ids there were.
+    asked: Cell<u64>,
+    /// How many digits an id has if no more are needed to tell it from others, as `core.abbrev` says.
+    usual: Cell<Option<usize>>,
+    /// All objects, sorted.
+    all: OnceCell<Vec<ObjectId>>,
+}
+
+/// How many digits tell `id` from all others in the sorted list `all`. `None` if it isn't there.
+fn digits_needed(all: &[ObjectId], id: &ObjectId) -> Option<usize> {
+    let at = all.binary_search(id).ok()?;
+    let same = |other: &ObjectId| {
+        let pairs = || id.as_bytes().iter().zip(other.as_bytes());
+        let bytes = pairs().take_while(|(a, b)| a == b).count();
+        2 * bytes + usize::from(pairs().nth(bytes).is_some_and(|(a, b)| a >> 4 == b >> 4))
+    };
+    let neighbours = [at.checked_sub(1), Some(at + 1)].into_iter().flatten().filter_map(|at| all.get(at));
+    Some(neighbours.map(same).max().map_or(1, |same| same + 1))
 }
 
 /// What [`Repo::list_tree`] lists.
@@ -96,13 +130,55 @@ impl Repo {
     /// `core.abbrev`.
     pub fn short_id(&self, id: ObjectId, digits: Option<usize>) -> Result<String> {
         let (at_least, all) = (digits.map(|n| n.max(4)), id.kind().len_in_hex());
-        let short = match at_least {
-            Some(n) if n >= all => return Ok(id.to_string()),
-            Some(n) => {
-                self.git.objects.disambiguate_prefix(gix::odb::store::prefix::disambiguate::Candidate::new(id, n)?)?
-            }
-            None => id.attach(&self.git).shorten().ok(),
+        if at_least.is_some_and(|n| n >= all) {
+            return Ok(id.to_string());
+        }
+        let shortened = |git: &gix::Repository| -> Result<Option<gix::hash::Prefix>> {
+            Ok(match at_least {
+                Some(n) => {
+                    git.objects.disambiguate_prefix(gix::odb::store::prefix::disambiguate::Candidate::new(id, n)?)?
+                }
+                None => id.attach(git).shorten().ok(),
+            })
         };
+        let ShortIds { git: known, asked, usual, all } = &self.short_ids;
+        // For each id, gix would look for new packs, which takes longer than all the rest of a log. So that's only done for an object
+        // that wasn't there before.
+        let known = known.get_or_init(|| {
+            let mut git = self.git.clone();
+            git.objects.refresh_never();
+            git
+        });
+        asked.set(asked.get() + 1);
+        // It also opens a folder of loose objects each time.
+        let is_worth_it = || {
+            let objects = known.objects.packed_object_count().unwrap_or(u64::MAX);
+            asked.get() >= FEW && objects <= MOST_LISTED.min(asked.get() * LISTED_MEANWHILE)
+        };
+        let needed = match all.get() {
+            Some(all) => digits_needed(all, &id),
+            None if is_worth_it() => {
+                // (If not all can be listed, the list stays empty, and each id is looked up.)
+                let ids = known.objects.iter().ok().and_then(|ids| ids.collect::<Result<Vec<_>, _>>().ok());
+                let mut ids = ids.unwrap_or_default();
+                ids.sort();
+                ids.dedup();
+                digits_needed(all.get_or_init(|| ids), &id)
+            }
+            None => None,
+        };
+        if let (Some(needed), Some(least)) = (needed, at_least.or(usual.get())) {
+            return Ok(id.to_hex_with_len(needed.max(least)).to_string());
+        }
+        let short = match shortened(known)? {
+            None => shortened(&self.git)?,
+            short => short,
+        };
+        if let (Some(needed), Some(short), None) = (needed, &short, at_least)
+            && needed < short.hex_len()
+        {
+            usual.set(Some(short.hex_len()));
+        }
         // (An object that isn't here, such as the commit of a submodule.)
         Ok(short.map_or_else(|| id.to_hex_with_len(at_least.unwrap_or(7)).to_string(), |short| short.to_string()))
     }
@@ -172,6 +248,48 @@ mod tests {
             assert_eq!(quoted(name.into(), true), always, "{name:?}");
             assert_eq!(quoted(name.into(), false), ascii, "{name:?}");
         }
+    }
+
+    #[test]
+    fn many_ids_are_shortened_like_a_few() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let mut batch = crate::objects::BlobBatch::new(&repo);
+        let mut ids: Vec<ObjectId> = (0..1200).map(|n| batch.add(format!("{n}\n").into_bytes()).unwrap()).collect();
+        batch.finish().unwrap();
+        ids.extend((1200..1240).map(|n| repo.write_blob(format!("{n}\n").as_bytes()).unwrap()));
+        let settings = [None, Some("auto"), Some("no"), Some("4"), Some("9")].map(|setting| (setting, None));
+        for (setting, digits) in settings.into_iter().chain([0, 4, 5, 12].map(|n| (None, Some(n)))) {
+            let what = format!("core.abbrev {setting:?}, {digits:?} digits");
+            let mut git = gix::open(dir.path()).unwrap();
+            if let Some(setting) = setting {
+                let mut config = git.config_snapshot_mut();
+                config.set_value(&gix::config::tree::Core::ABBREV, setting).unwrap();
+                config.commit().unwrap();
+            }
+            let one_by_one = |id: &ObjectId| match digits {
+                None => id.attach(&git).shorten().unwrap().to_string(),
+                Some(n) => {
+                    let id = gix::odb::store::prefix::disambiguate::Candidate::new(*id, n.max(4)).unwrap();
+                    git.objects.disambiguate_prefix(id).unwrap().unwrap().to_string()
+                }
+            };
+            let expected: Vec<String> = ids.iter().map(one_by_one).collect();
+            let repo = Repo::from_gix(git.clone());
+            for _ in 0..2 {
+                let together: Vec<String> = ids.iter().map(|id| repo.short_id(*id, digits).unwrap()).collect();
+                assert_eq!(together, expected, "{what}");
+            }
+            assert!(repo.short_ids.all.get().is_some_and(|all| all.len() >= ids.len()), "{what}");
+            // An object that came later, and one that isn't here.
+            let new = repo.write_blob(format!("new: {what}\n").as_bytes()).unwrap();
+            let missing = ObjectId::from_hex(&[b'a'; 40]).unwrap();
+            for id in [new, missing] {
+                let alone = Repo::from_gix(git.clone()).short_id(id, digits).unwrap();
+                assert_eq!(repo.short_id(id, digits).unwrap(), alone, "{what}");
+            }
+        }
+        assert_eq!(digits_needed(&ids[..1], &ids[0]), Some(1));
     }
 
     #[test]

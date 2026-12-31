@@ -2,11 +2,13 @@
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::cmd::revs::{Choice, Look};
+
 const AFTER_HELP: &str = "\
 Veyra keeps Git's command names: `veyra <git-command>` works for everything listed here.
 Every mutating command is journaled: `veyra undo` reverses it, `veyra op log` shows history.
 
-Plumbing commands keep their git names but are hidden here: rev-parse, cat-file, hash-object, ls-files, ls-tree, show-ref.
+Plumbing commands keep their git names but are hidden here: rev-parse, rev-list, cat-file, hash-object, ls-files, ls-tree, show-ref.
 Docs: docs/COMMANDS.md (git → veyra mapping), docs/DESIGN.md.";
 
 /// The parsed command line, kept for what the derived structs lose: the order of options.
@@ -57,13 +59,20 @@ pub fn message_parts(path: &[&str], messages: Vec<String>, files: Vec<std::path:
     parts.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The commands that take a number as an option, as in `log -2`.
+const COUNTED: [&str; 3] = ["log", "rev-list", "reflog"];
+
 /// Clap treats each digit of Git's `log -<count>` as a short flag. Expand the
-/// shorthand only for top-level log and leave arguments after `--` untouched.
+/// shorthand only for commands that have it, and leave arguments after `--` untouched.
 pub fn expand_log_counts(argv: &mut [std::ffi::OsString]) {
     let mut args = argv.iter_mut().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("log") => break,
+            Some(name) if COUNTED.contains(&name) => break,
+            Some("bisect") => match args.next().and_then(|arg| arg.to_str()) {
+                Some("visualize" | "view") => break,
+                _ => return,
+            },
             Some("--yes" | "--json" | "--no-pager") => {}
             // `-y`, `-C <path>` and `-c <key>=<value>`, also in one argument.
             Some(arg) if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") => {
@@ -78,11 +87,15 @@ pub fn expand_log_counts(argv: &mut [std::ffi::OsString]) {
             _ => return,
         }
     }
+    let mut is_value = false;
     for arg in args {
         if arg == "--" {
             break;
         }
+        // (`-n -1` is a number below zero.)
+        let was_value = std::mem::replace(&mut is_value, arg == "-n" || arg == "--max-count");
         if let Some(count) = arg.to_str().and_then(|s| s.strip_prefix('-'))
+            && !was_value
             && !count.is_empty()
             && count.bytes().all(|c| c.is_ascii_digit())
         {
@@ -212,6 +225,10 @@ pub enum Command {
     // ----- history -----
     /// Show commit history.
     Log(LogArgs),
+    /// List commits by their ids, for scripts.
+    RevList(RevListArgs),
+    /// Show where a branch, or HEAD, has been.
+    Reflog(ReflogArgs),
     /// Show commits and their changes, or a file as it was: `veyra show v1:src/main.rs`.
     Show(ShowArgs),
     /// Show changes between the worktree, index and commits.
@@ -906,6 +923,9 @@ pub enum BisectCommand {
     },
     /// Show the marks so far.
     Log,
+    /// Show the commits that are left, with the options of `log`.
+    #[command(alias = "view")]
+    Visualize(Box<LogArgs>),
     /// Stop and go back to where you started.
     Reset,
 }
@@ -1182,19 +1202,15 @@ pub enum AiCommand {
 
 #[derive(Args, Debug)]
 pub struct LogArgs {
-    /// Revisions to start from (default: HEAD), or ranges: A..B (in B but not in A), A...B (in only one
-    /// of them), ^A (not in A), A^! (only A).
-    pub revisions: Vec<String>,
-    #[arg(long)]
-    pub oneline: bool,
-    /// Limit the number of commits (also accepts -<count>, e.g. -2).
-    #[arg(short = 'n', long = "max-count", overrides_with = "max_count")]
-    pub max_count: Option<usize>,
-    /// Start from all refs.
-    #[arg(long)]
-    pub all: bool,
+    #[command(flatten)]
+    pub choice: Choice,
+    #[command(flatten)]
+    pub look: Look,
+    /// Show where the branch, or HEAD, has been, instead of the history: the newest first.
+    #[arg(short = 'g', long, conflicts_with_all = ["graph", "reverse"])]
+    pub walk_reflogs: bool,
     /// Draw the history as a graph.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["reverse", "no_walk"])]
     pub graph: bool,
     /// Show a diffstat of each commit's changes (against its parent; none for merges).
     #[arg(long, conflicts_with = "graph")]
@@ -1203,6 +1219,98 @@ pub struct LogArgs {
     #[arg(long, value_name = "key=value")]
     pub trailer: Option<String>,
     /// Show only commits that change these files or directories.
+    #[arg(last = true)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RevListArgs {
+    #[command(flatten)]
+    pub choice: Choice,
+    #[command(flatten)]
+    pub look: Look,
+    /// Read revisions from standard input, too, one in a line, and paths after a line with `--`.
+    #[arg(long)]
+    pub stdin: bool,
+    /// Where the branch, or HEAD, has been, instead of the history.
+    #[arg(short = 'g', long, conflicts_with_all = ["graph", "reverse", "objects"])]
+    pub walk_reflogs: bool,
+    /// Print nothing: only the exit code says if the revisions are valid.
+    #[arg(short, long)]
+    pub quiet: bool,
+    /// Only print how many commits there are. With --left-right, of each side.
+    #[arg(long, conflicts_with = "graph")]
+    pub count: bool,
+    /// Also the folders and files of the commits, each once.
+    #[arg(long, conflicts_with = "graph")]
+    pub objects: bool,
+    /// Without the names of the files.
+    #[arg(long, requires = "objects")]
+    pub no_object_names: bool,
+    /// Also the parents of each commit.
+    #[arg(long, conflicts_with = "children")]
+    pub parents: bool,
+    /// Also the children of each commit.
+    #[arg(long)]
+    pub children: bool,
+    /// Also when it was committed, in seconds since 1970.
+    #[arg(long)]
+    pub timestamp: bool,
+    /// The whole commits, as they are stored, with a NUL after each.
+    #[arg(long)]
+    pub header: bool,
+    /// Without the line `commit <id>` before what --format prints.
+    #[arg(long, overrides_with = "commit_header")]
+    pub no_commit_header: bool,
+    #[arg(long, hide = true, overrides_with = "no_commit_header")]
+    pub commit_header: bool,
+    /// Draw the history as a graph.
+    #[arg(long, conflicts_with_all = ["reverse", "no_walk"])]
+    pub graph: bool,
+    /// Only commits that change these files or directories.
+    #[arg(last = true)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ReflogArgs {
+    #[command(subcommand)]
+    pub command: Option<ReflogCommand>,
+    #[command(flatten)]
+    pub show: ReflogShowArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ReflogCommand {
+    /// Show where a branch, or HEAD, has been, the newest first (the default).
+    Show(Box<ReflogShowArgs>),
+    /// List all refs that have a reflog.
+    List,
+    /// Exit with 0 if a ref, such as refs/heads/main, has a reflog.
+    Exists { name: String },
+    #[command(hide = true)]
+    Expire {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    #[command(hide = true)]
+    Delete {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct ReflogShowArgs {
+    #[command(flatten)]
+    pub choice: Choice,
+    #[command(flatten)]
+    pub look: Look,
+    /// With a diffstat of each commit.
+    #[arg(long)]
+    pub stat: bool,
+    /// Only entries whose commit changes these files or directories.
     #[arg(last = true)]
     pub paths: Vec<String>,
 }
@@ -1234,6 +1342,11 @@ pub struct ShowArgs {
     /// Commits (`main`), ranges (`main..side`), files (`HEAD:README.md`, `HEAD:./here.txt`, or `:a` as it is staged) and folders
     /// (`HEAD:src`). Then paths: only what changed there. Default: HEAD.
     pub objects: Vec<String>,
+    #[command(flatten)]
+    pub look: Look,
+    /// Only the commits, without their changes.
+    #[arg(short = 's', long, conflicts_with = "stat")]
+    pub no_patch: bool,
     #[arg(long)]
     pub stat: bool,
     #[arg(last = true)]

@@ -1,53 +1,23 @@
-//! log, show, diff.
+//! diff, blame, and what `log` and `show` have in common with them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Result, bail};
 use serde_json::json;
 use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
-use veyra_core::log::{LogQuery, Revisions};
+use veyra_core::log::LogEntry;
 use veyra_core::magic::is_certainly_magic;
-use veyra_core::names::{Named, Tag};
 use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, refuse_empty};
-use veyra_core::{BString, ByteSlice, FlatTree, ObjectId, PathChange, Repo, flat};
+use veyra_core::{BString, FlatTree, ObjectId, PathChange, Repo, flat};
 
 use super::{maybe_auto_checkpoint, pathspec};
-use crate::cli::{DiffArgs, LogArgs, ShowArgs};
+use crate::cli::DiffArgs;
 use crate::{Ctx, ui};
-
-/// Map commit id → decorations like `HEAD -> main`, `tag: v1`, `origin/main`.
-fn decorations(repo: &Repo) -> Result<BTreeMap<ObjectId, Vec<String>>> {
-    let mut out: BTreeMap<ObjectId, Vec<String>> = BTreeMap::new();
-    let head = repo.head_state()?;
-    let head_branch = head.branch_short().map(str::to_owned);
-    if let Some(c) = head.commit()
-        && head_branch.is_none()
-    {
-        out.entry(c).or_default().push("HEAD".into());
-    }
-    for (name, id) in repo.all_refs()? {
-        let Ok(commit) = repo.peel_to_commit(id) else { continue };
-        let label = if let Some(b) = name.strip_prefix("refs/heads/") {
-            if head_branch.as_deref() == Some(b) { format!("HEAD -> {b}") } else { b.to_owned() }
-        } else if let Some(t) = name.strip_prefix("refs/tags/") {
-            format!("tag: {t}")
-        } else if let Some(r) = name.strip_prefix("refs/remotes/") {
-            r.to_owned()
-        } else {
-            continue;
-        };
-        out.entry(commit).or_default().push(label);
-    }
-    for labels in out.values_mut() {
-        labels.sort_by_key(|l| (!l.starts_with("HEAD"), l.starts_with("tag:"), l.clone()));
-    }
-    Ok(out)
-}
 
 /// Git's way to tell names and paths apart: `take` gets the arguments that come first, as long as it knows them. Without `--`, the
 /// paths start with the first one that it doesn't know, and they have to exist. Returns the paths.
-fn names_then_paths(
+pub(super) fn names_then_paths(
     ctx: &Ctx,
     given: &[String],
     after_dashes: &[String],
@@ -71,7 +41,7 @@ fn names_then_paths(
 }
 
 /// Is there `--`, so that it's clear what is a path?
-fn has_dashes() -> bool {
+pub(super) fn has_dashes() -> bool {
     std::env::args_os().any(|arg| arg == "--")
 }
 
@@ -79,142 +49,55 @@ fn is_path(ctx: &Ctx, arg: &str) -> bool {
     is_certainly_magic(arg) || has_wildcards(arg) || ctx.cwd.join(arg).symlink_metadata().is_ok()
 }
 
-pub fn log(ctx: &Ctx, args: LogArgs) -> Result<()> {
-    let repo = ctx.repo()?;
-    maybe_auto_checkpoint(ctx, &repo);
-    let mut given: Option<Revisions> = None;
-    let paths = names_then_paths(ctx, &args.revisions, &args.paths, |name| {
-        let found = repo.revisions(name)?;
-        given.get_or_insert_default().extend(found);
-        Ok(())
-    })?;
-    let mut revisions = Revisions::default();
-    if args.all {
-        for (_, id) in repo.all_refs()? {
-            revisions.tips.extend(repo.peel_to_commit(id));
-        }
-        revisions.tips.extend(repo.head_commit_id()?);
-    }
-    if let Some(given) = given {
-        revisions.extend(given);
-    } else if !args.all {
-        match repo.head_commit_id()? {
-            Some(h) => revisions.tips.push(h),
-            None => bail!("your current branch '{}' does not have any commits yet", repo.head_label()?),
-        }
-    }
-    let paths = if paths.is_empty() { None } else { Some(pathspec(ctx, &repo, &paths)?) };
-    let trailer = args.trailer.as_deref().map(|t| match t.split_once('=') {
-        Some((k, v)) => (k.trim(), Some(v.trim())),
-        None => (t.trim(), None),
-    });
-    let has_trailer = |c: &CommitInfo| {
-        trailer.is_none_or(|(key, value)| {
-            veyra_core::commit::parse_trailers(&c.message)
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(key) && value.is_none_or(|want| v == want))
-        })
-    };
-    let entries = repo.log_query(&LogQuery {
-        revisions,
-        paths: paths.as_ref(),
-        filter: trailer.is_some().then_some(&has_trailer),
-        limit: args.max_count,
-        topological: args.graph,
-    })?;
-    let mut commits = entries.iter().map(|entry| repo.commit_info(entry.id)).collect::<Result<Vec<_>>>()?;
-    // In a shallow clone, the last commits are like root commits: their parents are missing.
+/// Finds the files that a commit changes.
+type StatOf<'a> = dyn Fn(&CommitInfo) -> Result<Option<Vec<StatFile>>> + 'a;
+
+/// The commits of `log --json`. `stat` finds the files that a commit changes, if that is asked for.
+pub(super) fn log_json(repo: &Repo, entries: &[LogEntry], stat: Option<&StatOf<'_>>) -> Result<()> {
     let last = repo.shallow_boundary()?;
-    commits.iter_mut().filter(|c| last.contains(&c.id)).for_each(|c| c.parents.clear());
-
-    if ctx.json {
-        let mut items = Vec::with_capacity(commits.len());
-        for c in &commits {
-            let mut item = json!({
-                "id": c.id.to_string(),
-                "parents": c.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
-                "author": {"name": c.author_name, "email": c.author_email, "time": c.author_time},
-                "committer": {"name": c.committer_name, "email": c.committer_email, "time": c.committer_time},
-                "summary": c.summary(),
-                "message": c.message,
-                "trailers": veyra_core::commit::parse_trailers(&c.message).into_iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
-            });
-            if args.stat {
-                item["stat"] = match commit_stat(&repo, c, paths.as_ref())? {
-                    None => serde_json::Value::Null,
-                    Some(files) => json!({
-                        "files_changed": files.len(),
-                        "insertions": files.iter().map(|f| f.added).sum::<usize>(),
-                        "deletions": files.iter().map(|f| f.removed).sum::<usize>(),
-                        "files": files.iter().map(|f| json!({
-                            "path": f.path,
-                            "insertions": f.added,
-                            "deletions": f.removed,
-                            "binary": f.binary.is_some(),
-                        })).collect::<Vec<_>>(),
-                    }),
-                };
-            }
-            items.push(item);
-        }
-        ui::json(&json!(items));
-        return Ok(());
-    }
-
-    if args.graph {
-        let decor = decorations(&repo)?;
-        for row in veyra_core::annotate::render_graph(&entries) {
-            match row {
-                veyra_core::annotate::GraphRow::Edge(edge) => anstream::println!("{}", ui::red(&edge)),
-                veyra_core::annotate::GraphRow::Commit { prefix, index } => {
-                    let c = &commits[index];
-                    let labels = decor
-                        .get(&c.id)
-                        .filter(|l| !l.is_empty())
-                        .map(|l| format!(" ({})", l.join(", ")))
-                        .unwrap_or_default();
-                    anstream::println!(
-                        "{}{}{} {}",
-                        ui::red(&prefix),
-                        ui::yellow(&veyra_core::short(&c.id)),
-                        ui::yellow(&labels),
-                        c.summary()
-                    );
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    let decor = decorations(&repo)?;
-    let deco = |id: &ObjectId| -> String {
-        match decor.get(id) {
-            Some(labels) if !labels.is_empty() => format!(" ({})", labels.join(", ")),
-            _ => String::new(),
-        }
-    };
-    for (i, c) in commits.iter().enumerate() {
-        let stat = match args.stat {
-            true => commit_stat(&repo, c, paths.as_ref())?.filter(|files| !files.is_empty()),
-            false => None,
-        };
-        if args.oneline {
-            anstream::println!("{}{} {}", ui::yellow(&veyra_core::short(&c.id)), ui::yellow(&deco(&c.id)), c.summary());
-            if let Some(files) = &stat {
-                print_stat(files);
-            }
-            continue;
-        }
-        if i > 0 {
-            anstream::println!();
-        }
-        print_commit(c, decor.get(&c.id).map_or(&[], |labels| labels));
-        if let Some(files) = &stat {
-            anstream::println!();
-            print_stat(files);
-        }
-    }
+    let items = entries.iter().map(|entry| commit_json(repo, entry.id, &last, stat)).collect::<Result<Vec<_>>>()?;
+    ui::json(&json!(items));
     Ok(())
+}
+
+/// What `--json` says about a commit. `last` are those where the history of a shallow clone ends.
+pub(super) fn commit_json(
+    repo: &Repo,
+    id: ObjectId,
+    last: &HashSet<ObjectId>,
+    stat: Option<&StatOf<'_>>,
+) -> Result<serde_json::Value> {
+    let mut c = repo.commit_info(id)?;
+    // In a shallow clone, the last commits are like root commits: their parents are missing.
+    if last.contains(&c.id) {
+        c.parents.clear();
+    }
+    let mut item = json!({
+        "id": c.id.to_string(),
+        "parents": c.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        "author": {"name": c.author_name, "email": c.author_email, "time": c.author_time},
+        "committer": {"name": c.committer_name, "email": c.committer_email, "time": c.committer_time},
+        "summary": c.summary(),
+        "message": c.message,
+        "trailers": veyra_core::commit::parse_trailers(&c.message).into_iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
+    });
+    if let Some(stat) = stat {
+        item["stat"] = match stat(&c)? {
+            None => serde_json::Value::Null,
+            Some(files) => json!({
+                "files_changed": files.len(),
+                "insertions": files.iter().map(|f| f.added).sum::<usize>(),
+                "deletions": files.iter().map(|f| f.removed).sum::<usize>(),
+                "files": files.iter().map(|f| json!({
+                    "path": f.path,
+                    "insertions": f.added,
+                    "deletions": f.removed,
+                    "binary": f.binary.is_some(),
+                })).collect::<Vec<_>>(),
+            }),
+        };
+    }
+    Ok(item)
 }
 
 fn print_diffs(repo: &Repo, diffs: &[FileDiff], stat: bool, name_only: bool, name_status: bool) {
@@ -241,7 +124,7 @@ fn print_diffs(repo: &Repo, diffs: &[FileDiff], stat: bool, name_only: bool, nam
 }
 
 /// Diffstat entries for `diffs`; binary files carry their blob sizes.
-fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
+pub(super) fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
     let size = |e: Option<veyra_core::FlatEntry>, path: &BString| -> u64 {
         match e {
             Some(e) if repo.git().has_object(e.id) || repo.is_partial() => {
@@ -265,27 +148,43 @@ fn stat_files(repo: &Repo, diffs: &[FileDiff]) -> Vec<StatFile> {
 }
 
 fn print_stat(files: &[StatFile]) {
+    anstream::print!("{}", stat_text(files, true));
+}
+
+/// The diffstat, or nothing without files.
+pub(super) fn stat_text(files: &[StatFile], colour: bool) -> String {
     if files.is_empty() {
-        return;
+        return String::new();
     }
     let (rows, summary) = veyra_core::diff::diffstat(files);
+    let signs = |sign: &str, n: usize, start: &str| match n {
+        0 => String::new(),
+        n if colour => format!("{start}{}{}", sign.repeat(n), veyra_core::colour::RESET),
+        n => sign.repeat(n),
+    };
+    let mut out = String::new();
     for row in rows {
-        if row.plus + row.minus == 0 {
-            anstream::println!("{}", row.text);
-        } else {
-            anstream::println!("{} {}{}", row.text, ui::green(&"+".repeat(row.plus)), ui::red(&"-".repeat(row.minus)));
-        }
+        let space = if row.plus + row.minus > 0 { " " } else { "" };
+        let (plus, minus) = (signs("+", row.plus, "\x1b[32m"), signs("-", row.minus, "\x1b[31m"));
+        out += &format!("{}{space}{plus}{minus}\n", row.text);
     }
-    anstream::println!("{summary}");
+    out + &summary + "\n"
 }
 
 /// The diffstat of a commit against its first parent (the empty tree for a root commit), as
-/// plain `git log --stat` shows it: only for `paths`, if there are any, and `None` for merge commits.
-fn commit_stat(repo: &Repo, c: &CommitInfo, paths: Option<&Pathspec>) -> Result<Option<Vec<StatFile>>> {
-    if c.parents.len() > 1 {
+/// `git log --stat` shows it: only for `paths`, if there are any, and `None` for merge commits, unless `with_merges`.
+pub(super) fn commit_stat(
+    repo: &Repo,
+    c: &CommitInfo,
+    paths: Option<&Pathspec>,
+    with_merges: bool,
+) -> Result<Option<Vec<StatFile>>> {
+    // Where a shallow clone ends, nothing is known about the parents.
+    let parents = if repo.shallow_boundary()?.contains(&c.id) { &[] } else { c.parents.as_slice() };
+    if parents.len() > 1 && !with_merges {
         return Ok(None);
     }
-    let parent = match c.parents.first() {
+    let parent = match parents.first() {
         Some(p) => repo.flat_from_commit(*p)?,
         None => FlatTree::new(),
     };
@@ -449,122 +348,6 @@ fn print_semantic(ctx: &Ctx, files: &[veyra_core::semantic::SemanticFileDiff]) -
         }
     }
     Ok(())
-}
-
-pub fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
-    let repo = ctx.repo()?;
-    let mut objects = Vec::new();
-    let paths = names_then_paths(ctx, &args.objects, &args.paths, |name| {
-        objects.push((name.to_owned(), repo.named(&ctx.cwd, name)?));
-        Ok(())
-    })?;
-    let is_file = |name: &str| ctx.cwd.join(name).symlink_metadata().is_ok();
-    if !has_dashes()
-        && let Some((name, _)) = objects.iter().find(|(name, _)| is_file(name))
-    {
-        bail!("'{name}' is a commit and a file\n  hint: put `--` after it for the commit, or before it for the file");
-    }
-    if objects.is_empty() {
-        objects.push(("HEAD".into(), repo.named(&ctx.cwd, "HEAD")?));
-    }
-    let paths = if paths.is_empty() { None } else { Some(pathspec(ctx, &repo, &paths)?) };
-
-    // With a range, it's about all commits in it. Otherwise, it's only about those that are named, in this order.
-    if objects.iter().any(|(_, object)| matches!(object, Named::Commits(commits) if !commits.hidden.is_empty())) {
-        let mut revisions = Revisions::default();
-        for (name, object) in objects.drain(..) {
-            match object {
-                Named::Commits(commits) => revisions.extend(commits),
-                _ => bail!("'{name}' isn't a commit, so it can't be shown together with a range of commits"),
-            }
-        }
-        let query = LogQuery { revisions, paths: paths.as_ref(), ..Default::default() };
-        let commits =
-            Revisions { tips: repo.log_query(&query)?.iter().map(|entry| entry.id).collect(), ..Default::default() };
-        objects.push((String::new(), Named::Commits(commits)));
-    }
-
-    let decor = decorations(&repo)?;
-    let last = repo.shallow_boundary()?;
-    let mut shown = BTreeSet::new();
-    let mut is_first = true;
-    let mut separate = || {
-        if !std::mem::replace(&mut is_first, false) {
-            anstream::println!();
-        }
-    };
-    for (name, object) in objects {
-        // (What stands for several commits is no tag.)
-        let tags = repo.rev_parse_in(&ctx.cwd, &name).ok().map(|id| repo.tags_at(id)).transpose()?;
-        for tag in tags.map_or_else(Vec::new, |(tags, _)| tags) {
-            separate();
-            print_tag(&tag)?;
-        }
-        match object {
-            Named::File(id) => ui::raw(&repo.read_blob(id)?)?,
-            Named::Folder(id) => {
-                separate();
-                anstream::println!("{}\n", ui::yellow(&format!("tree {name}")));
-                for entry in repo.read_tree(id)?.decode()?.entries {
-                    let slash: &[u8] = if entry.mode.is_tree() { b"/" } else { b"" };
-                    ui::raw(&[entry.filename.as_bytes(), slash, b"\n"].concat())?;
-                }
-            }
-            Named::Commits(commits) => {
-                for id in commits.tips {
-                    if !shown.insert(id) {
-                        continue;
-                    }
-                    let mut commit = repo.commit_info(id)?;
-                    if last.contains(&id) {
-                        // The parents aren't in this shallow clone.
-                        commit.parents.clear();
-                    }
-                    let old =
-                        commit.parents.first().map_or(Ok(FlatTree::new()), |parent| repo.flat_from_commit(*parent))?;
-                    let mut changes = flat::diff(&old, &repo.flat_from_tree(commit.tree)?);
-                    changes.retain(|change| paths.as_ref().is_none_or(|paths| paths.matches(change.path.as_ref())));
-                    if changes.is_empty() && paths.is_some() {
-                        continue;
-                    }
-                    separate();
-                    print_commit(&commit, decor.get(&id).map_or(&[], |labels| labels));
-                    if !changes.is_empty() {
-                        anstream::println!();
-                        let diffs = repo.diff_changes(&changes, NewSide::Objects, 3)?;
-                        print_diffs(&repo, &diffs, args.stat, false, false);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn print_tag(tag: &Tag) -> Result<()> {
-    anstream::println!("{}", ui::yellow(&format!("tag {}", tag.name)));
-    if let Some((name, email, time, offset)) = &tag.tagger {
-        anstream::println!("Tagger: {name} <{email}>");
-        anstream::println!("Date:   {}", veyra_core::time::format_git(*time, *offset));
-    }
-    if !tag.message.is_empty() {
-        ui::raw(&[b"\n", tag.message.trim_end(), b"\n"].concat())?;
-    }
-    Ok(())
-}
-
-/// The commit with its message, as `log` and `show` have it.
-fn print_commit(commit: &CommitInfo, labels: &[String]) {
-    let labels = if labels.is_empty() { String::new() } else { format!(" ({})", labels.join(", ")) };
-    anstream::println!("{}", ui::yellow(&format!("commit {}{labels}", commit.id)));
-    if commit.parents.len() > 1 {
-        anstream::println!("Merge: {}", commit.parents.iter().map(veyra_core::short).collect::<Vec<_>>().join(" "));
-    }
-    anstream::println!("Author: {} <{}>", commit.author_name, commit.author_email);
-    anstream::println!("Date:   {}\n", veyra_core::time::format_git(commit.author_time, commit.author_offset));
-    for line in commit.message.trim_end().lines() {
-        anstream::println!("    {line}");
-    }
 }
 
 pub fn blame(ctx: &Ctx, file: &str, rev: Option<String>, lines: Option<String>) -> Result<()> {
