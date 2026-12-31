@@ -984,6 +984,7 @@ impl Repo {
 
     /// One pass of [`Self::worktree_changes`].
     fn scan_worktree_changes(&self) -> Result<WorktreeChanges> {
+        use gix::index::entry::Flags;
         use gix::status::index_worktree::Item;
         use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 
@@ -991,9 +992,20 @@ impl Repo {
         let mut out = WorktreeChanges::default();
         let mut conflicted = BTreeSet::new();
         let mut platform = self.git.status(gix::progress::Discard)?;
+        let index = self.git.index_or_empty()?;
         // (The entries of a sparse index are other ones than `load_index` has.)
-        if self.has_index_of_its_own() || self.git.index_or_empty()?.is_sparse() {
-            platform = platform.index(self.load_index()?.into());
+        let is_other = self.has_index_of_its_own() || index.is_sparse();
+        let mut scanned = None;
+        if is_other || index.entries().iter().any(|e| e.flags.contains(Flags::SKIP_WORKTREE)) {
+            let mut index = self.load_index()?;
+            // Where file names are case-sensitive, gitoxide looks for no new files in a directory whose files are all marked
+            // skip-worktree. It compares the ones that are marked assume-unchanged as little.
+            for entry in index.entries_mut().iter_mut().filter(|e| e.flags.contains(Flags::SKIP_WORKTREE)) {
+                entry.flags.remove(Flags::SKIP_WORKTREE);
+                entry.flags.insert(Flags::ASSUME_VALID);
+            }
+            scanned = index.checksum().filter(|_| !is_other);
+            platform = platform.index(index.into());
         }
         let platform = platform
             .untracked_files(gix::status::UntrackedFiles::Files)
@@ -1048,7 +1060,7 @@ impl Repo {
         let marked = iter.outcome_mut().map(|o| self.emptied_files_marked_as_edited(&o.worktree_index));
         let scanned = iter.outcome_mut().and_then(|o| match &o.worktree_index {
             gix::worktree::IndexPersistedOrInMemory::Persisted(f) => f.checksum(),
-            _ => None,
+            _ => scanned,
         });
         if !refreshed.is_empty()
             && let Some(base) = scanned
@@ -1059,7 +1071,7 @@ impl Repo {
             if refreshed.iter().all(|(i, _)| *i < entries.len()) {
                 for (i, stat) in refreshed {
                     entries[i].stat = stat;
-                    entries[i].flags |= gix::index::entry::Flags::UPTODATE;
+                    entries[i].flags |= Flags::UPTODATE;
                 }
                 let _ = self.write_index_checked(&mut fresh, Some(base));
             }

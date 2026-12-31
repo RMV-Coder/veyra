@@ -14,6 +14,7 @@ use veyra_core::conflicts::IndexContent;
 use veyra_core::gix::bstr::BString;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::saving::{Loss, Spellings, WHY_NOT, list};
+use veyra_core::sparse::Sparse;
 use veyra_core::stash::STASH_REF;
 use veyra_core::worktree::{AttributeSource, PathArg, Pathspec, is_attributes_file};
 use veyra_core::{ByteSlice, FlatEntry, FlatTree, ObjectId, Repo, conflicts, flat, progress};
@@ -532,11 +533,7 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
     // --- perform, worktree first so index stats are fresh ------------------------------
     let attributes = attributes_then(repo, worktree_to.as_ref().unwrap_or(index_to), index_to, &current_wt)?;
     if let Some(sparse) = repo.sparse()? {
-        // Snapshots have what is staged for a file that the sparse checkout leaves out, so it wasn't there.
-        // Any other content is from a file that was there all the same.
-        for (path, entry) in worktree_writes.iter_mut().filter(|(p, _)| !sparse.includes(p.as_ref())) {
-            entry.take_if(|e| index_to.get(path) == Some(e));
-        }
+        leave_out(&sparse, &mut worktree_writes, index_to);
     }
     repo.before_overwriting(&worktree_writes, None, loss)?;
     let mut stats: BTreeMap<BString, _> =
@@ -574,6 +571,14 @@ fn apply_views(repo: &Repo, from: &View, to: &View, tx: &Transaction<'_, '_>, ho
         repo.set_progress(&then)?;
     }
     Ok(report)
+}
+
+/// Snapshots have what is staged (`index`) for a file that the sparse checkout leaves out, so it wasn't there. Any other content
+/// is from a file that was there all the same, such as a new one.
+fn leave_out(sparse: &Sparse, writes: &mut [(BString, Option<FlatEntry>)], index: &FlatTree) {
+    for (path, entry) in writes.iter_mut().filter(|(p, _)| !sparse.includes(p.as_ref())) {
+        entry.take_if(|e| index.get(path) == Some(e));
+    }
 }
 
 /// Which operation `veyra undo` would undo, and which `veyra redo` would redo. Operations that changed nothing
@@ -848,12 +853,18 @@ impl OpLog<'_> {
                 target.short_id()
             );
         }
-        let changes = flat::diff(&cur, &want);
-        let written = changes.iter().filter(|c| c.new.is_some()).map(|c| &c.path);
+        let index_then = flat_of(repo, &view.index_tree)?;
+        let mut writes: Vec<_> = flat::diff(&cur, &want).into_iter().map(|c| (c.path, c.new)).collect();
+        if let Some(sparse) = repo.sparse()? {
+            leave_out(&sparse, &mut writes, &index_then);
+            // (It isn't there now either, if the snapshot from now has what is staged.)
+            writes.retain(|(p, new)| new.is_some() || sparse.includes(p.as_ref()) || cur.get(p) != staged.get(p));
+        }
+        let written = writes.iter().filter(|(_, new)| new.is_some()).map(|(p, _)| p);
         repo.keep_left_out(paths, written, &FlatTree::new())?;
-        let changed: Vec<String> = changes.into_iter().map(|c| c.path.to_string()).collect();
-        let attributes = attributes_then(repo, &wanted, &flat_of(repo, &view.index_tree)?, &current)?;
-        repo.apply_worktree(&cur, &want, &attributes)?;
+        let changed: Vec<String> = writes.iter().map(|(p, _)| p.to_string()).collect();
+        let attributes = attributes_then(repo, &wanted, &index_then, &current)?;
+        repo.write_worktree_with(&writes, AttributeSource::Target(&attributes), None)?;
         let op = tx.commit(&format!("restore {} file(s) from checkpoint {}", changed.len(), target.short_id()))?;
         let names = |paths: Vec<BString>| paths.iter().map(|p| p.to_string()).collect();
         Ok((

@@ -282,6 +282,42 @@ fn a_sparse_index_is_an_index() {
     env.assert_git_clean_and_valid();
 }
 
+/// New files in a folder that isn't checked out: nothing may take them for not there, also where `a` and `A` are two names.
+#[test]
+fn new_files_outside_the_sparse_checkout_are_seen() {
+    require_git!();
+    let start = Env::new();
+    for file in ["src/a", "docs/deep/c", "docs/d"] {
+        start.write(file, "1\n");
+    }
+    start.git(&["add", "."]);
+    start.git(&["commit", "-qm", "base"]);
+    for index in ["--sparse-index", "--no-sparse-index"] {
+        for ignore_case in ["true", "false"] {
+            let (env, case) = (start.copy(), format!("{index}, {ignore_case}"));
+            env.git(&["config", "core.ignorecase", ignore_case]);
+            env.git(&["sparse-checkout", "set", "--cone", index, "src"]);
+            env.write("docs/deep/new", "new\n");
+            env.write("docs/new", "new\n");
+            env.write("src/a", "2\n");
+
+            let status = env.git(&["status", "--short", "--untracked-files=all"]);
+            assert_eq!(status, " M src/a\n?? docs/deep/new\n?? docs/new\n", "{case}");
+            assert_eq!(env.ok(&["status", "--short"]), status, "{case}");
+            assert_eq!(env.git(&["status", "--short", "--untracked-files=all"]), status, "{case}");
+            let would = env.ok(&["clean", "--dry-run"]);
+            assert!(would.contains("docs/new") && would.contains("docs/deep/new"), "{case}: {would}");
+
+            let made = env.ok(&["checkpoint"]);
+            std::fs::remove_dir_all(env.repo.join("docs")).unwrap();
+            env.ok(&["checkpoint", "restore", made.split(' ').nth(1).unwrap()]);
+            assert_eq!(env.read("docs/new").as_deref(), Some("new\n"), "{case}");
+            assert_eq!(env.read("docs/d"), None, "{case}");
+            assert_eq!(env.git(&["status", "--short", "--untracked-files=all"]), status, "{case}");
+        }
+    }
+}
+
 /// Text as Windows programs save it: a name, and the bytes.
 fn utf16(text: &str) -> [(&'static str, Vec<u8>); 4] {
     let little = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();

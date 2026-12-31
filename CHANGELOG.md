@@ -24,6 +24,10 @@ Checks that passed because they had not looked, and submodules behind links.
   --sparse-index`, whole directories are one entry of the index, which Veyra left out: `status` showed their files as deleted, and
   the next commit really deleted them. Now they count as the files that they are. (When Veyra writes the index, it has an entry for
   each file again.)
+- **Fixed: on Linux, new files outside the sparse checkout weren't seen.** `status`, `clean` and `add` passed over them, and they were
+  missing from checkpoints, if no file of their directory is checked out.
+- **Fixed: `checkpoint restore` said that it restored a file outside the sparse checkout, but didn't write it.** Such files are only
+  there if you made or edited them, so they come back now, as with `undo`.
 - **Fixed: a secret in a UTF-16 file wasn't seen.** Windows PowerShell writes UTF-16 with `>`, and for Git such a file is binary,
   so the check at commit, `security scan`, the check before something is sent to an AI, guards and the rules of `analyze` passed
   over it. Now they read its text, also without a byte order mark if it is recognisable. `diff`, `merge` and the like still treat
