@@ -110,7 +110,7 @@ impl PluginSpec {
         let matcher = self.matcher()?;
         let sent: Vec<RequestFile<'_>> = files
             .iter()
-            .filter(|f| matcher.as_ref().is_none_or(|m| m.is_match(f.path)))
+            .filter(|f| matcher.as_ref().is_none_or(|m| m.is_match(f.path) || self.paths.iter().any(|p| p == f.path)))
             .map(|f| RequestFile { path: f.path, old: f.old, new: f.new })
             .collect();
         if sent.is_empty() {

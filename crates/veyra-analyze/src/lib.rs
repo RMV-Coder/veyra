@@ -697,7 +697,8 @@ impl Analyzer {
             let Some(new) = f.new else { continue };
             let added = added_lines(f.old, new);
             for (rule, globs, re, sev) in &self.custom {
-                if !globs.is_match(f.path) {
+                // (A path with brackets is itself, too: `src/[id]/page.tsx`.)
+                if !globs.is_match(f.path) && !rule.paths.iter().any(|path| path == f.path) {
                     continue;
                 }
                 for (i, l) in new.lines().enumerate() {

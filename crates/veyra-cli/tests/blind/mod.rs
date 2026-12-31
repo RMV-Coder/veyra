@@ -455,3 +455,54 @@ fn serve_shows_that_an_intent_file_is_broken() {
         (&"Keep it".into(), &serde_json::Value::Null)
     );
 }
+
+/// `[id]` is a folder in some projects, and `i` or `d` in a pattern.
+#[test]
+fn guards_know_paths_with_brackets() {
+    require_git!();
+    let env = Env::new();
+    env.write("src/[user-id]/page.tsx", "check()\n");
+    env.write("src/[id]/page.tsx", "check()\n");
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["config", "veyra.intentPolicy", "block"]);
+    let create = |path: &str| {
+        let args = ["--json", "intent", "create", "--title", "x", "--guard-path", path, "--guard-contains", "check"];
+        let out = env.veyra(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        let made: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (made["id"].as_str().unwrap().to_owned(), made["path"].as_str().unwrap().to_owned(), err)
+    };
+    let [a, b] = ["src/[id]/page.tsx", "src/[user-id]/page.tsx"].map(|path| {
+        let (id, _, err) = create(path);
+        assert_eq!(err, "", "{path}");
+        id
+    });
+    env.git(&["add", ".veyra"]);
+    env.ok(&["commit", "-m", "intents"]);
+
+    for (dir, id) in [("[id]", &a), ("[user-id]", &b)] {
+        let env = env.copy();
+        env.write(&format!("src/{dir}/page.tsx"), "gone\n");
+        env.refuses(&["intent", "verify"], "", dir);
+        env.refuses(&["commit", "-am", "x"], id, dir);
+    }
+    // The pattern still has its other meaning: the text has to be in one of the files.
+    let other = env.copy();
+    other.write("src/i/page.tsx", "check()\n");
+    other.write("src/[id]/page.tsx", "gone\n");
+    other.ok(&["intent", "verify"]);
+
+    // One that matches nothing doesn't protect anything (yet).
+    let (id, file, err) = create("src/[ab]/page.tsx");
+    assert!(err.contains("matches no file: src/[ab]/page.tsx") && err.contains("[[]id]"), "{err}");
+    assert_eq!(file, format!(".veyra/intents/{id}.toml"));
+    env.ok(&["intent", "close", &id]);
+
+    // Rules for `analyze` have the same patterns.
+    let rule = "[[rule]]\nid = \"own\"\npattern = \"eval\"\nmessage = \"own rule\"\npaths = [\"src/[id]/page.tsx\"]\n";
+    env.write(".veyra/analyzers.toml", rule);
+    env.write("src/[id]/page.tsx", "check(); eval()\n");
+    assert!(env.ok(&["analyze"]).contains("own rule"));
+}

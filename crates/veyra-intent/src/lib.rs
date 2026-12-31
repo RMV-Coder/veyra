@@ -75,7 +75,8 @@ fn default_kind() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Guard {
-    /// Glob patterns (`src/payment/**`, `*.sql`) selecting the files the guard is about.
+    /// Glob patterns (`src/payment/**`, `*.sql`) selecting the files the guard is about. One that is exactly the path of a
+    /// file selects that file too, such as `src/[id]/page.tsx`, where `[id]` is `i` or `d` otherwise.
     pub paths: Vec<String>,
     /// At least one selected file must contain this literal text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,8 +193,7 @@ impl Intent {
         let all_paths = files.paths();
         let mut out = Vec::new();
         for (i, guard) in self.guards.iter().enumerate() {
-            let globs = build_globset(&guard.paths)?;
-            let selected: Vec<&String> = all_paths.iter().filter(|p| globs.is_match(p.as_str())).collect();
+            let selected = guard.select(&all_paths)?;
             let message = guard.message.clone().unwrap_or_else(|| self.title.clone());
             let violation = |detail: String| Violation {
                 intent_id: self.id.clone(),
@@ -245,10 +245,21 @@ impl Intent {
     }
 }
 
+impl Guard {
+    /// Those of the files `all` that the guard is about.
+    pub fn select<'a>(&self, all: &'a [String]) -> Result<Vec<&'a String>> {
+        let globs = build_globset(&self.paths)?;
+        Ok(all.iter().filter(|path| self.paths.contains(path) || globs.is_match(path.as_str())).collect())
+    }
+}
+
 fn build_globset(patterns: &[String]) -> Result<globset::GlobSet> {
     let mut builder = globset::GlobSetBuilder::new();
     for p in patterns {
-        builder.add(globset::GlobBuilder::new(p).literal_separator(true).build()?);
+        let glob = globset::GlobBuilder::new(p).literal_separator(true).build();
+        // Without other wildcards, `src/[user-id]/page.tsx` can only be a path: `r-i` is no range.
+        let is_path = glob.is_err() && !p.contains(['*', '?', '{', '\\']);
+        builder.add(if is_path { globset::Glob::new(&globset::escape(p))? } else { glob? });
     }
     Ok(builder.build()?)
 }
@@ -393,6 +404,30 @@ mod tests {
         let src = files(&[("src/other.ts", "idempotencyKey")]);
         let v = payment_intent().verify(&src).unwrap();
         assert!(v[0].detail.contains("no files match"));
+    }
+
+    #[test]
+    fn a_pattern_that_is_the_path_of_a_file_selects_it() {
+        let all = ["src/[id]/page.tsx", "src/i/page.tsx", "src/x/page.tsx", "src/[user-id]/page.tsx", "[...a]/b"]
+            .map(str::to_owned);
+        let select = |pattern: &str| {
+            let guard = Guard { paths: vec![pattern.to_owned()], ..Default::default() };
+            guard.select(&all).map(|paths| paths.into_iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        // (The other file is what it always selected.)
+        assert_eq!(select("src/[id]/page.tsx").unwrap(), ["src/[id]/page.tsx", "src/i/page.tsx"]);
+        assert_eq!(select("src/[user-id]/page.tsx").unwrap(), ["src/[user-id]/page.tsx"]);
+        assert_eq!(select("[...a]/b").unwrap(), ["[...a]/b"]);
+        assert_eq!(select("src/[[]id]/*").unwrap(), ["src/[id]/page.tsx"]);
+        assert_eq!(select("src/[id]").unwrap(), [""; 0]);
+        assert!(select("src/[user-id]/*").is_err());
+
+        let mut intent = payment_intent();
+        intent.guards[0].paths = vec!["src/[id]/page.tsx".into()];
+        assert!(intent.verify(&files(&[("src/[id]/page.tsx", "idempotencyKey")])).unwrap().is_empty());
+        assert_eq!(intent.verify(&files(&[("src/[id]/page.tsx", "gone")])).unwrap().len(), 1);
+        intent.guards[0].paths = vec!["src/[user-id]/page.tsx".into()];
+        intent.validate().unwrap();
     }
 
     #[test]

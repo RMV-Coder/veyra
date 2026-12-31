@@ -552,7 +552,7 @@ fn intents(repo: &Repo) -> Result<Value> {
             "id": i.id, "title": i.title, "kind": i.kind, "status": i.status.to_string(), "created": i.created,
             "objective": i.objective, "problem": i.problem, "solution": i.solution, "constraints": i.constraints,
             "related": i.related, "guards": guards, "violations": violations,
-            "file": path.strip_prefix(&root).unwrap_or(&path).display().to_string(),
+            "file": super::tools::intent_file(&root, &path),
         }));
     }
     Ok(json!(out))

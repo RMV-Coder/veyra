@@ -694,7 +694,7 @@ pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Resu
         bail!("not recorded");
     }
     let path = super::tools::save_intent(&repo, &intent)?;
-    let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+    let rel = super::tools::intent_file(&root, &path);
     anstream::println!("Intent recorded: {}  {}  ({rel}; review and commit it)", ui::yellow(&intent.id), intent.title);
     Ok(())
 }

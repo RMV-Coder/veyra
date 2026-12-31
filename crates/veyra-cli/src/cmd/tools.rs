@@ -189,6 +189,12 @@ pub(crate) fn load_intents(repo: &Repo) -> Result<Vec<(std::path::PathBuf, Inten
     Ok(intents)
 }
 
+/// The name of an intent's file in the repository at `root`.
+pub(crate) fn intent_file(root: &Path, path: &Path) -> String {
+    let name = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    if cfg!(windows) { name.replace('\\', "/") } else { name.into_owned() }
+}
+
 /// Write `intent` to its file in the working tree.
 pub(crate) fn save_intent(repo: &Repo, intent: &Intent) -> Result<std::path::PathBuf> {
     let root = repo.workdir()?;
@@ -517,7 +523,16 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
                 _ => bail!("--guard-path and --guard-contains must be used together"),
             }
             let path = save_intent(&repo, &intent)?;
-            let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+            let rel = intent_file(&root, &path);
+            let files = WorktreeSource::new(&repo)?.paths();
+            for guard in &intent.guards {
+                if guard.select(&files)?.is_empty() {
+                    ui::warn(&format!("the guard matches no file: {}", guard.paths.join(", ")));
+                    if guard.paths.iter().any(|path| path.contains('[')) {
+                        ui::hint("in a pattern, `[id]` is one character, `i` or `d`; the folder `[id]` is `[[]id]`");
+                    }
+                }
+            }
             if ctx.json {
                 ui::json(&json!({"id": intent.id, "path": rel}));
             } else {
@@ -583,7 +598,8 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
                     .unwrap_or_default();
                 anstream::println!("Guard:      {} {check}", g.paths.join(", "));
             }
-            anstream::println!("File:       {}", path.strip_prefix(&root).unwrap_or(path).display());
+            let note = if path.exists() { "" } else { "  (not checked out)" };
+            anstream::println!("File:       {}{}", intent_file(&root, path), ui::dim(note));
         }
         IntentCommand::Verify { staged, rev } => {
             let (intents, violations) = if staged || rev.is_some() {
@@ -634,7 +650,7 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
         IntentCommand::Close { id, superseded_by } => {
             let all = load_intents(&repo)?;
             let (path, found) = veyra_intent::find(&all, &id)?;
-            repo.refuse_left_out(&path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/"))?;
+            repo.refuse_left_out(&intent_file(&root, path))?;
             let mut intent = found.clone();
             intent.status =
                 if superseded_by.is_some() { veyra_intent::Status::Superseded } else { veyra_intent::Status::Closed };
