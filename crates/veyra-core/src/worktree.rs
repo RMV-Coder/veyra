@@ -18,7 +18,7 @@ use crate::Repo;
 use crate::conflicts::IndexConflicts;
 use crate::flat::{self, FlatEntry, FlatTree, PathChange};
 use crate::magic::{self, Magic, Wildcards};
-use crate::marks::MarkedChanges;
+use crate::marks::{MarkedChanges, Marks};
 use crate::repo::names_a_directory;
 
 /// Index-vs-worktree differences for tracked files, plus untracked files.
@@ -908,17 +908,43 @@ pub fn validate_worktree_path(path: &BStr) -> Result<()> {
 }
 
 impl Repo {
-    /// Load the index from disk (fresh, not cached), or an empty one if it doesn't exist.
+    /// Load the index from disk (fresh, not cached), or an empty one if it doesn't exist. It has an entry for each file,
+    /// also if the one on disk is sparse.
     pub fn load_index(&self) -> Result<gix::index::File> {
         let path = self.index_path();
-        if !path.exists() {
-            Ok(gix::index::File::from_state(gix::index::State::new(self.git.object_hash()), path))
+        let mut index = if !path.exists() {
+            gix::index::File::from_state(gix::index::State::new(self.git.object_hash()), path)
         } else if self.has_index_of_its_own() {
             gix::index::File::at(path, self.git.object_hash(), false, Default::default())
-                .map_err(|e| anyhow!("could not read the index: {e}"))
+                .map_err(|e| anyhow!("could not read the index: {e}"))?
         } else {
-            self.load_index_of_worktree()
+            self.load_index_of_worktree()?
+        };
+        self.expand_folders(&mut index)?;
+        Ok(index)
+    }
+
+    /// Git's sparse index (`git sparse-checkout set --sparse-index`) has one entry for a folder outside the sparse checkout.
+    /// Put the files in their place, which are then marked skip-worktree. Otherwise they look deleted, and a commit deletes them.
+    fn expand_folders(&self, index: &mut gix::index::File) -> Result<()> {
+        use gix::index::entry::{Mode, Stat};
+        let folders: Vec<(BString, ObjectId)> =
+            index.entries().iter().filter(|e| e.mode == Mode::DIR).map(|e| (e.path(index).to_owned(), e.id)).collect();
+        if folders.is_empty() {
+            return Ok(());
         }
+        let flags = Marks { skip_worktree: true, ..Default::default() }.flags();
+        index.remove_entries(|_, _, entry| entry.mode == Mode::DIR);
+        for (folder, tree) in folders {
+            let files = self.flat_from_tree(tree).with_context(|| format!("could not read the folder {folder}"))?;
+            for (path, entry) in files {
+                let mut full = folder.clone();
+                full.extend_from_slice(&path);
+                index.dangerously_push_entry(Stat::default(), entry.id, flags, entry.index_mode(), full.as_ref());
+            }
+        }
+        index.sort_entries();
+        Ok(())
     }
 
     /// The index of the working tree, whichever one this is for. It has to be there.
@@ -965,7 +991,8 @@ impl Repo {
         let mut out = WorktreeChanges::default();
         let mut conflicted = BTreeSet::new();
         let mut platform = self.git.status(gix::progress::Discard)?;
-        if self.has_index_of_its_own() {
+        // (The entries of a sparse index are other ones than `load_index` has.)
+        if self.has_index_of_its_own() || self.git.index_or_empty()?.is_sparse() {
             platform = platform.index(self.load_index()?.into());
         }
         let platform = platform

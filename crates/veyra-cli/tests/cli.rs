@@ -13817,6 +13817,7 @@ fn checkpoint_restore_says_what_is_still_in_progress() {
     assert!(json["in_progress"].is_null() && json["checkpoint"].as_str().unwrap().starts_with(&id), "{json}");
 }
 
+mod blind;
 mod dropped;
 mod options;
 mod policy;
