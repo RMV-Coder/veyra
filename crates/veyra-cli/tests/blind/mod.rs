@@ -91,6 +91,32 @@ fn rules_that_are_not_checked_out_count() {
     }
 }
 
+/// Windows can't have files with such names, so there they can only be left out. They count like the others.
+#[test]
+fn files_with_names_that_windows_cannot_have_count() {
+    require_git!();
+    let env = Env::with_policies();
+    env.git(&["config", "core.protectNTFS", "false"]);
+    let intent = env.read(INTENT).unwrap().replace("int-keep", "int-other").replace("docs/keep", "docs/a|b");
+    env.write("intent", &intent);
+    let names = [(".veyra/intents/a|b.toml", "intent"), ("docs/a|b", "docs/keep")];
+    for (name, like) in names {
+        let blob = env.git(&["hash-object", "-w", like]);
+        env.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{},{name}", blob.trim())]);
+        env.git(&["update-index", "--skip-worktree", name]);
+    }
+    std::fs::remove_file(env.repo.join("intent")).unwrap();
+    env.git(&["commit", "-qm", "names"]);
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+
+    assert!(env.ok(&["intent", "list"]).contains("int-other"));
+    assert!(env.ok(&["intent", "verify"]).contains("2 intents"));
+    env.ok(&["security", "scan"]);
+    env.write("src/a", "gone\n");
+    let out = env.veyra(&["intent", "verify"]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("int-other"));
+}
+
 /// What the user deleted stays deleted. Only what isn't checked out counts as it is staged.
 #[test]
 fn rules_that_were_deleted_do_not_count() {

@@ -1995,9 +1995,10 @@ fn retry_while_files_change<T>(attempts: usize, mut scan: impl FnMut() -> Result
     )
 }
 
-/// Is there nothing? (On Windows, a file in the place of the folder is "not found", too.)
+/// Is there nothing? (On Windows, a file in the place of the folder is "not found", too. And there can't be a file with a
+/// name like `a|b`, which a repository from another system may have.)
 fn is_missing(err: &std::io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename)
 }
 
 /// The text of a settings file (`.veyra/…`), called `name`. It is UTF-8, with or without a byte order mark, or UTF-16 with
