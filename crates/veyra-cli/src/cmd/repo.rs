@@ -288,13 +288,25 @@ pub fn add(ctx: &Ctx, paths: Vec<String>, all: bool, update: bool, force: bool, 
     for p in &outcome.removed {
         anstream::println!("{} {p}", ui::red("remove"));
     }
-    // Everything else was staged above; like git, report the ignored paths and fail.
-    if !outcome.ignored.is_empty() {
-        let list = outcome.ignored.join("\n  ");
-        bail!(
-            "the following paths are ignored by .gitignore and were not added:\n  {list}\n  \
-             hint: use `veyra add --force <path>` to add them anyway"
-        );
+    // Everything else was staged above; like git, report these paths and fail.
+    let marked = (!outcome.marked.is_empty()).then(|| {
+        format!(
+            "these paths are outside the sparse checkout (or marked skip-worktree) and were not staged:\n  {}\n  \
+             hint: `veyra sparse add <directory>` checks a directory out; `git update-index --no-skip-worktree <path>` \
+             removes the mark of a file",
+            outcome.marked.join("\n  ")
+        )
+    });
+    let ignored = (!outcome.ignored.is_empty()).then(|| {
+        format!(
+            "the following paths are ignored by .gitignore and were not added:\n  {}\n  \
+             hint: use `veyra add --force <path>` to add them anyway",
+            outcome.ignored.join("\n  ")
+        )
+    });
+    let left_out: Vec<String> = marked.into_iter().chain(ignored).collect();
+    if !left_out.is_empty() {
+        bail!(left_out.join("\n"));
     }
     Ok(())
 }

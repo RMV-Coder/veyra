@@ -25,6 +25,8 @@ pub struct AddOutcome {
     /// Paths named on the command line that are ignored and were therefore not staged (no
     /// `force`). Everything else was still staged, like `git add`.
     pub ignored: Vec<String>,
+    /// Arguments that select nothing but files with the skip-worktree mark. Those are left alone, also as `git add` does.
+    pub marked: Vec<String>,
 }
 
 /// How [`Repo::stage`] works.
@@ -384,7 +386,7 @@ impl Repo {
         let tracked_dirs = TrackedDirectories::of(&tracked);
 
         // Tracked paths matching the spec also count as matches even when unchanged (git doesn't error).
-        for entry in index.entries() {
+        for entry in index.entries().iter().filter(|e| !e.flags.contains(Flags::SKIP_WORKTREE)) {
             note_match(entry.path(&index));
         }
 
@@ -419,6 +421,13 @@ impl Repo {
         // Explicitly named, ignored files: only with --force.
         for (i, arg) in spec.args.iter().enumerate() {
             let (text, rela) = (&arg.text, &arg.path);
+            let mut marked = index.entries().iter().filter(|e| e.flags.contains(Flags::SKIP_WORKTREE));
+            if !matched_args[i] && marked.any(|e| arg.matches(e.path(&index))) {
+                if !rela.is_empty() {
+                    outcome.marked.push(text.clone());
+                }
+                continue;
+            }
             if tracked_only {
                 // (`.` in the top directory is everything, even if that is nothing.)
                 if !matched_args[i] && !rela.is_empty() {

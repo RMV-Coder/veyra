@@ -671,3 +671,50 @@ fn a_cloned_submodule_is_reported() {
     assert_eq!(found[0], found[1]);
     assert_eq!(found[0], (vec![true, false], "HEAD\n".to_owned()));
 }
+
+/// Git leaves a file with the skip-worktree mark alone, and says so if that is what was named.
+#[test]
+fn adding_a_marked_file_is_refused_as_in_git() {
+    require_git!();
+    let env = Env::new();
+    for path in ["src/f", "src/g", "top"] {
+        env.write(path, "1\n");
+    }
+    env.git(&["add", "."]);
+    env.git(&["commit", "-qm", "base"]);
+    for (mark, is_edited) in [("--skip-worktree", true), ("--skip-worktree", false), ("--assume-unchanged", true)] {
+        let env = env.copy();
+        env.git(&["update-index", mark, "src/f"]);
+        match is_edited {
+            true => env.write("src/f", "2\n"),
+            false => std::fs::remove_file(env.repo.join("src/f")).unwrap(),
+        }
+        env.write("src/g", "2\n");
+        // (The first ones are where the marks make a difference.)
+        let commands = [
+            "add src/f",
+            "add .",
+            "add -u src/f",
+            "add src/f src/g",
+            "add src",
+            "add -u",
+            "add -A",
+            "add *f",
+            "add -f src/f",
+            "add src/f top",
+            "add -N src/f",
+        ];
+        let count = if mark == "--skip-worktree" && is_edited { commands.len() } else { 4 };
+        for args in &commands[..count] {
+            let args: Vec<&str> = args.split(' ').collect();
+            let [veyra, git] = [true, false].map(|is_veyra| {
+                let env = env.copy();
+                let out = tool(&env, is_veyra, &args).output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                let state = env.git(&["ls-files", "-s"]) + &env.git(&["ls-files", "-v"]);
+                (out.status.code(), err.contains("sparse"), state)
+            });
+            assert_eq!(veyra, git, "{mark}, {args:?}");
+        }
+    }
+}
