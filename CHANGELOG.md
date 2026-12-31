@@ -33,6 +33,10 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   intents (`.veyra/intents/`), whose guards then "held". Now such a file stops the command, and the message says which file it is
   and what to do. Only a file that isn't there means that there are no rules. UTF-8 with a byte order mark and UTF-16 with one
   are read now.
+- **Fixed: `checkpoint restore` during a merge didn't say that the merge goes on.** It restores files and nothing else, so the
+  next commit concludes the merge, with the files of the checkpoint, as if they were its result. Now it says so if a merge,
+  cherry-pick, revert, rebase or `am` is in progress, with the commands that end it. With `--json`, which is new here, it is the
+  field `in_progress`.
 - `--json` with a command that has no JSON output still changes nothing, but now there is a warning on stderr.
 
 ## 1.4.2

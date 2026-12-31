@@ -212,6 +212,10 @@ Before `stash`, `switch`, `checkout`, `bisect` and `reset --soft <commit>`, file
 new branch at the same commit, and with `--force`. Except with `--force`, these commands say so when they end something. `undo`
 goes back to it.
 
+`checkpoint restore` changes files only, so what is in progress goes on, and the next commit is part of it, with the files of the
+checkpoint. It says so. `veyra merge --abort` goes back to before the merge, and `veyra merge --quit` ends it but leaves the files as
+they are. The same goes for a cherry-pick, revert or rebase.
+
 ## Undo, recovery and checkpoints (Veyra-only)
 
 | Command | Status | What it does |
@@ -224,7 +228,7 @@ goes back to it.
 | `veyra op restore <id> [--before]` | ✅ | Makes the whole repository match that moment |
 | `veyra op prune --older-than 30d` | ✅ | Retention (the newest 20 are always kept) |
 | `veyra checkpoint [-m msg]` | ✅ | Snapshots tracked and untracked, non-ignored files. No commit, index untouched, never pushed. |
-| `veyra checkpoint list / diff <id> / restore <id> [paths]` | ✅ | `restore` takes a fresh checkpoint first |
+| `veyra checkpoint list / diff <id> / restore <id> [paths]` | ✅ | `restore` takes a fresh checkpoint first. It restores files only, and [what is in progress](#what-is-in-progress) goes on. `restore --json` prints what it did |
 | `veyra checkpoint enable / disable` | ✅ | Toggles `veyra.autoCheckpoint` (snapshot on *every* command) |
 | `veyra checkpoint watch --interval 10m` | ✅ | Foreground timer, no daemon |
 | `veyra checkpoint prune --older-than 14d` | ✅ | |

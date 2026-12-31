@@ -390,6 +390,14 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
             let use_before = before || op.kind != "checkpoint";
             let (target, _, veyra_ops::RestoredFiles { changed, not_saved, kept }) =
                 log.restore_checkpoint(&id, &spec, use_before, &ctx.argv)?;
+            let in_progress = repo.stopped();
+            if ctx.json {
+                ui::json(&json!({
+                    "checkpoint": target.id, "files": changed, "not_restored": not_saved, "kept": kept,
+                    "in_progress": in_progress.map(|stopped| stopped.name()),
+                }));
+                return Ok(());
+            }
             if changed.is_empty() && !not_saved.is_empty() {
                 anstream::println!("Nothing to restore from checkpoint {}.", target.short_id());
             } else if changed.is_empty() {
@@ -404,6 +412,17 @@ pub fn checkpoint(ctx: &Ctx, args: CheckpointArgs) -> Result<()> {
                     anstream::println!("  {p}");
                 }
                 ui::hint("the files you had before were checkpointed too; `veyra undo` swaps back");
+                if let Some(stopped) = in_progress {
+                    let (tool, name) = (stopped.tool(), stopped.name());
+                    ui::warn(&format!(
+                        "only files were restored: the {name} is still in progress, and the next commit will be part of it, \
+                         with these files"
+                    ));
+                    ui::hint(&format!(
+                        "`{tool} {name} --abort` goes back to before the {name}, and `{tool} {name} --quit` ends it but leaves \
+                         the files as they are"
+                    ));
+                }
             }
             warn_not_restored(&not_saved);
             warn_kept(&kept);

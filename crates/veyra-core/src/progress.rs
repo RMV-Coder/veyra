@@ -134,6 +134,11 @@ impl Stopped {
         }
     }
 
+    /// The program that can go on with it, or give it up.
+    pub fn tool(self) -> &'static str {
+        if matches!(self, Stopped::RebaseApply | Stopped::Am) { "git" } else { "veyra" }
+    }
+
     /// Does it take one commit after the other from another place, to which HEAD goes back at the end?
     pub fn is_rebase(self) -> bool {
         matches!(self, Stopped::Rebase | Stopped::RebaseApply | Stopped::Am)
@@ -141,8 +146,7 @@ impl Stopped {
 
     /// The error for something that can't be done meanwhile: "cannot `what` while merging", with the ways out.
     pub(crate) fn refusal(self, what: &str) -> anyhow::Error {
-        let (tool, name) =
-            (if matches!(self, Stopped::RebaseApply | Stopped::Am) { "git" } else { "veyra" }, self.name());
+        let (tool, name) = (self.tool(), self.name());
         let when = match self {
             Stopped::Merge => "while merging",
             Stopped::CherryPick => "while cherry-picking",

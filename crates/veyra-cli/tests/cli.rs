@@ -13758,6 +13758,68 @@ fn autostashes_come_back_in_a_linked_worktree() {
     assert_eq!((read().as_str(), list()), ("edited\n", entry));
 }
 
+/// `checkpoint restore` brings back files, and nothing else. What is in progress goes on, and it says so.
+#[test]
+fn checkpoint_restore_says_what_is_still_in_progress() {
+    require_git!();
+    let start = Env::new();
+    start.steps(&["a=base", "k=base", "add .", "commit -qm base", "switch -qc side", "a=side", "commit -qam side"]);
+    start.steps(&["n=side", "add n", "commit -qm more", "switch -q main", "a=main", "commit -qam main"]);
+    let patch = start.git(&["format-patch", "-1", "--stdout", "side~1"]);
+    std::fs::write(start.home.join("p.patch"), patch).unwrap();
+    let mail = start.home.join("p.patch").to_str().unwrap().to_owned();
+    start.write("a", "mine\n");
+    start.ok(&["checkpoint", "-m", "mine"]);
+    let id = start.newest_operation();
+    start.steps(&["checkout -q ."]);
+    for (steps, name, tool) in [
+        (&["g merge side"][..], "merge", "veyra"),
+        (&["v merge side"], "merge", "veyra"),
+        (&["g merge -s ours --no-commit side"], "merge", "veyra"),
+        (&["v cherry-pick side~1"], "cherry-pick", "veyra"),
+        (&["g cherry-pick side~1 side"], "cherry-pick", "veyra"),
+        (&["v revert HEAD~1"], "revert", "veyra"),
+        (&["v rebase side"], "rebase", "veyra"),
+        (&["g rebase --merge side"], "rebase", "veyra"),
+        (&["g rebase --apply side"], "rebase", "git"),
+        (&[&format!("g am -3 {mail}")], "am", "git"),
+        (&[], "", ""),
+    ] {
+        let env = start.copy();
+        env.go(steps);
+        let in_progress = env.in_progress();
+        assert_eq!(in_progress.is_empty(), name.is_empty(), "{steps:?}");
+        let out = env.veyra(&["checkpoint", "restore", &id]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success() && env.read("a").as_deref() == Some("mine\n"), "{steps:?}: {said}");
+        assert_eq!(env.in_progress(), in_progress, "{steps:?}");
+        assert_eq!(said.contains("in progress"), !name.is_empty(), "{steps:?}: {said}");
+        if name.is_empty() {
+            continue;
+        }
+        for way in ["--abort", "--quit"] {
+            assert!(said.contains(&format!("`{tool} {name} {way}`")), "{steps:?}: {said}");
+        }
+        // Nothing is changed the second time, so there is nothing to say.
+        let again = env.veyra(&["checkpoint", "restore", &id]).output().unwrap();
+        assert!(again.status.success() && !String::from_utf8_lossy(&again.stderr).contains("in progress"), "{steps:?}");
+        env.ok(&["undo"]);
+        let json: serde_json::Value =
+            serde_json::from_str(&env.ok(&["checkpoint", "restore", &id, "a", "--json"])).unwrap();
+        assert_eq!((&json["in_progress"], &json["files"]), (&name.into(), &serde_json::json!(["a"])), "{steps:?}");
+        // The way out that it names is one.
+        let mut quit = if tool == "git" { git_cmd(&env, &[name, "--quit"]) } else { env.veyra(&[name, "--quit"]) };
+        assert!(quit.output().unwrap().status.success(), "{steps:?}");
+        let json = env.ok(&["checkpoint", "restore", &id, "--json"]);
+        assert!(
+            json.contains("\"in_progress\": null") && env.read("a").as_deref() == Some("mine\n"),
+            "{steps:?}: {json}"
+        );
+    }
+    let json: serde_json::Value = serde_json::from_str(&start.ok(&["checkpoint", "restore", &id, "--json"])).unwrap();
+    assert!(json["in_progress"].is_null() && json["checkpoint"].as_str().unwrap().starts_with(&id), "{json}");
+}
+
 mod dropped;
 mod options;
 mod policy;
