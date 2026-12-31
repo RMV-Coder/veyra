@@ -3,6 +3,50 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## Next
+
+- **Fixed: a sparse checkout switched the project's safety rules off.** If `.veyra/` isn't checked out, because it is outside the
+  sparse checkout or marked skip-worktree, Veyra found no rules there: a secret that `.veyra/secrets.toml` describes got into a
+  commit, `intent list` was empty and no guard was checked, and `analyze`, `sparse set --scope`, `serve` and the `ai` commands
+  left out the project's settings, too. Now what is staged counts for such a file. Files that you deleted still count as deleted.
+  If the staged version can't be read, because it is in conflict or missing from a partial clone, the command stops and names the
+  file. `security allow` and `intent close` refuse to write a file that isn't checked out, and say how to get it.
+- **Fixed: the `submodule` commands followed links out of the repository.** If a directory on the way to a submodule, or the
+  submodule's own directory, was replaced by a symbolic link, `submodule update` cloned to where the link leads, or switched the
+  repository there to another commit, `foreach` ran its command there, and `submodule add` wrote there, too. As in Git, they refuse
+  now, before anything is changed, and name the path. `submodule status` shows such a submodule as not checked out.
+- **Fixed:** `submodule update` said that the submodules are up to date when it had just cloned one whose branch was at the right
+  commit, and left it on that branch, without the submodules in it that `--recursive` asks for. As in Git, it is detached now.
+- **Fixed: with a sparse index, `commit` deleted the files outside the sparse checkout.** After `git sparse-checkout set
+  --sparse-index`, whole directories are one entry of the index, which Veyra left out: `status` showed their files as deleted, and
+  the next commit really deleted them. Now they count as the files that they are. (When Veyra writes the index, it has an entry for
+  each file again.)
+- **Fixed: a secret in a UTF-16 file wasn't seen.** Windows PowerShell writes UTF-16 with `>`, and for Git such a file is binary,
+  so the check at commit, `security scan`, the check before something is sent to an AI, guards and the rules of `analyze` passed
+  over it. Now they read its text, also without a byte order mark if it is recognisable. `diff`, `merge` and the like still treat
+  it as binary, as Git does.
+- **Fixed: nothing said that a file was too large to be scanned for secrets.** That is the case for text over 1 MiB. Now `commit`
+  and `security scan` name such files in one line on stderr. Binary files are left out silently, as before.
+- **Fixed: `commit --split -a` staged all changes before anything was approved**, also with `--dry-run`, and left them staged after
+  "nothing was changed". Now nothing is staged until you approve the commits.
+- **Fixed:** in `veyra serve`, the page of a commit said that an intent wasn't found if a file in `.veyra/intents/` had a mistake
+  in it. Now it shows the error, and the list of intents shows it if a guard can't be checked.
+- **Fixed: a guard for a path with brackets didn't protect it.** In `src/[id]/page.tsx`, `[id]` only counted as a pattern, for `i` or
+  `d`. A pattern that is exactly the path of a file selects that file now, too, and still everything that it selected before. The
+  same goes for the `paths` of rules and plugins for `analyze`. `intent create` warns if a guard matches no file.
+- **Fixed:** `submodule init` and `submodule update` with a name that doesn't exist did nothing, with exit code 0. As in Git, it is
+  an error now, and nothing is done for the other names either. Directories with submodules in them can be named, too, and paths
+  count from the current directory.
+- **Fixed:** `add` of a file with the skip-worktree mark staged nothing, with exit code 0. As in Git, it names the file now and exits
+  with 1, and stages the others.
+- **Fixed:** `mv` to a path below a file failed with a message of the operating system, and in some cases only after the file was
+  moved. Now it says what is in the way before it changes anything. The same goes for a directory that is moved into itself.
+- **Fixed: a deleted branch left its settings behind.** A new branch with the same name got the old upstream. As in Git,
+  `branch -d` removes them now, and so does `branch cleanup`. `undo` brings them back, and `redo` removes them again.
+- **Fixed:** for a branch whose upstream is a branch in the same repository (`git switch -c local --track main`), `push` and `sync`
+  proposed `veyra remote add . <url>`. Now `push` names a remote that it can push to, or says how to add one, and `sync` brings
+  the branch up to date with its upstream, without a fetch.
+
 ## 1.5.0
 
 The history: 34 more command lines of Git that Veyra refused. The suite compares what they print with Git's output, byte for byte.

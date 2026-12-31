@@ -283,10 +283,10 @@ hooks that call `git`.
 | Index entries marked assume-unchanged, skip-worktree or intent-to-add (`git add -N`) | ✅ | Kept as in Git: the first two until the entry is replaced (skip-worktree also when `switch`, `merge` or `reset` replaces it), the last until the file is added, unstaged or reset. As in Git, a command that needs another version of a marked file you edited refuses. Set the marks with `git update-index` and `git add -N`. `reset --hard` keeps files that were only going to be added, and `stash` leaves edited marked files where they are |
 | `.gitattributes` filters (`text`, `eol`, `ident`, external drivers) | ✅ | Through gitoxide's filter pipeline. A checkout reads them from the state being checked out, then from disk, as Git does |
 | Git LFS | ✅ | The filter process stores pointers on `add`, the `pre-push` hook uploads content on `push`, and checkouts smudge it back (tested with git-lfs 3.7) |
-| Sparse checkout (cone mode) | ✅ | Same files and skip-worktree bits as Git |
+| Sparse checkout (cone mode) | ✅ | Same files and skip-worktree bits as Git. A sparse index (`--sparse-index`) is read, and written with an entry for each file. New files outside the sparse checkout can be staged, and files moved there or away, which Git refuses without `--sparse` |
 | Non-cone sparse patterns | ✅ | `veyra sparse set --no-cone`; gitignore-style patterns, last match wins, shared with Git |
 | Linked worktrees | ✅ | |
-| Submodules | ✅ | Cloned in the embedded layout; `git submodule absorbgitdirs` converts |
+| Submodules | ✅ | Cloned in the embedded layout; `git submodule absorbgitdirs` converts. A path that goes through a link is refused, as in Git |
 | Shallow clones | ✅ | `clone --depth`, `fetch --depth`, `fetch --unshallow`; `.git/shallow` is Git's |
 | Partial clone (`--filter`) | ✅ | `blob:none`, `blob:limit=<n>`, `tree:<depth>`, configured as Git does (promisor remote, `.promisor` packs); missing objects are fetched on demand, and with `--scope` only the scope's files are downloaded. `veyra backfill` fetches the rest |
 | Commit/tag signing: OpenPGP, X.509, SSH | ✅ | |

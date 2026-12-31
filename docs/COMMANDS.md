@@ -74,11 +74,11 @@ error before anything happens. `archive` takes magic in the top directory of the
 |---|---|---|---|
 | `git add <paths>` / `.` | `veyra add <paths>` (alias `stage`) | ✅ | Globs (`*.rs`) work even in PowerShell. As in Git, a path with wildcard characters also names the file or directory called exactly that, such as `"src/[id]/page.tsx"` (this goes for every command that takes paths). Paths can be left out with `':!a'`, see [Paths](#paths). A symbolic link is staged as a link, wherever it leads; paths through one (`linkdir/x`) are refused. Stages deletions, like Git 2.x. Named ignored paths are reported (exit 1) while the rest is still staged, like Git. |
 | `git add -A` / `-u` | `veyra add -A [paths]` / `-u [paths]` | ✅ | Without paths, the whole repository, wherever you are. `-u` only stages files that are tracked already, also in the paths it is given |
-| `git add -f` | `veyra add --force` | ✅ | Needed for ignored files |
+| `git add -f` | `veyra add --force` | ✅ | Needed for ignored files. (Files marked skip-worktree aren't staged with it either: `add` names them and exits with 1, as in Git) |
 | `git add -N` | `veyra add -N` / `--intent-to-add` | ✅ | Notes that a file is going to be added: `diff` and `commit -a` include it, `commit` doesn't |
 | `git add -p` | `veyra add -p [paths]` | ✅ | `y`/`n`/`q`/`a`/`d`/`s` (split) per hunk, deletions and binary files as a whole. No hunk editing (`e`) yet. |
 | `git rm [--cached] [-r] [-f] [-n] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=<file> [--pathspec-file-nul]]` | `veyra rm` (alias `remove`) | ✅ | Refuses files with changes unless `-f`; files that are already gone are just taken out of the index. `--cached` keeps the file, and refuses if what is staged is in neither the file nor HEAD. Files outside the sparse checkout, or marked skip-worktree, stay without `--sparse`. Removing a file in conflict resolves it. `-n` only shows what would be removed |
-| `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict |
+| `git mv` | `veyra mv` (alias `move`) | ✅ | Refuses files in conflict, and a destination below a file or inside of what is moved |
 | `git restore <paths>` | `veyra restore <paths>` / `veyra discard <paths>` | ✅ | **Difference:** the old contents are checkpointed first, so `veyra undo` recovers them (see [What undo can restore](#what-undo-can-restore)). If one of the paths matches nothing, it is named and nothing is changed, as in Git. `-q` and `--pathspec-from-file=<file>` (with `--pathspec-file-nul`) as in Git. Not yet: `--overlay`, `--ours` / `--theirs`, `--merge`, `-p` |
 | `git restore --staged` | `veyra restore --staged` / `veyra unstage` | ✅ | `--source`, `--worktree` supported. With `--worktree`, tracked files that HEAD (or the source) doesn't have are deleted, as in Git; untracked files stay. That is one operation for `veyra undo`, which also brings back what was staged, and it refuses if a file that would go can't be saved (see [What undo can restore](#what-undo-can-restore)). Resolves a file in conflict with HEAD's version, and leaves the other conflicts alone |
 | `git commit -m … [-a] [--amend] [--allow-empty] [-q]` | `veyra commit …` | ✅ | `-q` / `--quiet` prints no summary, as in Git. `-F file` (`-F -` / `--file=-` reads standard input), `--no-edit`, or the editor (`GIT_EDITOR` / `core.editor`; its comment lines start with `core.commentChar` / `core.commentString`, `auto` included, and are dropped). `-m` and `-F` can't be combined, as in Git (usage error, exit 2) |
@@ -301,7 +301,7 @@ It names these before it deletes them. `undo` refuses if there is something at t
 has moved or is checked out elsewhere. `undo` of `worktree add` removes the worktree, unless something changed in it.
 
 `undo` can't take back what isn't in the operation log: configuration (`config`, `remote`, `submodule init`, upstream
-branches), recorded resolutions, a fetch that only wrote `FETCH_HEAD`, and what `push` did to a remote. It says so when it passes over such a command.
+branches; but the settings of a deleted branch come back with it), recorded resolutions, a fetch that only wrote `FETCH_HEAD`, and what `push` did to a remote. It says so when it passes over such a command.
 
 `mv` of a directory also moves the ignored files in it, and doesn't save them. `undo` moves the tracked files back and leaves
 the ignored ones where they are.
@@ -342,7 +342,7 @@ git gc --prune=now
 | `git pull [<remote> [<refspec>…]]` | `veyra pull [-r \| --rebase \| --no-rebase] [--ff \| --no-ff \| --ff-only] [--autostash] [--prune]` | ✅ | Fetches, and then moves on to what is there, merges or rebases. If both sides have new commits, it needs to know which: from the options, `branch.<name>.rebase`, `pull.rebase` or `pull.ff`. Otherwise it stops after the fetch, as in Git. `--rebase=merges` and `--rebase=interactive`, also from the settings, are refused if there is something to rebase |
 | `git push [remote] [refspec…]` | `veyra push` | ✅ | Implemented on gix's transport (HTTPS, SSH, local). Supports `-u` (for every branch that is pushed), `--tags`, `--delete`, `+refspec`, `--force`, `--force-with-lease[=<ref>[:<commit>]]`, `--no-force-with-lease`, `--dry-run` / `-n` (sends nothing, sets no upstream, leaves no journal entry), `--no-verify`. Credential helpers are used. Changed blobs are sent as deltas against their previous version (a thin pack, like `git push --thin`). `[rejected]` means that Veyra didn't try, and `[remote rejected]` that the remote refused. Then `push` also shows what the remote wrote (`remote: …`). With `--json`, `result` and `reason` say the same for each ref, and `remote_says` has these lines. Without a refspec, `remote.<name>.push` says what is pushed (`*`, `:` and `^…` in it are refused), or else `push.default` says where the current branch goes, as in Git (`matching` is refused). By default (`simple`), that is the branch of the same name. If the upstream has another name, `push` refuses and names the commands to choose from. A branch without an upstream is pushed, too, while Git refuses. If one of the names is wrong, nothing is pushed at all, as in Git: a source or a name to delete that doesn't exist, the same destination twice, or an invalid refspec. A short name such as `x` stands for the branch or tag that the remote has under it, as in Git; if it has both, `push` refuses, and `refs/heads/x` or `refs/tags/x` says which one is meant. A tag that the remote has only moves with `--force`. `--force-with-lease` also protects a branch that is deleted, and still counts together with `--force` (in Git it doesn't). With `=<ref>` it is only for that branch or tag, and `=<ref>:<commit>` says what the remote must have there (`=<ref>:` that it must not be there yet). |
 | `git ls-remote [-b \| --branches \| --heads] [-t \| --tags] [remote\|url]` | `veyra remote refs` (alias `veyra ls-remote`) | ✅ | Same output as `git ls-remote`; `--json` |
-| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved (without what the upstream dropped, like `rebase`, unless `rebase.forkPoint` is `false`). Refuses with uncommitted changes. Pushes only with `--push`, to where `veyra push` does. If that refuses, `sync --push` refuses before it fetches. |
+| — | `veyra sync [--push]` | ✅ | Fetch, then fast-forward, or rebase onto the upstream if both sides moved (also if that is a branch here, and then nothing is fetched; without what the upstream dropped, like `rebase`, unless `rebase.forkPoint` is `false`). Refuses with uncommitted changes. Pushes only with `--push`, to where `veyra push` does. If that refuses, `sync --push` refuses before it fetches. |
 
 ## Tags and releases
 
@@ -359,9 +359,9 @@ git gc --prune=now
 | Command | Status | What it does |
 |---|---|---|
 | `veyra doctor [--full] [--json]` | ✅ | PASS/WARN/FAIL with evidence for identity, integrity, in-progress ops, storage, large files, secrets, branches, journal and compatibility. `--full` also rehashes and parses every object, verifies pack checksums and checks connectivity. Exits non-zero on FAIL. |
-| `veyra security scan [--staged \| --rev R] [--json]` | ✅ | Built-in and custom rules, redacted output, fingerprints. Exits non-zero on high-confidence findings. |
+| `veyra security scan [--staged \| --rev R] [--json]` | ✅ | Built-in and custom rules, redacted output, fingerprints. Exits non-zero on high-confidence findings. Reads UTF-8 and UTF-16. Text files over 1 MiB aren't scanned, and named on stderr. |
 | `veyra security allow <fingerprint>` | ✅ | Allowlists a reviewed false positive in `.veyra/secrets.toml` |
-| `veyra intent create --title … [--guard-path G --guard-contains T]` | ✅ | Writes `.veyra/intents/<id>.toml` |
+| `veyra intent create --title … [--guard-path G --guard-contains T]` | ✅ | Writes `.veyra/intents/<id>.toml`. `G` is a glob, or exactly the path of a file (`src/[id]/page.tsx`). Warns if it matches no file. |
 | `veyra intent list / show / verify [--staged\|--rev] / close / log` | ✅ | `verify` exits non-zero on violations |
 | `veyra explain <git command…>` | ✅ | What it does, risk, recovery, Veyra equivalent |
 | `git fsck [--full]` | `veyra doctor [--full]` | ✅ | `--full` reads back every object (blobs too), verifies packs and connectivity; objects a partial clone left on the remote and history cut off by a shallow clone are expected, not errors |
@@ -453,7 +453,8 @@ Committed, shared policy:
 | `.veyra/scopes.toml` | Named sets of directories for `clone --scope` and `sparse set --scope` |
 
 They are text in UTF-8 (UTF-16 with a byte order mark is read, too). One that can't be read, or has a mistake in it, stops the
-commands that need it, `veyra commit` among them: a check never passes because its rules couldn't be read.
+commands that need it, `veyra commit` among them: a check never passes because its rules couldn't be read. If one isn't checked
+out, because of a sparse checkout, what is staged counts.
 
 ## Environment
 
