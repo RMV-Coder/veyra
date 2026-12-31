@@ -255,3 +255,125 @@ fn a_sparse_index_is_an_index() {
     assert_eq!(env.read("docs/deep/c").as_deref(), Some("docs/deep/c\n"));
     env.assert_git_clean_and_valid();
 }
+
+/// Text as Windows programs save it: a name, and the bytes.
+fn utf16(text: &str) -> [(&'static str, Vec<u8>); 4] {
+    let little = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let big = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let marked = format!("\u{feff}{text}");
+    [
+        ("UTF-16", little(&marked)),
+        ("UTF-16BE", big(&marked)),
+        ("UTF-16 without a mark", little(text)),
+        ("UTF-16BE without a mark", big(text)),
+    ]
+}
+
+fn fake_token(last: &str) -> String {
+    format!("gh{}_{}{last}", "p", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R")
+}
+
+/// Windows PowerShell writes UTF-16 with `>`. For Git, that is a binary file.
+#[test]
+fn secrets_in_utf16_files_are_found() {
+    require_git!();
+    let start = Env::new();
+    start.commit_file("a", "a\n", "base");
+    let line = |token: &str| format!("first\r\nkey = '{token}'\r\nlast\r\n");
+    let new = line(&fake_token("9")).replace("first", "new first");
+    for ((case, first), (_, second)) in utf16(&line(&fake_token("8"))).into_iter().zip(utf16(&new)) {
+        let env = start.copy();
+        std::fs::write(env.repo.join("k.txt"), &first).unwrap();
+        env.refuses(&["security", "scan"], "", case);
+        env.git(&["add", "k.txt"]);
+        env.refuses(&["commit", "-m", "x"], "k.txt:2", case);
+        env.refuses(&["security", "scan", "--staged"], "", case);
+        let out = env.veyra(&["security", "scan", "--json"]).output().unwrap();
+        let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((&found[0]["line"], &found[0]["path"]), (&2.into(), &"k.txt".into()), "{case}");
+        env.git(&["commit", "-qm", "x"]);
+        env.refuses(&["security", "scan", "--rev", "HEAD"], "", case);
+
+        // Only the lines that are new count.
+        let more = utf16(&line(&fake_token("8")).replace("last", "changed")).into_iter().find(|(c, _)| *c == case);
+        std::fs::write(env.repo.join("k.txt"), more.unwrap().1).unwrap();
+        env.ok(&["commit", "-am", "another line"]);
+        std::fs::write(env.repo.join("k.txt"), &second).unwrap();
+        env.refuses(&["commit", "-am", "x"], "k.txt:2", case);
+        // For everything else it's as binary as for Git.
+        assert!(env.git(&["diff"]).contains("Binary files"), "{case}");
+        assert!(env.ok(&["diff"]).contains("Binary files"), "{case}");
+        env.ok(&["security", "allow", found[0]["fingerprint"].as_str().unwrap()]);
+        env.write("k.txt", "");
+        env.ok(&["security", "scan"]);
+    }
+}
+
+/// The other checks see the text, too.
+#[test]
+fn guards_and_rules_see_utf16_files() {
+    require_git!();
+    let start = Env::with_policies();
+    for (case, data) in utf16("keep_me() // ACME-123456\r\n") {
+        let env = start.copy();
+        std::fs::write(env.repo.join("src/a"), data).unwrap();
+        env.ok(&["intent", "verify"]);
+        assert!(env.ok(&["analyze"]).contains("own rule"), "{case}");
+    }
+}
+
+/// `ai resolve` sends whole files, whatever they are.
+#[test]
+fn secrets_in_utf16_files_are_not_sent() {
+    require_git!();
+    let env = Env::new();
+    let log = fake_ai(&env);
+    let write = |text: &str| std::fs::write(env.repo.join("a"), &utf16(text)[2].1).unwrap();
+    write("base\r\n");
+    env.git(&["add", "a"]);
+    env.git(&["commit", "-qm", "base"]);
+    env.git(&["switch", "-qc", "topic"]);
+    write(&format!("key = '{}'\r\n", fake_token("8")));
+    env.git(&["commit", "-qam", "topic"]);
+    env.git(&["switch", "-q", "main"]);
+    write("main\r\n");
+    env.git(&["commit", "-qam", "main"]);
+    env.veyra(&["merge", "topic"]).assert().failure();
+    env.refuses(&["ai", "resolve", "a"], "nothing was sent", "a conflict");
+    assert!(!log.exists());
+}
+
+/// A file that is too large isn't scanned, and that is said. For binary files there is nothing to say.
+#[test]
+fn files_that_are_not_scanned_are_named() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a", "a\n", "base");
+    let large = format!("key = '{}'\n{}", fake_token("8"), "some text\n".repeat(120_000));
+    env.write("large.sql", &large);
+    let mut picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    std::fs::write(env.repo.join("small.png"), &picture).unwrap();
+    picture.resize(1_200_000, 7);
+    std::fs::write(env.repo.join("large.png"), &picture).unwrap();
+    env.git(&["add", "."]);
+    for args in [
+        &["security", "scan", "--json"][..],
+        &["security", "scan", "--staged"],
+        &["commit", "-m", "x"],
+        &["security", "scan", "--rev", "HEAD"],
+    ] {
+        let out = env.veyra(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        let lines: Vec<&str> = err.lines().filter(|l| l.contains("not scanned")).collect();
+        assert!(matches!(lines[..], [line] if line.contains("large.sql") && !line.contains("png")), "{args:?}: {err}");
+        if args.contains(&"--json") {
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+        }
+    }
+    assert!(env.veyra(&["doctor"]).output().unwrap().stdout.windows(18).any(|w| w == b"1 file not scanned"));
+    env.git(&["rm", "-q", "large.sql"]);
+    env.git(&["commit", "-qm", "without"]);
+    let out = env.veyra(&["security", "scan"]).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+}

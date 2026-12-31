@@ -56,7 +56,8 @@ fn recent_subjects(repo: &Repo) -> Result<Vec<String>> {
 /// Refuse to send anything that looks like a high-confidence secret.
 fn guard_secrets(repo: &Repo, request: &Request) -> Result<()> {
     let scanner = veyra_security::Scanner::new(&super::tools::load_policy(repo)?)?;
-    let text = format!("{}\n{}", request.system, request.prompt);
+    // (UTF-16 that was taken for other text has a NUL after each character.)
+    let text = format!("{}\n{}", request.system, request.prompt).replace('\0', "");
     let findings: Vec<_> = scanner
         .scan("ai-request", &text, None)
         .into_iter()

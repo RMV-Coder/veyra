@@ -24,6 +24,7 @@ pub mod delta;
 pub mod diff;
 pub mod fetch;
 pub mod fetched;
+pub mod file_text;
 pub mod flat;
 pub mod forkpoint;
 pub mod fsck;

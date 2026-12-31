@@ -1,7 +1,7 @@
 //! Pre-commit checks, doctor, security, intent, config, and plumbing commands.
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,7 @@ use serde_json::json;
 use veyra_core::gix::bstr::ByteSlice;
 use veyra_core::gix::objs::tree::EntryKind;
 use veyra_core::worktree::settings_text;
-use veyra_core::{FlatTree, ObjectId, Repo, flat};
+use veyra_core::{FlatTree, ObjectId, Repo, file_text, flat};
 use veyra_intent::{FileSource, Intent};
 use veyra_security::{Confidence, Finding, Policy, Scanner};
 
@@ -18,6 +18,8 @@ use crate::cli::{ConfigArgs, IntentCommand, SecurityCommand};
 use crate::{Ctx, Reported, ui};
 
 const MAX_SCAN_BYTES: u64 = 1024 * 1024;
+/// Larger files aren't even read to see if they are binary.
+const MAX_LOOK_BYTES: u64 = 64 * 1024 * 1024;
 const SECRETS_FILE: &str = ".veyra/secrets.toml";
 
 // ------------------------------------------------------------------------------------------
@@ -47,7 +49,7 @@ impl Scannable for TreeSource<'_> {
     fn content(&self, path: &str) -> Result<Content> {
         match self.flat.get(path.as_bytes().as_bstr()) {
             Some(entry) => blob_content(self.repo, entry.id),
-            None => Ok(Content::NotHere),
+            None => Ok(Content::NoText),
         }
     }
 }
@@ -55,7 +57,9 @@ impl Scannable for TreeSource<'_> {
 /// What the secret scan gets of a file.
 enum Content {
     Text(String),
-    Binary,
+    /// It is binary, or not a file.
+    NoText,
+    /// Text that is too large to be scanned.
     TooLarge,
     /// A partial clone doesn't have it, and a scan isn't worth getting all of them.
     NotHere,
@@ -63,10 +67,13 @@ enum Content {
 
 impl Content {
     fn of(data: &[u8]) -> Content {
-        match !veyra_core::diff::is_binary(data) {
-            true => Content::Text(data.to_str_lossy().into_owned()),
-            false => Content::Binary,
-        }
+        file_text::for_checks(data).map_or(Content::NoText, |text| Content::Text(text.into_owned()))
+    }
+
+    /// For a file that is too large, with how it begins.
+    fn of_large(start: &[u8]) -> Content {
+        let start = &start[..start.len().min(file_text::SAMPLE_BYTES)];
+        file_text::for_checks(start).map_or(Content::NoText, |_| Content::TooLarge)
     }
 }
 
@@ -77,18 +84,23 @@ trait Scannable: FileSource {
 
 fn blob_content(repo: &Repo, id: ObjectId) -> Result<Content> {
     match repo.git().find_header(id) {
-        Ok(header) if header.size() > MAX_SCAN_BYTES => Ok(Content::TooLarge),
+        Ok(header) if header.size() > MAX_LOOK_BYTES => Ok(Content::TooLarge),
+        Ok(header) if header.size() > MAX_SCAN_BYTES => Ok(Content::of_large(&repo.read_blob(id)?)),
         Err(_) if repo.is_partial() => Ok(Content::NotHere),
         _ => Ok(Content::of(&repo.read_blob(id)?)),
     }
 }
 
-/// The text of a file in the object database, for one that matters: a partial clone gets it if it isn't there yet.
-fn read_blob_text(repo: &Repo, id: ObjectId) -> Result<Option<String>> {
+/// [`blob_content`] for a file that matters: a partial clone gets it if it isn't there yet.
+fn wanted_content(repo: &Repo, id: ObjectId) -> Result<Content> {
     if repo.is_partial() {
         repo.read_blob(id)?;
     }
-    match blob_content(repo, id)? {
+    blob_content(repo, id)
+}
+
+fn read_blob_text(repo: &Repo, id: ObjectId) -> Result<Option<String>> {
+    match wanted_content(repo, id)? {
         Content::Text(text) => Ok(Some(text)),
         _ => Ok(None),
     }
@@ -113,6 +125,14 @@ impl<'r> WorktreeSource<'r> {
         let paths = repo.worktree_files()?.iter().map(|p| p.to_string()).collect();
         Ok(WorktreeSource { repo, paths, left_out: repo.files_left_out()? })
     }
+
+    /// Only the files that are there.
+    fn checked_out(repo: &'r Repo) -> Result<Self> {
+        let mut source = WorktreeSource::new(repo)?;
+        let left_out = std::mem::take(&mut source.left_out);
+        source.paths.retain(|path| !left_out.contains_key(path.as_bytes().as_bstr()));
+        Ok(source)
+    }
 }
 
 impl FileSource for WorktreeSource<'_> {
@@ -132,9 +152,11 @@ impl FileSource for WorktreeSource<'_> {
 
 impl Scannable for WorktreeSource<'_> {
     fn content(&self, path: &str) -> Result<Content> {
-        let Some(full) = self.repo.regular_file(path.as_bytes().as_bstr())? else { return Ok(Content::NotHere) };
+        let Some(full) = self.repo.regular_file(path.as_bytes().as_bstr())? else { return Ok(Content::NoText) };
         if std::fs::metadata(&full)?.len() > MAX_SCAN_BYTES {
-            return Ok(Content::TooLarge);
+            let mut start = Vec::new();
+            std::fs::File::open(&full)?.take(file_text::SAMPLE_BYTES as u64).read_to_end(&mut start)?;
+            return Ok(Content::of_large(&start));
         }
         Ok(Content::of(&std::fs::read(full)?))
     }
@@ -174,14 +196,50 @@ pub(crate) fn save_intent(repo: &Repo, intent: &Intent) -> Result<std::path::Pat
     veyra_intent::save(root, intent)
 }
 
-fn scan_source(scanner: &Scanner, source: &dyn Scannable) -> Vec<Finding> {
-    let mut out = Vec::new();
+/// What a secret scan found, and the files that it couldn't look at.
+#[derive(Default)]
+struct Scan {
+    findings: Vec<Finding>,
+    too_large: Vec<String>,
+    not_here: Vec<String>,
+    unreadable: Vec<String>,
+}
+
+impl Scan {
+    /// How many files it didn't look at. (Binary files don't count.)
+    fn passed_over(&self) -> usize {
+        self.too_large.len() + self.not_here.len() + self.unreadable.len()
+    }
+
+    /// Say so on stderr, in a line for each reason.
+    fn warn_passed_over(&self) {
+        for (files, why) in [
+            (&self.too_large, "larger than 1 MiB"),
+            (&self.not_here, "not in this partial clone yet"),
+            (&self.unreadable, "could not be read"),
+        ] {
+            if files.is_empty() {
+                continue;
+            }
+            let more = if files.len() > 3 { ", …" } else { "" };
+            let names = files.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+            ui::warn(&format!("{} not scanned for secrets ({why}): {names}{more}", plural(files.len(), "file")));
+        }
+    }
+}
+
+fn scan_source(scanner: &Scanner, source: &dyn Scannable) -> Scan {
+    let mut out = Scan::default();
     for path in source.paths() {
         if scanner.is_excluded(&path) || path == SECRETS_FILE {
             continue;
         }
-        if let Ok(Content::Text(text)) = source.content(&path) {
-            out.extend(scanner.scan(&path, &text, None));
+        match source.content(&path) {
+            Ok(Content::Text(text)) => out.findings.extend(scanner.scan(&path, &text, None)),
+            Ok(Content::NoText) => {}
+            Ok(Content::TooLarge) => out.too_large.push(path),
+            Ok(Content::NotHere) => out.not_here.push(path),
+            Err(_) => out.unreadable.push(path),
         }
     }
     out
@@ -246,7 +304,7 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
 
     if on_secret != OnFinding::Ignore {
         let scanner = Scanner::new(&load_policy(repo)?)?;
-        let mut findings = Vec::new();
+        let mut scan = Scan::default();
         for change in flat::diff(&head, &index) {
             let Some(new) = change.new.filter(|e| matches!(e.kind, EntryKind::Blob | EntryKind::BlobExecutable)) else {
                 continue;
@@ -255,22 +313,22 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
             if scanner.is_excluded(&path) || path == SECRETS_FILE {
                 continue;
             }
-            if repo.git().find_header(new.id)?.size() > MAX_SCAN_BYTES {
-                continue;
-            }
-            let new_bytes = repo.read_blob(new.id)?;
-            if veyra_core::diff::is_binary(&new_bytes) {
-                continue;
-            }
-            let new_text = new_bytes.to_str_lossy();
+            let new_text = match wanted_content(repo, new.id).with_context(|| format!("could not read {path}"))? {
+                Content::Text(text) => text,
+                Content::TooLarge => {
+                    scan.too_large.push(path);
+                    continue;
+                }
+                Content::NoText | Content::NotHere => continue,
+            };
             let old_text = match change.old {
                 Some(old) if matches!(old.kind, EntryKind::Blob | EntryKind::BlobExecutable) => {
-                    repo.read_blob(old.id)?.to_str_lossy().into_owned()
+                    file_text::for_checks(&repo.read_blob(old.id)?).unwrap_or_default().into_owned()
                 }
                 _ => String::new(),
             };
             let mut added = BTreeSet::new();
-            let diff = similar::TextDiff::from_lines(old_text.as_str(), new_text.as_ref());
+            let diff = similar::TextDiff::from_lines(old_text.as_str(), new_text.as_str());
             for c in diff.iter_all_changes() {
                 if c.tag() == similar::ChangeTag::Insert
                     && let Some(i) = c.new_index()
@@ -278,8 +336,10 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
                     added.insert(i + 1);
                 }
             }
-            findings.extend(scanner.scan(&path, &new_text, Some(&added)));
+            scan.findings.extend(scanner.scan(&path, &new_text, Some(&added)));
         }
+        scan.warn_passed_over();
+        let findings = scan.findings;
         if !findings.is_empty() {
             let high = findings.iter().any(|f| f.confidence == Confidence::High);
             anstream::eprintln!(
@@ -345,7 +405,7 @@ pub fn security(ctx: &Ctx, command: SecurityCommand) -> Result<()> {
     match command {
         SecurityCommand::Scan { staged, rev } => {
             let scanner = Scanner::new(&load_policy(&repo)?)?;
-            let (label, findings) = if staged {
+            let (label, scan) = if staged {
                 ("index", scan_source(&scanner, &index_source(&repo)?))
             } else if let Some(rev) = &rev {
                 (
@@ -356,8 +416,10 @@ pub fn security(ctx: &Ctx, command: SecurityCommand) -> Result<()> {
                     ),
                 )
             } else {
-                ("working tree", scan_source(&scanner, &WorktreeSource::new(&repo)?))
+                ("working tree", scan_source(&scanner, &WorktreeSource::checked_out(&repo)?))
             };
+            scan.warn_passed_over();
+            let findings = scan.findings;
             if ctx.json {
                 ui::json(&json!(
                     findings
@@ -916,13 +978,18 @@ pub fn doctor(ctx: &Ctx, full: bool) -> Result<()> {
         });
 
         let scanner = Scanner::new(&load_policy(&repo)?)?;
-        let findings = scan_source(&scanner, &TreeSource { repo: &repo, flat });
+        let scan = scan_source(&scanner, &TreeSource { repo: &repo, flat });
+        let passed_over = match scan.passed_over() {
+            0 => String::new(),
+            n => format!(" ({} not scanned: `veyra security scan --rev HEAD`)", plural(n, "file")),
+        };
+        let findings = scan.findings;
         let high = findings.iter().filter(|f| f.confidence == Confidence::High).count();
         checks.push(match findings.len() {
             0 => Check {
                 name: "Secrets",
                 level: Level::Pass,
-                evidence: "no potential secrets in HEAD".into(),
+                evidence: format!("no potential secrets in HEAD{passed_over}"),
                 fix: None,
             },
             n => Check {

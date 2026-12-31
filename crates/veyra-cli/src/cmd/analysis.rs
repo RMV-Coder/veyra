@@ -174,7 +174,7 @@ pub fn analyze(ctx: &Ctx, args: AnalyzeArgs) -> Result<()> {
                 ) =>
             {
                 let data = repo.read_blob(e.id)?;
-                (!veyra_core::diff::is_binary(&data)).then(|| data.to_str_lossy().into_owned())
+                veyra_core::file_text::for_checks(&data).map(|text| text.into_owned())
             }
             _ => None,
         })
