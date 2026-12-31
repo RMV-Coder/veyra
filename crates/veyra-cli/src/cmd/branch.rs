@@ -158,6 +158,15 @@ fn delete(ctx: &Ctx, repo: &Repo, names: &[String], force: bool) -> Result<()> {
     })
 }
 
+/// Remove the settings of deleted branches. (Other refs have none.)
+fn forget_branches<'a>(repo: &Repo, deleted: impl Iterator<Item = &'a str>) {
+    for branch in deleted.filter_map(|full| full.strip_prefix("refs/heads/")) {
+        if let Err(err) = repo.forget_branch(branch) {
+            ui::warn(&format!("the settings of the deleted branch '{branch}' are still there: {err:#}"));
+        }
+    }
+}
+
 /// Delete the branches or tags that `check` finds. If it refuses some, they are named, the others are deleted, and it is a
 /// failure.
 fn delete_refs(
@@ -198,6 +207,7 @@ fn delete_refs(
                     format!("delete {} {}", if kind == "tag" { "tags" } else { "branches" }, names.join(", "))
                 }
             };
+            forget_branches(repo, found.iter().map(|(_, full, _)| full.as_str()));
             Ok(((), summary))
         })?;
     }
@@ -886,6 +896,7 @@ fn cleanup(ctx: &Ctx, repo: &Repo, dry_run: bool) -> Result<()> {
         merged.iter().map(|b| (b.full_name.clone(), None)).collect();
     journal(ctx, repo, "branch", false, || {
         repo.set_refs(&edits, &format!("branch cleanup: merged into {base_name}"))?;
+        forget_branches(repo, edits.iter().map(|(full, _)| full.as_str()));
         Ok(((), format!("cleanup: delete {} merged into {base_name}", plural(merged.len(), "branch"))))
     })?;
     for b in &merged {

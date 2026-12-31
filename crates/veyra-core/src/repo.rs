@@ -14,6 +14,8 @@ pub struct Repo {
     pub(crate) auto_resolutions: std::sync::Mutex<Vec<crate::semantic::AutoResolution>>,
     /// What became of changes that `--autostash` had put aside, since the last `take_autostashes` call.
     pub(crate) autostashes: std::sync::Mutex<Vec<crate::autostash::Autostash>>,
+    /// What the configuration said about branches that were deleted, since the last `take_branch_settings` call.
+    pub(crate) branch_settings: std::sync::Mutex<Vec<crate::refs::BranchSettings>>,
     /// While a command runs: the checkpoint before it, and the files that were saved since.
     pub(crate) saving: std::sync::Mutex<Option<crate::saving::Saving>>,
     /// Another file to use as the index, see [`Self::with_index_file`].
@@ -103,6 +105,7 @@ impl Repo {
             git,
             auto_resolutions: Default::default(),
             autostashes: Default::default(),
+            branch_settings: Default::default(),
             saving: Default::default(),
             index_file: None,
             short_ids: Default::default(),

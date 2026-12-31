@@ -302,6 +302,42 @@ impl Repo {
     }
 }
 
+/// What the configuration says about a branch, such as its upstream.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BranchSettings {
+    pub branch: String,
+    /// The sections, as they are written there.
+    pub text: String,
+}
+
+impl Repo {
+    /// Remove what the configuration says about `branch`, which is deleted, as Git does: a new branch of that name has
+    /// nothing to do with it. [`Self::take_branch_settings`] returns it.
+    pub fn forget_branch(&self, branch: &str) -> Result<()> {
+        let config = self.config_path(crate::config::Scope::Local)?;
+        if let Some(text) = crate::config::take_section_in_file(&config, "branch", Some(branch))? {
+            let settings = BranchSettings { branch: branch.to_owned(), text };
+            self.branch_settings.lock().unwrap_or_else(|e| e.into_inner()).push(settings);
+        }
+        Ok(())
+    }
+
+    /// What [`Self::forget_branch`] removed, on this handle since the last call.
+    pub fn take_branch_settings(&self) -> Vec<BranchSettings> {
+        std::mem::take(&mut *self.branch_settings.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Put back what was removed, unless there is something newer about the branch.
+    pub fn restore_branch_settings(&self, settings: &BranchSettings) -> Result<()> {
+        let config = self.config_path(crate::config::Scope::Local)?;
+        let prefix = format!("branch.{}.", settings.branch);
+        if crate::config::list_file(&config)?.iter().any(|(key, _)| key.starts_with(&prefix)) {
+            return Ok(());
+        }
+        crate::config::append_in_file(&config, &settings.text)
+    }
+}
+
 impl Repo {
     /// How many commits `a` has that `b` doesn't (ahead), and vice versa (behind).
     pub fn ahead_behind(&self, a: ObjectId, b: ObjectId) -> Result<(usize, usize)> {

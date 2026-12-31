@@ -756,3 +756,57 @@ fn moving_below_a_file_is_refused() {
     env.ok(&["mv", "src/f", "src/new/f"]);
     assert!(env.repo.join("src/new/f").is_file() && env.repo.join("src/new/g").is_file());
 }
+
+/// The settings of a branch go with it, and come back with it.
+#[test]
+fn a_deleted_branch_takes_its_settings_along() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a", "a\n", "base");
+    env.git(&["branch", "keep"]);
+    for branch in ["x", "y/z"] {
+        env.git(&["branch", "--track", branch, "keep"]);
+        env.git(&["config", &format!("branch.{branch}.description"), "two words # and more"]);
+    }
+    env.git(&["branch", "plain"]);
+    env.git(&["config", "branch.keep.rebase", "true"]);
+    let settings = |env: &Env| {
+        let mut all: Vec<String> = env
+            .git(&["config", "--list", "--local"])
+            .lines()
+            .map(str::to_owned)
+            .filter(|l| l.starts_with("branch."))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = settings(&env);
+    assert_eq!(before.len(), 7);
+    for names in [&["x"][..], &["x", "y/z"], &["plain"], &["plain", "y/z"]] {
+        for command in [&["branch", "-d"][..], &["branch", "-D"]] {
+            let args: Vec<&str> = command.iter().chain(names).copied().collect();
+            let [veyra, git] = [env.copy(), env.copy()];
+            veyra.ok(&args);
+            git.git(&args);
+            let after = settings(&git);
+            assert_eq!(settings(&veyra), after, "{args:?}");
+            veyra.ok(&["undo"]);
+            assert_eq!(settings(&veyra), before, "undo {args:?}");
+            veyra.ok(&["redo"]);
+            assert_eq!(settings(&veyra), after, "redo {args:?}");
+            veyra.ok(&["undo"]);
+            assert_eq!(settings(&veyra), before, "undo {args:?} again");
+            veyra.git(&["config", "--list"]);
+        }
+    }
+    let gone = env.copy();
+    gone.ok(&["branch", "cleanup", "--yes"]);
+    assert_eq!(settings(&gone), [""; 0]);
+    gone.ok(&["undo"]);
+    assert_eq!(settings(&gone), before);
+    // What is said about a branch of that name in the meantime counts.
+    env.ok(&["branch", "-d", "x"]);
+    env.git(&["config", "branch.x.description", "newer"]);
+    env.ok(&["undo"]);
+    assert_eq!(env.git(&["config", "--get-regexp", r"^branch\.x\."]), "branch.x.description newer\n");
+}

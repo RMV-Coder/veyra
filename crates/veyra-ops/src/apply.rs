@@ -705,9 +705,14 @@ impl OpLog<'_> {
         let adds_stash = matches!(target.kind.as_str(), "stash-drop" | "stash-pop");
         let how = How { force, dry_run, loss, is_undo: true, adds_stash, from_now: false, time: target.time, nearest };
         let linked = target.linked.iter().rev().map(|c| (c.after.as_ref(), c.before.as_ref()));
-        let report = self.apply(&target.after, &target.before, linked, &tx, how)?;
+        let mut report = self.apply(&target.after, &target.before, linked, &tx, how)?;
         if dry_run {
             return Ok((target, None, report));
+        }
+        for settings in &target.branch_settings {
+            if let Err(err) = self.repo.restore_branch_settings(settings) {
+                report.not_restored.push(format!("the settings of the branch '{}': {err:#}", settings.branch));
+            }
         }
         tx.set_target(&target.id);
         let op = tx.commit(&format!("undo {}: {}", target.short_id(), target.summary))?;
@@ -735,6 +740,10 @@ impl OpLog<'_> {
         };
         let linked = target.linked.iter().map(|c| (c.before.as_ref(), c.after.as_ref()));
         let report = self.apply(&target.before, &target.after, linked, &tx, how)?;
+        let config = self.repo.config_path(veyra_core::config::Scope::Local)?;
+        for settings in &target.branch_settings {
+            veyra_core::config::remove_section_in_file(&config, "branch", Some(&settings.branch))?;
+        }
         tx.set_target(&target.id);
         let op = tx.commit(&format!("redo {}: {}", target.short_id(), target.summary))?;
         Ok((target, op, report))

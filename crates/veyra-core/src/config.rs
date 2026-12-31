@@ -95,16 +95,36 @@ pub fn unset_in_file(path: &std::path::Path, key: &str) -> Result<bool> {
 
 /// Remove a whole section (e.g. `remote "origin"`), also if it is there several times. Returns whether it existed.
 pub fn remove_section_in_file(path: &std::path::Path, section: &str, subsection: Option<&str>) -> Result<bool> {
+    Ok(take_section_in_file(path, section, subsection)?.is_some())
+}
+
+/// [`remove_section_in_file`], which returns the text that was there.
+pub fn take_section_in_file(path: &std::path::Path, section: &str, subsection: Option<&str>) -> Result<Option<String>> {
     let mut file = load_file(path)?;
     let subsection = subsection.map(|s| s.as_bytes().as_bstr());
-    let mut removed = false;
-    while file.remove_section(section, subsection).is_some() {
-        removed = true;
+    let mut removed = Vec::new();
+    while let Some(section) = file.remove_section(section, subsection) {
+        removed.push(section.to_ref().to_bstring().to_str_lossy().into_owned()); // (The last one comes first.)
     }
-    if removed {
-        write_file(path, &file)?;
+    if removed.is_empty() {
+        return Ok(None);
     }
-    Ok(removed)
+    write_file(path, &file)?;
+    removed.reverse();
+    Ok(Some(removed.concat()))
+}
+
+/// Add the text of sections at the end of a file.
+pub fn append_in_file(path: &std::path::Path, sections: &str) -> Result<()> {
+    let mut text = load_file(path)?.to_bstring();
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    text.extend_from_slice(sections.as_bytes());
+    let meta = gix::config::file::Metadata::from(gix::config::Source::Local).at(path);
+    let file = gix::config::File::from_bytes_owned(&mut text.into(), meta, Default::default())
+        .with_context(|| format!("could not add to {}", path.display()))?;
+    write_file(path, &file)
 }
 
 /// Rename `[<section> "<old>"]` to `[<section> "<new>"]`, with everything in it. Returns whether it existed.
@@ -279,7 +299,11 @@ mod tests {
         assert!(!remove_section_in_file(&path, "branch", Some("nosuch")).unwrap());
         assert!(rename_subsection_in_file(&path, "branch", "old", "new").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old.replace("\"old\"", "\"new\""));
-        assert!(remove_section_in_file(&path, "branch", Some("new")).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[branch \"other\"]\n\tremote = fork\n");
+        let taken = take_section_in_file(&path, "branch", Some("new")).unwrap().unwrap();
+        let rest = "[branch \"other\"]\n\tremote = fork\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), rest);
+        append_in_file(&path, &taken).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{rest}{taken}"));
+        assert_eq!(taken.len() + rest.len(), old.len());
     }
 }

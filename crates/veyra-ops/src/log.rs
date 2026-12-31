@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use veyra_core::gix;
 use veyra_core::gix::objs::tree::EntryKind;
+use veyra_core::refs::BranchSettings;
 use veyra_core::stash::STASH_REF;
 use veyra_core::worktree::SnapshotOptions;
 use veyra_core::{ObjectId, Repo};
@@ -42,6 +43,9 @@ pub struct Operation {
     /// What it did to linked worktrees. Absent from records made before Veyra 1.3.37.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<LinkedChange>,
+    /// What the configuration said about the branches it deleted. Absent from records made before Veyra 1.5.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_settings: Vec<BranchSettings>,
 }
 
 /// Parse the journal's JSON-lines text. A torn final line (a crash mid-append) is ignored rather
@@ -249,6 +253,7 @@ impl<'r> OpLog<'r> {
             target: None,
             worktree_changes: 0,
             linked: Vec::new(),
+            branch_settings: Vec::new(),
         };
         self.append(&op)
     }
@@ -647,6 +652,7 @@ impl Transaction<'_, '_> {
             target: self.target.clone(),
             worktree_changes: self.before.worktree_changes,
             linked: self.linked.clone(),
+            branch_settings: self.log.repo.take_branch_settings(),
         };
         self.log
             .append(&op)
