@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Result, bail};
 use gix::ObjectId;
-use gix::bstr::BString;
+use gix::bstr::{BString, ByteSlice};
 use gix::fs::Capabilities;
 use gix::index::entry::Stat;
 use gix::objs::tree::EntryKind;
@@ -139,8 +139,10 @@ impl Repo {
 
     /// The submodule `entry` at `path` with the commit that is checked out there. It stays as it is if there is none.
     fn submodule_as_found(&self, path: &BString, entry: FlatEntry) -> Result<FlatEntry> {
-        let dir = self.workdir()?.join(crate::repo::fs_path(path.as_ref())?);
-        Ok(crate::submodules::submodule_head(&dir).map_or(entry, |id| FlatEntry { id, ..entry }))
+        // (What is behind a link is something else.)
+        let place = self.submodule_place(&path.to_str_lossy()).ok();
+        let head = place.and_then(|place| crate::submodules::submodule_head(&place));
+        Ok(head.map_or(entry, |id| FlatEntry { id, ..entry }))
     }
 }
 

@@ -6,7 +6,7 @@
 //! produces for users.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
@@ -46,16 +46,33 @@ impl Repo {
     pub fn submodule_list(&self) -> Result<Vec<SubmoduleInfo>> {
         let Some(modules) = self.git.submodules()? else { return Ok(Vec::new()) };
         let index = self.flat_index()?;
-        let workdir = self.workdir()?.to_owned();
         let mut out = Vec::new();
         for sm in modules {
             let path = sm.path()?.to_str_lossy().into_owned();
             let url = sm.url().map(|u| u.to_bstring().to_string()).unwrap_or_default();
             let recorded = index.get(path.as_bytes().as_bstr()).filter(|e| e.kind == EntryKind::Commit).map(|e| e.id);
-            let checked_out = submodule_head(&workdir.join(&path));
+            let checked_out = self.submodule_place(&path).ok().and_then(|place| submodule_head(&place));
             out.push(SubmoduleInfo { name: sm.name().to_str_lossy().into_owned(), path, url, recorded, checked_out });
         }
         Ok(out)
+    }
+
+    /// Where the submodule at `path` is in the working tree. If there is a link on the way, or in its place, that is
+    /// another place, maybe outside the repository or in `.git`, so nothing may be written or run there. As in Git, that is
+    /// an error.
+    pub(crate) fn submodule_place(&self, path: &str) -> Result<PathBuf> {
+        let path: BString = path.into();
+        crate::worktree::validate_worktree_path(path.as_ref())?;
+        let workdir = self.workdir()?;
+        for part in std::iter::once(path.clone()).chain(crate::flat::ancestors(&path)) {
+            if workdir.join(crate::repo::fs_path(part.as_ref())?).is_symlink() {
+                bail!(
+                    "the submodule path '{path}' leads somewhere else, because '{part}' is a link, so nothing was done\n  \
+                     hint: remove the link, or put a directory in its place"
+                );
+            }
+        }
+        Ok(workdir.join(crate::repo::fs_path(path.as_ref())?))
     }
 
     /// Resolve a submodule URL: `./x` and `../x` are relative to the superproject's `origin`
@@ -121,19 +138,23 @@ impl Repo {
     /// Clone missing submodules and check out the recorded commits (`git submodule update --init`).
     /// Returns `(path, commit)` for every submodule that changed.
     pub fn submodule_update(&self, init: bool, recursive: bool, only: &Pathspec) -> Result<Vec<(String, ObjectId)>> {
+        let has_url = |sm: &SubmoduleInfo| self.config_get(&format!("submodule.{}.url", sm.name)).is_some();
+        for sm in self.submodules_in(only)?.iter().filter(|sm| sm.recorded.is_some() && (init || has_url(sm))) {
+            self.submodule_place(&sm.path)?;
+        }
         if init && !self.submodule_init(only)?.is_empty() {
             // `init` wrote URLs to .git/config; re-open so the configuration snapshot sees them.
             return Repo::open(self.workdir()?)?.submodule_update(false, recursive, only);
         }
-        let workdir = self.workdir()?.to_owned();
         let mut changed = Vec::new();
         for sm in self.submodules_in(only)? {
             let Some(target) = sm.recorded else { continue };
             let Some(url) = self.config_get(&format!("submodule.{}.url", sm.name)) else {
                 continue; // not initialized
             };
-            let dest = workdir.join(&sm.path);
-            let sub = if submodule_head(&dest).is_none() {
+            let dest = self.submodule_place(&sm.path)?;
+            let is_new = submodule_head(&dest).is_none();
+            let sub = if is_new {
                 if dest.exists() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
                     bail!("submodule path '{}' is not empty", sm.path);
                 }
@@ -143,7 +164,8 @@ impl Repo {
             } else {
                 Repo::open(&dest)?
             };
-            if sub.head_commit_id()? == Some(target) {
+            // (A new one is on a branch, which may be at that commit already.)
+            if !is_new && sub.head_commit_id()? == Some(target) {
                 continue;
             }
             if !sub.git.has_object(target) {
@@ -166,8 +188,7 @@ impl Repo {
     /// Add a submodule: clone `url` into `path`, record it in `.gitmodules`, and stage both.
     pub fn submodule_add(&self, url: &str, path: &str) -> Result<ObjectId> {
         let workdir = self.workdir()?.to_owned();
-        crate::worktree::validate_worktree_path(path.as_bytes().as_bstr())?;
-        let dest = workdir.join(path);
+        let dest = self.submodule_place(path)?;
         if dest.exists() && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(false) {
             bail!("'{path}' already exists and is not empty");
         }
@@ -204,8 +225,15 @@ impl Repo {
     /// Run `command` in every checked-out submodule (`git submodule foreach`).
     pub fn submodule_foreach(&self, command: &str) -> Result<()> {
         let workdir = self.workdir()?.to_owned();
+        let mut places = Vec::new();
         for sm in self.submodule_list()? {
-            let dir = workdir.join(&sm.path);
+            let place = self.submodule_place(&sm.path);
+            if place.is_err() && !workdir.join(&sm.path).join(".git").exists() {
+                continue; // It isn't checked out, there or here.
+            }
+            places.push((place?, sm));
+        }
+        for (dir, sm) in places {
             if submodule_head(&dir).is_none() {
                 continue;
             }

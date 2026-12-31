@@ -558,3 +558,116 @@ fn submodule_commands_name_what_is_not_there() {
         assert!(found.iter().all(|found| *found == expected), "{arg}: {found:?}");
     }
 }
+
+/// A folder on the way to a submodule can be a link to somewhere else. What is there is none of our business.
+#[test]
+fn submodules_are_not_looked_for_behind_a_link() {
+    require_git!();
+    let start = Env::new();
+    if symlink("nowhere", &start.home.join("probe")).is_err() {
+        eprintln!("skipping: symbolic links are not permitted here");
+        return;
+    }
+    let other = start.copy();
+    other.commit_file("x", "one\n", "one");
+    let url = other.repo.to_string_lossy().replace('\\', "/");
+    start.commit_file("f", "f\n", "base");
+    start.git(&["config", "protocol.file.allow", "always"]);
+    for path in ["a", "d/x"] {
+        start.git(&["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &url, path]);
+    }
+    start.git(&["commit", "-qm", "submodules"]);
+    other.commit_file("x", "two\n", "two");
+
+    // (where the link is, where it leads, is there a repository with other content)
+    for (link, target, is_there) in [
+        ("d", "../home/victim", false),
+        ("d", "../home/victim", true),
+        ("d", ".git", false),
+        ("d", "inside", true),
+        ("d/x", "../../home/victim/x", true),
+        ("d/x", "../inside/x", false),
+    ] {
+        let case = format!("{link} -> {target}, {is_there}");
+        let env = start.copy();
+        let _ = std::fs::remove_dir_all(env.repo.join("a"));
+        std::fs::remove_dir_all(env.repo.join("d")).unwrap();
+        for section in ["submodule.a", "submodule.d/x"] {
+            env.git(&["config", "--remove-section", section]);
+        }
+        for dir in ["a", "inside/x", "../home/victim/x"] {
+            std::fs::create_dir_all(env.repo.join(dir)).unwrap();
+        }
+        if link == "d/x" {
+            std::fs::create_dir(env.repo.join("d")).unwrap();
+        }
+        let place = env.repo.join(link).parent().unwrap().join(target);
+        symlink(target, &env.repo.join(link)).unwrap();
+        let there = if link == "d" { place.join("x") } else { place };
+        if is_there {
+            env.git(&["clone", "-q", &url, &there.to_string_lossy()]);
+        }
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&there)
+                .map(|dir| dir.map(|entry| entry.unwrap().file_name()).collect())
+                .unwrap_or_default();
+            names.sort();
+            let head = is_there.then(|| env.git(&["-C", &there.to_string_lossy(), "rev-parse", "HEAD"]));
+            (names, head, env.git(&["config", "--list", "--local"]), env.repo.join("a/.git").exists())
+        };
+        let before = listing();
+        for args in [
+            &["submodule", "update", "--init"][..],
+            &["submodule", "update", "--init", "--recursive"],
+            &["submodule", "update", "--init", "d/x"],
+            &["submodule", "add", &url, "d/x"],
+        ] {
+            env.refuses(args, "d/x", &case);
+            assert_eq!(listing(), before, "{case}: {args:?}");
+        }
+        // Reading is no harm, but what is there isn't the submodule.
+        let status = env.ok(&["submodule", "status"]);
+        assert!(status.lines().any(|line| line.starts_with('-') && line.ends_with(" d/x")), "{case}: {status}");
+        if is_there {
+            env.refuses(&["submodule", "foreach", "echo ran > ran"], "d/x", &case);
+        } else {
+            env.ok(&["submodule", "foreach", "echo ran > ran"]);
+        }
+        assert_eq!(listing(), before, "{case}");
+        // The other one isn't affected.
+        assert!(env.ok(&["submodule", "update", "--init", "a"]).contains("'a': checked out"), "{case}");
+        env.git(&["config", "submodule.d/x.url", &url]);
+        let before = listing();
+        env.refuses(&["submodule", "update"], "d/x", &case);
+        assert_eq!(listing(), before, "{case}");
+    }
+}
+
+/// A submodule that was just cloned is news, also if its branch is where it should be. As in Git, it's detached.
+#[test]
+fn a_cloned_submodule_is_reported() {
+    require_git!();
+    let start = Env::new();
+    let other = start.copy();
+    other.commit_file("x", "x\n", "x");
+    let url = other.repo.to_string_lossy().replace('\\', "/");
+    start.git(&["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &url, "lib"]);
+    start.git(&["commit", "-qm", "submodule"]);
+    let found = [true, false].map(|is_veyra| {
+        let env = start.copy();
+        std::fs::remove_dir_all(env.repo.join("lib")).unwrap();
+        let _ = std::fs::remove_dir_all(env.repo.join(".git/modules"));
+        env.git(&["config", "protocol.file.allow", "always"]);
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            let mut command = tool(&env, is_veyra, &["submodule", "update", "--init"]);
+            let out = command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "protocol.file.allow");
+            let out = out.env("GIT_CONFIG_VALUE_0", "always").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            said.push(String::from_utf8_lossy(&out.stdout).contains("'lib': checked out"));
+        }
+        (said, env.git(&["-C", "lib", "rev-parse", "--abbrev-ref", "HEAD"]))
+    });
+    assert_eq!(found[0], found[1]);
+    assert_eq!(found[0], (vec![true, false], "HEAD\n".to_owned()));
+}
