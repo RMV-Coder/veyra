@@ -37,14 +37,60 @@ impl FileSource for TreeSource<'_> {
             .map(|(p, _)| p.to_string())
             .collect()
     }
-    fn read(&self, path: &str) -> Option<String> {
-        let entry = self.flat.get(path.as_bytes().as_bstr())?;
-        let header = self.repo.git().find_header(entry.id).ok()?;
-        if header.size() > MAX_SCAN_BYTES {
-            return None;
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        let Some(entry) = self.flat.get(path.as_bytes().as_bstr()) else { return Ok(None) };
+        read_blob_text(self.repo, entry.id).with_context(|| format!("could not read {path}"))
+    }
+}
+
+impl Scannable for TreeSource<'_> {
+    fn content(&self, path: &str) -> Result<Content> {
+        match self.flat.get(path.as_bytes().as_bstr()) {
+            Some(entry) => blob_content(self.repo, entry.id),
+            None => Ok(Content::NotHere),
         }
-        let data = self.repo.read_blob(entry.id).ok()?;
-        (!veyra_core::diff::is_binary(&data)).then(|| data.to_str_lossy().into_owned())
+    }
+}
+
+/// What the secret scan gets of a file.
+enum Content {
+    Text(String),
+    Binary,
+    TooLarge,
+    /// A partial clone doesn't have it, and a scan isn't worth getting all of them.
+    NotHere,
+}
+
+impl Content {
+    fn of(data: &[u8]) -> Content {
+        match !veyra_core::diff::is_binary(data) {
+            true => Content::Text(data.to_str_lossy().into_owned()),
+            false => Content::Binary,
+        }
+    }
+}
+
+/// Files that can be scanned as they are here.
+trait Scannable: FileSource {
+    fn content(&self, path: &str) -> Result<Content>;
+}
+
+fn blob_content(repo: &Repo, id: ObjectId) -> Result<Content> {
+    match repo.git().find_header(id) {
+        Ok(header) if header.size() > MAX_SCAN_BYTES => Ok(Content::TooLarge),
+        Err(_) if repo.is_partial() => Ok(Content::NotHere),
+        _ => Ok(Content::of(&repo.read_blob(id)?)),
+    }
+}
+
+/// The text of a file in the object database, for one that matters: a partial clone gets it if it isn't there yet.
+fn read_blob_text(repo: &Repo, id: ObjectId) -> Result<Option<String>> {
+    if repo.is_partial() {
+        repo.read_blob(id)?;
+    }
+    match blob_content(repo, id)? {
+        Content::Text(text) => Ok(Some(text)),
+        _ => Ok(None),
     }
 }
 
@@ -54,15 +100,18 @@ fn index_source(repo: &Repo) -> Result<TreeSource<'_>> {
 }
 
 /// Files in the working tree: tracked (minus deleted) plus untracked, non-ignored. Like in a
-/// [`TreeSource`], links are not files, and what they lead to is not in the repository.
+/// [`TreeSource`], links are not files, and what they lead to is not in the repository. Files that aren't
+/// checked out because they have the skip-worktree mark are as they are staged.
 pub(crate) struct WorktreeSource<'r> {
     repo: &'r Repo,
     paths: Vec<String>,
+    left_out: FlatTree,
 }
 
 impl<'r> WorktreeSource<'r> {
     pub(crate) fn new(repo: &'r Repo) -> Result<Self> {
-        Ok(WorktreeSource { repo, paths: repo.worktree_files()?.iter().map(|p| p.to_string()).collect() })
+        let paths = repo.worktree_files()?.iter().map(|p| p.to_string()).collect();
+        Ok(WorktreeSource { repo, paths, left_out: repo.files_left_out()? })
     }
 }
 
@@ -70,13 +119,24 @@ impl FileSource for WorktreeSource<'_> {
     fn paths(&self) -> Vec<String> {
         self.paths.clone()
     }
-    fn read(&self, path: &str) -> Option<String> {
-        let full = self.repo.regular_file(path.as_bytes().as_bstr()).ok()??;
-        if std::fs::metadata(&full).ok()?.len() > MAX_SCAN_BYTES {
-            return None;
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        if let Some(entry) = self.left_out.get(path.as_bytes().as_bstr()) {
+            return read_blob_text(self.repo, entry.id).with_context(|| format!("could not read {path}"));
         }
-        let data = std::fs::read(full).ok()?;
-        (!veyra_core::diff::is_binary(&data)).then(|| data.to_str_lossy().into_owned())
+        match self.content(path).with_context(|| format!("could not read {path}"))? {
+            Content::Text(text) => Ok(Some(text)),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl Scannable for WorktreeSource<'_> {
+    fn content(&self, path: &str) -> Result<Content> {
+        let Some(full) = self.repo.regular_file(path.as_bytes().as_bstr())? else { return Ok(Content::NotHere) };
+        if std::fs::metadata(&full)?.len() > MAX_SCAN_BYTES {
+            return Ok(Content::TooLarge);
+        }
+        Ok(Content::of(&std::fs::read(full)?))
     }
 }
 
@@ -87,14 +147,24 @@ pub(crate) fn load_policy(repo: &Repo) -> Result<Policy> {
     }
 }
 
-/// The intents in the working tree.
+/// The intents in the working tree, and those that aren't there because the sparse checkout leaves them out.
 pub(crate) fn load_intents(repo: &Repo) -> Result<Vec<(std::path::PathBuf, Intent)>> {
     let root = repo.workdir()?;
     repo.refuse_outside(&root.join(veyra_intent::INTENTS_DIR))?;
     for file in veyra_intent::files(root)? {
         repo.refuse_outside(&file)?;
     }
-    veyra_intent::load_all(root, settings_text)
+    let mut intents = veyra_intent::load_all(root, settings_text)?;
+    let is_directly_there =
+        |name: &str| name.strip_prefix(veyra_intent::INTENTS_DIR).is_some_and(|rest| rest.rfind('/') == Some(0));
+    for (name, text) in repo.settings_left_out(veyra_intent::INTENTS_DIR)? {
+        if is_directly_there(&name) {
+            let intent = Intent::from_toml(&text).with_context(|| format!("invalid intent file {name}"))?;
+            intents.push((root.join(name), intent));
+        }
+    }
+    veyra_intent::sort(&mut intents);
+    Ok(intents)
 }
 
 /// Write `intent` to its file in the working tree.
@@ -104,13 +174,13 @@ pub(crate) fn save_intent(repo: &Repo, intent: &Intent) -> Result<std::path::Pat
     veyra_intent::save(root, intent)
 }
 
-fn scan_source(scanner: &Scanner, source: &dyn FileSource) -> Vec<Finding> {
+fn scan_source(scanner: &Scanner, source: &dyn Scannable) -> Vec<Finding> {
     let mut out = Vec::new();
     for path in source.paths() {
         if scanner.is_excluded(&path) || path == SECRETS_FILE {
             continue;
         }
-        if let Some(text) = source.read(&path) {
+        if let Ok(Content::Text(text)) = source.content(&path) {
             out.extend(scanner.scan(&path, &text, None));
         }
     }
@@ -137,7 +207,8 @@ fn intents_in(source: &TreeSource<'_>) -> Result<Vec<Intent>> {
         if path.starts_with(veyra_intent::INTENTS_DIR) && path.ends_with(".toml") {
             // (As for any other file, `read` would leave out what isn't text.)
             let entry = source.flat.get(path.as_bytes().as_bstr()).context("the path comes from there")?;
-            let text = settings_text(&source.repo.read_blob(entry.id)?, &path)?;
+            let data = source.repo.read_blob(entry.id).with_context(|| format!("could not read {path}"))?;
+            let text = settings_text(&data, &path)?;
             files.push((path, text));
         }
     }
@@ -330,6 +401,7 @@ pub fn security(ctx: &Ctx, command: SecurityCommand) -> Result<()> {
                 anstream::println!("{fingerprint} is already allowlisted.");
                 return Ok(());
             }
+            repo.refuse_left_out(SECRETS_FILE)?;
             list.push(toml::Value::String(fingerprint.clone()));
             std::fs::create_dir_all(path.parent().expect("has parent"))?;
             let mut text = String::from(
@@ -499,7 +571,8 @@ pub fn intent(ctx: &Ctx, command: IntentCommand) -> Result<()> {
         }
         IntentCommand::Close { id, superseded_by } => {
             let all = load_intents(&repo)?;
-            let (_, found) = veyra_intent::find(&all, &id)?;
+            let (path, found) = veyra_intent::find(&all, &id)?;
+            repo.refuse_left_out(&path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/"))?;
             let mut intent = found.clone();
             intent.status =
                 if superseded_by.is_some() { veyra_intent::Status::Superseded } else { veyra_intent::Status::Closed };

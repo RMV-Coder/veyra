@@ -106,8 +106,8 @@ pub struct Violation {
 pub trait FileSource {
     /// All file paths, slash-separated, relative to the repository root.
     fn paths(&self) -> Vec<String>;
-    /// File content as text, or `None` if missing or binary.
-    fn read(&self, path: &str) -> Option<String>;
+    /// File content as text, or `None` if missing or binary. An error if it should be there, but can't be read.
+    fn read(&self, path: &str) -> Result<Option<String>>;
 }
 
 /// An in-memory [`FileSource`], handy for tests and for callers that already have contents.
@@ -118,8 +118,8 @@ impl FileSource for MemorySource {
     fn paths(&self) -> Vec<String> {
         self.0.keys().cloned().collect()
     }
-    fn read(&self, path: &str) -> Option<String> {
-        self.0.get(path).cloned()
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(self.0.get(path).cloned())
     }
 }
 
@@ -203,27 +203,39 @@ impl Intent {
                 detail,
             };
             let patterns = guard.paths.join(", ");
+            let is_in = |path: &str, test: &dyn Fn(&str) -> bool| -> Result<bool> {
+                Ok(files.read(path)?.is_some_and(|text| test(&text)))
+            };
+            let is_somewhere = |test: &dyn Fn(&str) -> bool| -> Result<bool> {
+                for path in &selected {
+                    if is_in(path, test)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             if selected.is_empty() {
                 out.push(violation(format!("no files match {patterns} — were they moved or deleted?")));
                 continue;
             }
             if let Some(needle) = &guard.must_contain
-                && !selected.iter().any(|p| files.read(p).is_some_and(|t| t.contains(needle.as_str())))
+                && !is_somewhere(&|text| text.contains(needle.as_str()))?
             {
                 out.push(violation(format!("no file in {patterns} contains `{needle}` any more")));
             }
             if let Some(re) = &guard.must_match {
                 let re = regex::Regex::new(re)?;
-                if !selected.iter().any(|p| files.read(p).is_some_and(|t| re.is_match(&t))) {
+                if !is_somewhere(&|text| re.is_match(text))? {
                     out.push(violation(format!("no file in {patterns} matches /{re}/ any more")));
                 }
             }
             if let Some(needle) = &guard.must_not_contain {
-                let offenders: Vec<&str> = selected
-                    .iter()
-                    .filter(|p| files.read(p).is_some_and(|t| t.contains(needle.as_str())))
-                    .map(|p| p.as_str())
-                    .collect();
+                let mut offenders: Vec<&str> = Vec::new();
+                for path in &selected {
+                    if is_in(path, &|text| text.contains(needle.as_str()))? {
+                        offenders.push(path);
+                    }
+                }
                 if !offenders.is_empty() {
                     out.push(violation(format!("`{needle}` appears in {}", offenders.join(", "))));
                 }
@@ -285,8 +297,13 @@ pub fn load_all(root: &Path, decode: impl Fn(&[u8], &str) -> Result<String>) -> 
         let intent = Intent::from_toml(&text).with_context(|| format!("invalid intent file {}", path.display()))?;
         out.push((path, intent));
     }
-    out.sort_by(|a, b| (&a.1.created, &a.1.id).cmp(&(&b.1.created, &b.1.id)));
+    sort(&mut out);
     Ok(out)
+}
+
+/// By creation date, then id.
+pub fn sort(intents: &mut [(PathBuf, Intent)]) {
+    intents.sort_by(|a, b| (&a.1.created, &a.1.id).cmp(&(&b.1.created, &b.1.id)));
 }
 
 /// Load intents from in-memory `(path, text)` pairs (e.g. read from the index or a commit).

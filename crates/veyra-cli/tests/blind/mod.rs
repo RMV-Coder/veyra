@@ -2,6 +2,192 @@
 
 use super::*;
 
+const SECRETS: &str = ".veyra/secrets.toml";
+const INTENT: &str = ".veyra/intents/int-keep.toml";
+
+/// The ways to have `.veyra/` and `docs/` in the index, but not in the working tree. (Each is a list of Git commands.)
+const LEFT_OUT: [&[&str]; 4] = [
+    &["sparse-checkout set --cone --no-sparse-index src"],
+    &["sparse-checkout set --cone --sparse-index src"],
+    &["sparse-checkout set --no-cone src/"],
+    &[
+        "update-index --skip-worktree .veyra/secrets.toml .veyra/analyzers.toml .veyra/scopes.toml .veyra/intents/int-keep.toml docs/keep",
+    ],
+];
+
+impl Env {
+    /// A project with its own rules in `.veyra/`, committed, and all files there.
+    fn with_policies() -> Env {
+        let env = Env::new();
+        let rule = |more: &str| format!("[[rule]]\nid = \"own\"\npattern = \"ACME-[0-9]{{6}}\"\n{more}\n");
+        env.write(SECRETS, &rule("description = \"ACME key\"\nconfidence = \"high\""));
+        env.write(".veyra/analyzers.toml", &rule("message = \"own rule\"\npaths = [\"src/**\"]\nseverity = \"high\""));
+        env.write(".veyra/scopes.toml", "[scope.docs]\npaths = [\"docs\"]\n");
+        env.write(
+            INTENT,
+            "id = \"int-keep\"\ntitle = \"Keep it\"\ncreated = \"2026-01-01\"\n\n\
+             [[guard]]\npaths = [\"docs/keep\"]\nmust_contain = \"kept\"\n\n\
+             [[guard]]\npaths = [\"src/a\"]\nmust_contain = \"keep_me\"\n",
+        );
+        env.write("docs/keep", "kept\n");
+        env.write("src/a", "keep_me()\n");
+        env.git(&["add", "."]);
+        env.git(&["commit", "-qm", "base"]);
+        env.git(&["config", "veyra.intentPolicy", "block"]);
+        env
+    }
+
+    /// Run the Git commands in one of [`LEFT_OUT`].
+    fn leave_out(&self, how: &[&str]) {
+        for command in how {
+            self.git(&command.split(' ').collect::<Vec<_>>());
+        }
+        let _ = std::fs::remove_dir_all(self.repo.join(".veyra"));
+        let _ = std::fs::remove_dir_all(self.repo.join("docs"));
+        assert_eq!(self.git(&["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn rules_that_are_not_checked_out_count() {
+    require_git!();
+    let start = Env::with_policies();
+    let log = fake_ai(&start);
+    for how in LEFT_OUT {
+        let env = start.copy();
+        env.leave_out(how);
+        let case = how.join(", ");
+        let head = env.git(&["rev-parse", "HEAD"]);
+
+        assert!(env.ok(&["intent", "list"]).contains("int-keep"), "{case}");
+        assert!(env.ok(&["intent", "show", "int-keep"]).contains("Keep it"), "{case}");
+        // (The file of the other guard isn't there either.)
+        assert!(env.ok(&["intent", "verify"]).contains("1 intent"), "{case}");
+        assert!(env.ok(&["intent", "verify", "--staged"]).contains("1 intent"), "{case}");
+
+        env.write("src/leak", "key = ACME-123456\n");
+        env.refuses(&["security", "scan"], "", &case);
+        assert!(env.ok(&["analyze"]).contains("own rule"), "{case}");
+        env.git(&["add", "src/leak"]);
+        env.refuses(&["security", "scan", "--staged"], "", &case);
+        env.refuses(&["commit", "-m", "x"], "commit blocked", &case);
+        env.refuses(&["commit", "-m", "x", "src/leak"], "commit blocked", &case);
+        env.refuses(&["ai", "explain", "--staged"], "nothing was sent", &case);
+        assert!(!log.exists(), "{case}");
+        env.git(&["rm", "-qf", "src/leak"]);
+
+        env.write("src/a", "gone\n");
+        env.refuses(&["intent", "verify"], "", &case);
+        env.git(&["add", "src/a"]);
+        env.refuses(&["commit", "-m", "x"], "intentPolicy", &case);
+        assert_eq!(env.git(&["rev-parse", "HEAD"]), head, "{case}");
+        env.ok(&["commit", "--no-verify", "--intent", "int-keep", "-m", "x"]);
+        assert!(env.git(&["log", "-1", "--format=%B"]).contains("Intent: int-keep"), "{case}");
+        assert_eq!(env.git(&["diff", "--name-only", "HEAD~1", "HEAD"]), "src/a\n", "{case}");
+        env.git(&["fsck", "--strict", "--no-dangling"]);
+
+        env.ok(&["sparse", "set", "--scope", "docs"]);
+        assert!(env.read("docs/keep").is_some() && env.read("src/a").is_none(), "{case}");
+    }
+}
+
+/// What the user deleted stays deleted. Only what isn't checked out counts as it is staged.
+#[test]
+fn rules_that_were_deleted_do_not_count() {
+    require_git!();
+    let env = Env::with_policies();
+    std::fs::remove_dir_all(env.repo.join(".veyra")).unwrap();
+    assert!(!env.ok(&["intent", "list"]).contains("int-keep"));
+    env.write("src/leak", "key = ACME-123456\n");
+    env.ok(&["security", "scan"]);
+    assert!(!env.ok(&["analyze"]).contains("own rule"));
+    env.ok(&["security", "allow", "0123456789abcdef"]);
+}
+
+/// To change a file, it has to be there. Otherwise the new one would lack what the staged one has.
+#[test]
+fn rules_that_are_not_checked_out_are_not_replaced() {
+    require_git!();
+    let start = Env::with_policies();
+    for (i, how) in LEFT_OUT.into_iter().enumerate() {
+        let env = start.copy();
+        env.leave_out(how);
+        let case = how.join(", ");
+        let hint = if i < 3 { "veyra sparse add .veyra" } else { "--no-skip-worktree" };
+        env.refuses(&["security", "allow", "0123456789abcdef"], hint, &case);
+        env.refuses(&["intent", "close", "int-keep"], hint, &case);
+        assert!(!env.repo.join(".veyra").exists(), "{case}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "{case}");
+        if i < 3 {
+            env.ok(&["sparse", "add", ".veyra"]);
+            assert!(env.read("docs/keep").is_none(), "{case}");
+        } else {
+            env.git(&["update-index", "--no-skip-worktree", SECRETS, INTENT]);
+            env.ok(&["restore", SECRETS, INTENT]);
+        }
+        env.ok(&["security", "allow", "0123456789abcdef"]);
+        env.ok(&["intent", "close", "int-keep"]);
+        let text = env.read(SECRETS).unwrap();
+        assert!(text.contains("ACME") && text.contains("0123456789abcdef"), "{case}: {text}");
+        assert!(env.read(INTENT).unwrap().contains("closed"), "{case}");
+        assert!(env.git(&["status", "--porcelain"]).starts_with(" M .veyra/"), "{case}");
+    }
+}
+
+#[test]
+fn rules_that_cannot_be_read_stop_the_command() {
+    require_git!();
+    let start = Env::with_policies();
+    start.write("src/new", "new\n");
+    start.git(&["add", "src/new"]);
+
+    // In conflict, and not there.
+    for file in [SECRETS, INTENT, ".veyra/analyzers.toml"] {
+        let env = start.copy();
+        let ids = [":", "HEAD:"].map(|at| env.git(&["rev-parse", &format!("{at}{file}")]));
+        let entries = format!(
+            "0 {}\t{file}\n100644 {} 1\t{file}\n100644 {} 2\t{file}\n",
+            "0".repeat(40),
+            ids[0].trim(),
+            ids[1].trim()
+        );
+        std::fs::write(env.home.join("entries"), entries).unwrap();
+        let input = std::fs::File::open(env.home.join("entries")).unwrap();
+        assert!(git_cmd(&env, &["update-index", "--index-info"]).stdin(input).status().unwrap().success());
+        std::fs::remove_file(env.repo.join(file)).unwrap();
+        let command: &[&str] = match file {
+            SECRETS => &["security", "scan"],
+            INTENT => &["intent", "verify"],
+            _ => &["analyze"],
+        };
+        env.refuses(command, file, "in conflict");
+    }
+
+    // In a partial clone, they are fetched when they are needed. If that isn't possible, it's an error.
+    start.git(&["reset", "-q", "--hard"]);
+    start.git(&["config", "uploadpack.allowFilter", "true"]);
+    start.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let url = format!("file://{}", start.repo.to_string_lossy().replace('\\', "/"));
+    for is_there in [true, false] {
+        let repo = start.home.join(format!("clone-{is_there}"));
+        start.ok(&["clone", "--filter=blob:none", "--sparse", "src", &url, repo.to_str().unwrap()]);
+        let env = Env { _tmp: tempfile::tempdir().unwrap(), home: start.home.clone(), repo };
+        assert!(!has_object_locally(&env, &env.repo, &format!("HEAD:{SECRETS}")));
+        let origin = start.home.join("moved");
+        if !is_there {
+            std::fs::rename(&start.repo, &origin).unwrap();
+        }
+        env.write("src/leak", "key = ACME-123456\n");
+        env.git(&["add", "src/leak"]);
+        env.refuses(&["commit", "-m", "x"], if is_there { "commit blocked" } else { SECRETS }, "a partial clone");
+        env.refuses(&["security", "scan"], if is_there { "" } else { SECRETS }, "a partial clone");
+        match is_there {
+            true => assert!(env.ok(&["intent", "verify"]).contains("1 intent")),
+            false => env.refuses(&["intent", "verify"], INTENT, "a partial clone"),
+        }
+    }
+}
+
 /// Git's sparse index has one entry for a folder that isn't checked out. Everything goes on as with a full one.
 #[test]
 fn a_sparse_index_is_an_index() {

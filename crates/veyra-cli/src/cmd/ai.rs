@@ -634,7 +634,7 @@ pub(crate) fn intent_suggest(ctx: &Ctx, paths: &[String], dry_run: bool) -> Resu
     }
     let mut files = String::new();
     for p in &selected {
-        if let Some(text) = source.read(p) {
+        if let Some(text) = source.read(p)? {
             files.push_str(&format!("=== {p} ===\n{text}\n"));
         }
         if files.len() > MAX_SUGGEST_BYTES {

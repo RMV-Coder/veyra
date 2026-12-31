@@ -1373,18 +1373,99 @@ impl Repo {
     }
 
     /// The text of the settings file `path` in the working tree (`.veyra/…`), if there is one. See
-    /// [`Self::refuse_outside`].
+    /// [`Self::refuse_outside`]. If the sparse checkout leaves it out, what is staged counts, see [`Self::settings_left_out`].
     pub fn read_settings(&self, path: &str) -> Result<Option<String>> {
         let file = self.workdir()?.join(path);
         self.refuse_outside(&file)?;
         match std::fs::read(&file) {
             Ok(data) => settings_text(&data, path).map(Some),
-            // (On Windows, a file in the place of the folder is "not found", too.)
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+            Err(err) if is_missing(&err) => Ok(self.settings_left_out(path)?.pop().map(|(_, text)| text)),
             Err(err) => Err(err).with_context(|| {
                 format!("could not read {path}, so nothing was done\n  hint: it has to be a file that you may read")
             }),
         }
+    }
+
+    /// The settings files (`.toml`) at or below `path` (`.veyra/…`) that are not in the working tree because they have the
+    /// skip-worktree mark, as outside the sparse checkout: their names, and the text that is staged. The user didn't delete
+    /// them, so they count. It is an error if one of them can't be read, or is in conflict and not there.
+    pub fn settings_left_out(&self, path: &str) -> Result<Vec<(String, String)>> {
+        use gix::index::entry::{Flags, Mode};
+        let workdir = self.workdir()?;
+        let index = self.load_index()?;
+        let mut out = Vec::new();
+        for entry in index.entries() {
+            let name = entry.path(&index);
+            let is_link = entry.mode == Mode::SYMLINK && flat::path_is_within(path.into(), name);
+            let is_wanted = is_link || (flat::path_is_within(name, path.into()) && name.ends_with(b".toml"));
+            let in_conflict = entry.stage_raw() != 0;
+            if !is_wanted || !(in_conflict || entry.flags.contains(Flags::SKIP_WORKTREE)) {
+                continue;
+            }
+            match workdir.join(crate::repo::fs_path(name)?).symlink_metadata() {
+                Err(err) if is_missing(&err) => {}
+                there => {
+                    there.with_context(|| format!("could not read {name}, so nothing was done"))?;
+                    continue;
+                }
+            }
+            if in_conflict {
+                bail!(
+                    "{name} is in conflict, and it isn't in the working tree, so nothing was done\n  \
+                     hint: write the file as it is to be and `veyra add {name}`, or `veyra rm {name}`"
+                );
+            }
+            if entry.mode == Mode::SYMLINK {
+                bail!(
+                    "{name} is a link that isn't checked out, so {path} can't be read, and nothing was done\n  hint: {}",
+                    self.how_to_check_out(name)?
+                );
+            }
+            let text = self
+                .read_blob(entry.id)
+                .with_context(|| format!("could not read {name}, which isn't checked out, so nothing was done"))
+                .and_then(|data| settings_text(&data, &name.to_string()))?;
+            out.push((name.to_string(), text));
+        }
+        Ok(out)
+    }
+
+    /// The files that aren't in the working tree because they have the skip-worktree mark, as outside the sparse checkout.
+    pub fn files_left_out(&self) -> Result<FlatTree> {
+        use gix::index::entry::{Flags, Mode};
+        let workdir = self.workdir()?;
+        let index = self.load_index()?;
+        let mut out = FlatTree::new();
+        for entry in index.entries().iter().filter(|e| e.stage_raw() == 0 && e.flags.contains(Flags::SKIP_WORKTREE)) {
+            let path = entry.path(&index);
+            let kind = match entry.mode {
+                Mode::FILE => EntryKind::Blob,
+                Mode::FILE_EXECUTABLE => EntryKind::BlobExecutable,
+                _ => continue,
+            };
+            if workdir.join(crate::repo::fs_path(path)?).symlink_metadata().is_err_and(|err| is_missing(&err)) {
+                out.insert(path.to_owned(), FlatEntry { kind, id: entry.id });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Before the settings file `path` (`.veyra/…`) is changed: fail if it is only in the index, see
+    /// [`Self::settings_left_out`]. A file written there would be outside the sparse checkout.
+    pub fn refuse_left_out(&self, path: &str) -> Result<()> {
+        if self.settings_left_out(path)?.is_empty() {
+            return Ok(());
+        }
+        bail!("{path} isn't checked out, so nothing was changed\n  hint: {}", self.how_to_check_out(path.into())?)
+    }
+
+    fn how_to_check_out(&self, path: &BStr) -> Result<String> {
+        Ok(match self.sparse()? {
+            Some(sparse) if !sparse.includes(path) => "`veyra sparse add .veyra` checks it out".to_owned(),
+            _ => format!(
+                "it has the skip-worktree mark: `git update-index --no-skip-worktree {path}`, then `veyra restore {path}`"
+            ),
+        })
     }
 
     /// Fail if `file`, in the working tree, is a link out of the repository (or to nowhere), or is
@@ -1912,6 +1993,11 @@ fn retry_while_files_change<T>(attempts: usize, mut scan: impl FnMut() -> Result
         "status failed: files in the working tree kept changing while Veyra read them ({last})\n  \
          hint: another program is writing to the working tree; run the command again"
     )
+}
+
+/// Is there nothing? (On Windows, a file in the place of the folder is "not found", too.)
+fn is_missing(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// The text of a settings file (`.veyra/…`), called `name`. It is UTF-8, with or without a byte order mark, or UTF-16 with
