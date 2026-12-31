@@ -252,6 +252,23 @@ fn what_to_push(repo: &Repo, branch: Option<&str>, args: &PushArgs) -> Result<(S
         );
     }
     let remote = args.remote.clone().unwrap_or_else(default_remote);
+    if remote == "." {
+        let what = match (args.remote.is_some(), branch.and_then(|branch| repo.upstream_of(branch).ok()?)) {
+            (false, Some(upstream)) => {
+                let upstream = veyra_core::refs::shorten(&upstream);
+                format!("the upstream is '{upstream}', a branch in this repository, so there is no remote to push to")
+            }
+            _ => "'.' is this repository, and Veyra only pushes to a remote".into(),
+        };
+        let hint = match (&remotes[..], branch) {
+            ([], _) => "`veyra remote add origin <url>` adds a remote to push to".into(),
+            ([first, ..], Some(branch)) => {
+                format!("`veyra push {} {}` pushes the branch to a remote", quoted(&first.name), quoted(branch))
+            }
+            ([first, ..], None) => format!("`veyra push {} <branch>` pushes to a remote", quoted(&first.name)),
+        };
+        bail!("{what}\n  hint: {hint}\n  hint: to update a branch here, switch to it and use `veyra merge`");
+    }
     if !is_remote(&remote) {
         bail!("no such remote '{remote}'\n  hint: veyra remote add {remote} <url>");
     }
@@ -473,20 +490,27 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
     }
     let merge = repo.config_get(&format!("branch.{branch}.merge")).unwrap_or_else(|| format!("refs/heads/{branch}"));
     let upstream_branch = merge.trim_start_matches("refs/heads/").to_owned();
-    let tracking = format!("refs/remotes/{remote}/{upstream_branch}");
+    // The upstream can be a branch of this repository. Then there is nothing to fetch.
+    let is_here = remote == ".";
+    let (tracking, label) = match is_here {
+        true => (merge.clone(), upstream_branch.clone()),
+        false => (format!("refs/remotes/{remote}/{upstream_branch}"), format!("{remote}/{upstream_branch}")),
+    };
     let ours = repo.head_commit_id()?.context("the branch has no commits")?;
     // (The fetch may be what makes the upstream drop commits.)
     let fork_point = match repo.config_bool("rebase.forkPoint") {
         Some(false) => None,
         _ => repo.fork_point(&tracking, ours)?,
     };
-    fetch(ctx, FetchArgs { remote: Some(remote.clone()), ..Default::default() })?;
+    if !is_here {
+        fetch(ctx, FetchArgs { remote: Some(remote.clone()), ..Default::default() })?;
+    }
     match repo.ref_target(&tracking)? {
-        None => anstream::println!("{remote}/{upstream_branch} doesn't exist yet."),
+        None => anstream::println!("{label} doesn't exist yet."),
         Some(theirs) => {
             let (ahead, behind) = repo.ahead_behind(ours, theirs)?;
             if behind == 0 {
-                anstream::println!("{branch} is up to date with {remote}/{upstream_branch} ({ahead} ahead).");
+                anstream::println!("{branch} is up to date with {label} ({ahead} ahead).");
             } else {
                 let changes = repo.worktree_changes()?;
                 if !changes.is_clean() || repo.flat_index()? != repo.flat_head()? {
@@ -494,7 +518,6 @@ pub fn sync(ctx: &Ctx, push_after: bool) -> Result<()> {
                         "{branch} is {behind} behind, but you have uncommitted changes\n  hint: commit or `veyra stash` them, then `veyra sync` again"
                     );
                 }
-                let label = format!("{remote}/{upstream_branch}");
                 if ahead == 0 {
                     journal(ctx, &repo, "sync", true, || {
                         repo.merge(theirs, &label, FastForward::Only)?;

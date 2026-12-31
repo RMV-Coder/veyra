@@ -810,3 +810,46 @@ fn a_deleted_branch_takes_its_settings_along() {
     env.ok(&["undo"]);
     assert_eq!(env.git(&["config", "--get-regexp", r"^branch\.x\."]), "branch.x.description newer\n");
 }
+
+/// The upstream of a branch can be a branch here: `git switch -c local --track main`.
+#[test]
+fn an_upstream_in_this_repository_is_no_remote() {
+    require_git!();
+    let env = Env::new();
+    env.commit_file("a", "a\n", "base");
+    env.git(&["switch", "-q", "-c", "local", "--track", "main"]);
+    let head = |env: &Env| env.git(&["rev-parse", "local", "main"]);
+    let before = head(&env);
+    for args in [&["push"][..], &["push", "-n"], &["sync", "--push"]] {
+        env.refuses(args, "'main', a branch in this repository", "");
+        env.refuses(args, "`veyra remote add origin <url>`", "");
+        assert!(
+            !String::from_utf8_lossy(&env.veyra(args).output().unwrap().stderr).contains("remote add ."),
+            "{args:?}"
+        );
+        assert!(!tool(&env, false, &["push"]).output().unwrap().status.success());
+    }
+    env.refuses(&["push", ".", "HEAD:main"], "'.' is this repository", "");
+    assert_eq!(head(&env), before);
+
+    // Everything else works without a remote.
+    assert!(env.ok(&["sync"]).contains("local is up to date with main"));
+    env.git(&["switch", "-q", "main"]);
+    env.commit_file("b", "b\n", "on main");
+    env.git(&["switch", "-q", "local"]);
+    let diverged = env.copy();
+    env.ok(&["sync"]);
+    assert_eq!(env.git(&["rev-parse", "local"]), env.git(&["rev-parse", "main"]));
+    env.ok(&["undo"]);
+    assert_eq!(env.git(&["rev-parse", "local"]), env.git(&["rev-parse", "main~1"]));
+    diverged.commit_file("c", "c\n", "on local");
+    diverged.ok(&["sync"]);
+    assert_eq!(diverged.git(&["log", "--format=%s"]), "on local\non main\nbase\n");
+
+    // With a remote, the hint names it, and that works.
+    let origin = env.home.join("there.git").to_string_lossy().replace('\\', "/");
+    env.git(&["init", "-q", "--bare", &origin]);
+    env.git(&["remote", "add", "there", &origin]);
+    env.refuses(&["push"], "`veyra push there local`", "");
+    env.ok(&["push", "there", "local"]);
+}
