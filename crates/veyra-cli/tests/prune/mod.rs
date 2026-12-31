@@ -358,6 +358,8 @@ fn prune_reads_reflogs_with_any_bytes() {
 }
 
 /// If something is damaged, what is behind it can't be known. Then nothing is deleted, wherever Git stops, too.
+/// The exception is a damaged object that is old and that nothing needs: newer versions of Git (2.56, but not 2.52)
+/// stop there, although nothing in use can be behind it.
 #[test]
 fn prune_stops_if_it_cannot_know_what_is_needed() {
     require_git!();
@@ -391,6 +393,8 @@ fn prune_stops_if_it_cannot_know_what_is_needed() {
         ("linked: nonsense in the index", true, true),
         ("linked: nonsense in HEAD", true, false),
     ];
+    // All differences from what is expected of Git are shown together, because its versions differ.
+    let mut git_differs = Vec::new();
     for (case, stops, git_stops) in cases {
         let env = Env::with_commit();
         env.linked("there");
@@ -440,7 +444,9 @@ fn prune_stops_if_it_cannot_know_what_is_needed() {
         }
         let before = env.loose_objects();
         let git = git_cmd(&env, &["prune", "--expire=now", "--dry-run"]).output().unwrap();
-        assert_eq!(!git.status.success(), *git_stops, "git, {case}: {}", String::from_utf8_lossy(&git.stderr));
+        if !git.status.success() != *git_stops && *case != "old garbage is damaged" {
+            git_differs.push(format!("{case}: {:?}, {}", git.status.code(), String::from_utf8_lossy(&git.stderr)));
+        }
         // (Where a file that Veyra needs is nonsense, it can't even open the repository.)
         let out = env.veyra(&["maintenance", "prune", "--expire", "0s"]).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
@@ -459,6 +465,7 @@ fn prune_stops_if_it_cannot_know_what_is_needed() {
             }
         }
     }
+    assert!(git_differs.is_empty(), "git: {git_differs:#?}");
 }
 
 /// As in Git, the grace period of an object is also one for what it needs.

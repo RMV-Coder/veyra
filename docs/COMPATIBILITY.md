@@ -209,7 +209,8 @@ and what is not supported yet.
   deletes with what `git prune` would: Veyra may keep more, never less. It damages a repository in many ways, and checks that
   Veyra stops wherever Git does. Deliberate differences: Veyra also keeps what notes such as `ORIG_HEAD`, `MERGE_HEAD`, the
   list of a rebase and Veyra's journal name, and the parents of the last commits of a shallow clone, if they are there; and
-  it also stops if the `HEAD` of a linked worktree is damaged.
+  it also stops if the `HEAD` of a linked worktree is damaged. It doesn't stop for a damaged object that is old enough to
+  delete and that nothing needs, but deletes it, like Git 2.52; Git 2.56 stops there.
 * **Symbolic links.** The suite gives Git and Veyra links to a file, to a directory, to nothing, and
   to a file and a directory outside the repository, by relative and absolute paths and from another
   directory, for `add`, `restore`, `checkout --`, `rm`, `reset`, `diff`, `mv` and `clean`, and
