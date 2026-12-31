@@ -33,6 +33,9 @@ see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
   intents (`.veyra/intents/`), whose guards then "held". Now such a file stops the command, and the message says which file it is
   and what to do. Only a file that isn't there means that there are no rules. UTF-8 with a byte order mark and UTF-16 with one
   are read now.
+- **Fixed: a typing mistake in `veyra.secretsPolicy` or `veyra.intentPolicy` weakened the check.** Every value that isn't known, such
+  as `blok`, or `Block` with a capital letter, counted as `warn`, so a commit with a secret in it passed. Now capital letters don't
+  matter, and with an unknown value `veyra commit` stops and names the setting.
 - **Fixed: `checkpoint restore` during a merge didn't say that the merge goes on.** It restores files and nothing else, so the
   next commit concludes the merge, with the files of the checkpoint, as if they were its result. Now it says so if a merge,
   cherry-pick, revert, rebase or `am` is in progress, with the commands that end it. With `--json`, which is new here, it is the

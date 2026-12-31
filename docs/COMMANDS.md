@@ -406,8 +406,8 @@ automated tests, supports it.
 | `veyra.autoCheckpoint` | `false` | Also checkpoint on read-only commands (`status`, `diff`, `log`) |
 | `veyra.checkpointMaxFileSize` | `20m` | Larger files are skipped by snapshots (and reported), and saved only when a command is about to overwrite or delete them |
 | `veyra.checkpointExclude` | — | Multi-valued globs never snapshotted (beyond `.gitignore`), nor saved in any other way. `undo` can't restore what is in such files |
-| `veyra.secretsPolicy` | `block` | `block` · `warn` · `off` for high-confidence findings on commit |
-| `veyra.intentPolicy` | `warn` | `warn` · `block` · `off` for guard violations on commit |
+| `veyra.secretsPolicy` | `block` | `block` · `warn` · `off` for high-confidence findings on commit. Anything else stops the commit |
+| `veyra.intentPolicy` | `warn` | `warn` · `block` · `off` for guard violations on commit. Anything else stops the commit |
 | `veyra.ai.provider` | `off` | `anthropic` · `command` · `off` |
 | `veyra.ai.model` | `claude-opus-5-5` | Claude API model |
 | `veyra.ai.effort` | `medium` | `low` · `medium` · `high` · `xhigh` · `max` |

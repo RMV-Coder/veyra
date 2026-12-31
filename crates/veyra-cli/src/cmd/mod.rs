@@ -457,11 +457,25 @@ pub(crate) fn report_auto_resolutions(repo: &Repo) {
 }
 
 pub(crate) fn plural(n: usize, word: &str) -> String {
-    if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") }
+    let ending = match n {
+        1 => "",
+        _ if word.ends_with("ch") => "es",
+        _ => "s",
+    };
+    format!("{n} {word}{ending}")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plurals() {
+        for (n, word, text) in
+            [(1, "branch", "1 branch"), (2, "branch", "2 branches"), (0, "file", "0 files"), (1, "file", "1 file")]
+        {
+            assert_eq!(super::plural(n, word), text);
+        }
+    }
+
     #[test]
     fn paths_as_written_in_a_directory() {
         for (dir, path, written) in [

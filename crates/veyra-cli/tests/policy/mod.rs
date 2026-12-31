@@ -77,6 +77,34 @@ fn the_rules_for_secrets_count_or_nothing_is_committed() {
     assert!(text.contains("0123456789abcdef") && text.contains("acme"), "{text}");
 }
 
+/// A typing mistake in a setting doesn't weaken the check that it is for.
+#[test]
+fn a_policy_that_means_nothing_stops_the_commit() {
+    require_git!();
+    let start = Env::new();
+    start.commit_file("src/a", "keep_me()\n", "base");
+    start.write(".veyra/secrets.toml", RULE);
+    start.write("leak", "key = ACME-123456\n");
+    start.git(&["add", "."]);
+    for (value, is_committed) in [("block", false), (" Block", false), ("warn", true), ("OFF", true)] {
+        let env = start.copy();
+        env.git(&["config", "veyra.secretsPolicy", value]);
+        match is_committed {
+            true => drop(env.ok(&["commit", "-m", "x"])),
+            false => env.refuses(&["commit", "-m", "x"], "commit blocked", value),
+        }
+    }
+    for key in ["veyra.secretsPolicy", "veyra.intentPolicy"] {
+        for value in ["blok", "", "true"] {
+            let env = start.copy();
+            let head = env.git(&["rev-parse", "HEAD"]);
+            env.git(&["config", key, value]);
+            env.refuses(&["commit", "--allow-secrets", "-m", "x"], &format!("{key} is '{value}'"), value);
+            assert_eq!(env.git(&["rev-parse", "HEAD"]), head);
+        }
+    }
+}
+
 #[test]
 fn intents_count_or_the_command_stops() {
     require_git!();

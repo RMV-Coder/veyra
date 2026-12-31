@@ -144,13 +144,36 @@ fn intents_in(source: &TreeSource<'_>) -> Result<Vec<Intent>> {
     veyra_intent::load_from_texts(&files)
 }
 
+/// What to do if a check finds something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnFinding {
+    Block,
+    Warn,
+    Ignore,
+}
+
+/// The setting `key`. What isn't known is an error, because a typing mistake would weaken the check otherwise.
+fn on_finding(repo: &Repo, key: &str, default: OnFinding) -> Result<OnFinding> {
+    let Some(value) = repo.config_get(key) else { return Ok(default) };
+    Ok(match value.trim().to_ascii_lowercase().as_str() {
+        "block" => OnFinding::Block,
+        "warn" => OnFinding::Warn,
+        "off" => OnFinding::Ignore,
+        _ => bail!(
+            "{key} is '{value}', which means nothing, so nothing was committed\n  \
+             hint: it can be block, warn or off, for example `veyra config {key} block`"
+        ),
+    })
+}
+
 /// Secret scan of added lines + intent verification, run by `veyra commit`.
 pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
-    let policy_mode = repo.config_get("veyra.secretsPolicy").unwrap_or_else(|| "block".into());
+    let on_secret = on_finding(repo, "veyra.secretsPolicy", OnFinding::Block)?;
+    let on_violation = on_finding(repo, "veyra.intentPolicy", OnFinding::Warn)?;
     let head = repo.flat_head()?;
     let index = repo.flat_index()?;
 
-    if policy_mode != "off" {
+    if on_secret != OnFinding::Ignore {
         let scanner = Scanner::new(&load_policy(repo)?)?;
         let mut findings = Vec::new();
         for change in flat::diff(&head, &index) {
@@ -202,7 +225,7 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
                     ui::dim(&format!("{}  fingerprint {}", f.redacted, f.fingerprint))
                 );
             }
-            if high && policy_mode == "block" && !allow_secrets {
+            if high && on_secret == OnFinding::Block && !allow_secrets {
                 bail!(
                     "commit blocked: high-confidence secrets are staged\n  \
                      options:\n    • remove the credential (and rotate it if it was ever shared)\n    \
@@ -214,8 +237,7 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
         }
     }
 
-    let intent_mode = repo.config_get("veyra.intentPolicy").unwrap_or_else(|| "warn".into());
-    if intent_mode != "off" {
+    if on_violation != OnFinding::Ignore {
         let source = TreeSource { repo, flat: index };
         let mut violations = Vec::new();
         for intent in intents_in(&source)? {
@@ -232,7 +254,7 @@ pub fn pre_commit_checks(repo: &Repo, allow_secrets: bool) -> Result<()> {
                     ui::dim(&v.detail)
                 );
             }
-            if intent_mode == "block" {
+            if on_violation == OnFinding::Block {
                 bail!(
                     "commit blocked by veyra.intentPolicy=block\n  hint: review the intent (`veyra intent show <id>`), update or close it, or commit with --no-verify"
                 );
