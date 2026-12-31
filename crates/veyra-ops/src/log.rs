@@ -43,7 +43,7 @@ pub struct Operation {
     /// What it did to linked worktrees. Absent from records made before Veyra 1.3.37.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<LinkedChange>,
-    /// What the configuration said about the branches it deleted. Absent from records made before Veyra 1.5.
+    /// What the configuration said about the branches it deleted. Absent from records made before Veyra 1.5.1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branch_settings: Vec<BranchSettings>,
 }

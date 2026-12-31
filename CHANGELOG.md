@@ -3,14 +3,17 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
-## Next
+## 1.5.1
+
+Checks that passed because they had not looked, and submodules behind links.
 
 - **Fixed: a sparse checkout switched the project's safety rules off.** If `.veyra/` isn't checked out, because it is outside the
   sparse checkout or marked skip-worktree, Veyra found no rules there: a secret that `.veyra/secrets.toml` describes got into a
   commit, `intent list` was empty and no guard was checked, and `analyze`, `sparse set --scope`, `serve` and the `ai` commands
   left out the project's settings, too. Now what is staged counts for such a file. Files that you deleted still count as deleted.
   If the staged version can't be read, because it is in conflict or missing from a partial clone, the command stops and names the
-  file. `security allow` and `intent close` refuse to write a file that isn't checked out, and say how to get it.
+  file. `security allow` and `intent close` refuse to write a file that isn't checked out, and say how to get it. A name that
+  Windows can't have, such as `a|b`, is no error there: such a file counts as one that isn't checked out.
 - **Fixed: the `submodule` commands followed links out of the repository.** If a directory on the way to a submodule, or the
   submodule's own directory, was replaced by a symbolic link, `submodule update` cloned to where the link leads, or switched the
   repository there to another commit, `foreach` ran its command there, and `submodule add` wrote there, too. As in Git, they refuse
