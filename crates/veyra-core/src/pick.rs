@@ -578,7 +578,12 @@ impl Repo {
     /// already prepared by `commit`; without one, `MERGE_MSG` is cleaned of comments (lines
     /// starting with the configured comment string, as Git's `cherry-pick --continue` does). A revert that changes nothing
     /// is only committed with `allow_empty`.
-    pub fn continue_pick(&self, message_override: Option<String>, allow_empty: bool) -> Result<ObjectId> {
+    pub fn continue_pick(
+        &self,
+        message_override: Option<String>,
+        allow_empty: bool,
+        sign: crate::sign::SignMode,
+    ) -> Result<ObjectId> {
         let (kind, commit) = self.pick_in_progress()?.context("no cherry-pick or revert in progress")?;
         let index = self.load_index()?;
         if index.entries().iter().any(|e| e.stage_raw() != 0) {
@@ -603,7 +608,7 @@ impl Repo {
                  hint: `veyra revert --skip` leaves it out, and `veyra commit --allow-empty` commits it all the same"
             );
         }
-        let id = self.commit(&CommitRequest { message, author, allow_empty, ..Default::default() })?;
+        let id = self.commit(&CommitRequest { message, author, allow_empty, sign, ..Default::default() })?;
         self.rerere_record()?;
         self.clear_pick_state()?;
         Ok(id)

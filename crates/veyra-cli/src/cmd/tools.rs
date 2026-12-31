@@ -567,8 +567,8 @@ pub fn config(ctx: &Ctx, args: ConfigArgs) -> Result<()> {
         }
         None => {
             let value = match &repo {
-                Some(r) => r.config_get(&key),
-                None => cfg::list_file(&cfg::global_config_path()?)?
+                Some(r) if !args.global => r.config_get(&key),
+                _ => cfg::list_file(&cfg::global_config_path()?)?
                     .into_iter()
                     .rev()
                     .find(|(k, _)| k.eq_ignore_ascii_case(&key))

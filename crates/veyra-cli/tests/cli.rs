@@ -13758,5 +13758,6 @@ fn autostashes_come_back_in_a_linked_worktree() {
     assert_eq!((read().as_str(), list()), ("edited\n", entry));
 }
 
+mod dropped;
 mod options;
 mod prune;

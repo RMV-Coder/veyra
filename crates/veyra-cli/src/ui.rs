@@ -59,8 +59,15 @@ pub fn raw(bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(bytes)
 }
 
+static PRINTED_JSON: AtomicBool = AtomicBool::new(false);
+
+pub fn has_printed_json() -> bool {
+    PRINTED_JSON.load(Ordering::Relaxed)
+}
+
 /// Print a value as pretty JSON.
 pub fn json(value: &serde_json::Value) {
+    PRINTED_JSON.store(true, Ordering::Relaxed);
     anstream::println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
 }
 

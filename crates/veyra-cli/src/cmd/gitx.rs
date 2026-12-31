@@ -16,7 +16,7 @@ use veyra_core::{ByteSlice, ObjectId, Repo};
 
 use super::{journal, path_from, pathspec_from_here, plural};
 use crate::cli::{BisectCommand, BundleCommand, GrepArgs, NotesCommand, ReleaseCommand};
-use crate::{Ctx, Reported, ui};
+use crate::{Ctx, Reported, Usage, ui};
 
 /// The commits of a revision or a range, or those of HEAD.
 fn revisions(repo: &Repo, spec: Option<&str>) -> Result<Revisions> {
@@ -767,6 +767,9 @@ pub fn update_ref(
     message: Option<String>,
 ) -> Result<()> {
     let repo = ctx.repo()?;
+    if delete && let Some(extra) = &old {
+        return Err(Usage(format!("unexpected argument '{extra}'\n  hint: usage: update-ref -d <ref> [<old>]")).into());
+    }
     if !name.starts_with("refs/") && name != "HEAD" {
         bail!("'{name}' is not a full ref name (e.g. refs/heads/main)");
     }
@@ -790,9 +793,75 @@ pub fn update_ref(
     })
 }
 
+/// A part of the `--format` of `for-each-ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefPart {
+    Text(u8),
+    Name {
+        is_short: bool,
+    },
+    Id {
+        is_short: bool,
+    },
+    Kind,
+    Subject,
+    /// The ref that a branch follows.
+    Upstream {
+        is_short: bool,
+    },
+    /// How far the branch is from there: `[ahead 1, behind 2]`, or `<>` if it `is_short`.
+    Track {
+        is_short: bool,
+    },
+}
+
+/// As Git reads it, a `%` that begins nothing is a plain character.
+fn ref_parts(format: &str) -> Result<Vec<RefPart>> {
+    let mut parts = Vec::new();
+    let mut rest = format;
+    while let Some(percent) = rest.find('%') {
+        parts.extend(rest.bytes().take(percent).map(RefPart::Text));
+        rest = &rest[percent + 1..];
+        let (part, len) = match rest.as_bytes() {
+            [b'%', ..] => (RefPart::Text(b'%'), 1),
+            [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
+                (RefPart::Text(u8::from_str_radix(&rest[..2], 16)?), 2)
+            }
+            [b'(', ..] => {
+                let Some(end) = rest.find(')') else { bail!("--format: '%{rest}' has no ')'") };
+                let part = match &rest[1..end] {
+                    "refname" => RefPart::Name { is_short: false },
+                    "refname:short" => RefPart::Name { is_short: true },
+                    "objectname" => RefPart::Id { is_short: false },
+                    "objectname:short" => RefPart::Id { is_short: true },
+                    "objecttype" => RefPart::Kind,
+                    "subject" => RefPart::Subject,
+                    "upstream" => RefPart::Upstream { is_short: false },
+                    "upstream:short" => RefPart::Upstream { is_short: true },
+                    "upstream:track" => RefPart::Track { is_short: false },
+                    "upstream:trackshort" => RefPart::Track { is_short: true },
+                    name => bail!(
+                        "--format: there is no '%({name})'\n  hint: there are %(refname), %(objectname) and %(upstream), each \
+                         also with `:short`, %(upstream:track), %(upstream:trackshort), %(objecttype) and %(subject)"
+                    ),
+                };
+                (part, end + 1)
+            }
+            _ => (RefPart::Text(b'%'), 0),
+        };
+        parts.push(part);
+        rest = &rest[len..];
+    }
+    parts.extend(rest.bytes().map(RefPart::Text));
+    Ok(parts)
+}
+
 pub fn for_each_ref(ctx: &Ctx, patterns: &[String], format: Option<String>) -> Result<()> {
     let repo = ctx.repo()?;
-    let format = format.unwrap_or_else(|| "%(objectname) %(objecttype)\t%(refname)".into());
+    let format = ref_parts(format.as_deref().unwrap_or("%(objectname) %(objecttype)\t%(refname)"))?;
+    let asks_for = |wanted: fn(&RefPart) -> bool| format.iter().any(wanted);
+    let asks_for_upstream = asks_for(|part| matches!(part, RefPart::Upstream { .. } | RefPart::Track { .. }));
+    let mut out = Vec::new();
     for (name, id) in repo.all_refs()? {
         if name.starts_with("refs/veyra/") {
             continue;
@@ -801,8 +870,9 @@ pub fn for_each_ref(ctx: &Ctx, patterns: &[String], format: Option<String>) -> R
             continue;
         }
         let object = repo.git().find_object(id)?;
-        let kind = object.kind.to_string();
-        let subject = match object.kind {
+        let kind = object.kind;
+        let subject = match kind {
+            _ if !asks_for(|part| *part == RefPart::Subject) => String::new(),
             veyra_core::gix::object::Kind::Commit => repo.commit_info(id)?.summary().to_owned(),
             veyra_core::gix::object::Kind::Tag => object
                 .into_tag()
@@ -811,16 +881,50 @@ pub fn for_each_ref(ctx: &Ctx, patterns: &[String], format: Option<String>) -> R
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        let line = format
-            .replace("%(refname:short)", veyra_core::refs::shorten(&name))
-            .replace("%(refname)", &name)
-            .replace("%(objectname:short)", &veyra_core::short(&id))
-            .replace("%(objectname)", &id.to_string())
-            .replace("%(objecttype)", &kind)
-            .replace("%(subject)", &subject);
-        anstream::println!("{line}");
+        let upstream = match name.strip_prefix("refs/heads/") {
+            Some(branch) if asks_for_upstream => repo.upstream_of(branch)?,
+            _ => None,
+        };
+        for part in &format {
+            match part {
+                RefPart::Text(c) => out.push(*c),
+                RefPart::Name { is_short: true } => out.extend(veyra_core::refs::shorten(&name).bytes()),
+                RefPart::Name { is_short: false } => out.extend(name.bytes()),
+                RefPart::Id { is_short: true } => out.extend(veyra_core::short(&id).bytes()),
+                RefPart::Id { is_short: false } => out.extend(id.to_string().bytes()),
+                RefPart::Kind => out.extend(kind.to_string().bytes()),
+                RefPart::Subject => out.extend(subject.bytes()),
+                RefPart::Upstream { is_short } => {
+                    let upstream = upstream.as_deref().unwrap_or_default();
+                    out.extend(if *is_short { veyra_core::refs::shorten(upstream) } else { upstream }.bytes());
+                }
+                RefPart::Track { is_short } => {
+                    if let Some(upstream) = &upstream {
+                        out.extend(track(&repo, id, upstream, *is_short)?.bytes());
+                    }
+                }
+            }
+        }
+        out.push(b'\n');
     }
-    Ok(())
+    Ok(ui::raw(&out)?)
+}
+
+/// How far the branch at `tip` is from its `upstream`.
+fn track(repo: &Repo, tip: ObjectId, upstream: &str, is_short: bool) -> Result<String> {
+    let Some(there) = repo.ref_target(upstream)? else {
+        return Ok(if is_short { "" } else { "[gone]" }.into());
+    };
+    Ok(match (repo.ahead_behind(tip, there)?, is_short) {
+        ((0, 0), true) => "=".into(),
+        ((_, 0), true) => ">".into(),
+        ((0, _), true) => "<".into(),
+        (_, true) => "<>".into(),
+        ((0, 0), false) => String::new(),
+        ((ahead, 0), false) => format!("[ahead {ahead}]"),
+        ((0, behind), false) => format!("[behind {behind}]"),
+        ((ahead, behind), false) => format!("[ahead {ahead}, behind {behind}]"),
+    })
 }
 
 pub fn merge_base(ctx: &Ctx, a: &str, b: &str, is_ancestor: bool) -> Result<()> {
@@ -851,4 +955,24 @@ pub fn pack_objects(ctx: &Ctx) -> Result<()> {
     veyra_core::push::write_pack(&repo, &ids, &mut out)?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ref_format_has_fields_and_text() {
+        use RefPart::*;
+        let parts = ref_parts("a%%%41%(upstream:track)%q%").unwrap();
+        assert_eq!(
+            parts,
+            [Text(b'a'), Text(b'%'), Text(b'A'), Track { is_short: false }, Text(b'%'), Text(b'q'), Text(b'%')]
+        );
+        assert_eq!(ref_parts("%(refname:short)").unwrap(), [Name { is_short: true }]);
+        assert_eq!(ref_parts("").unwrap(), []);
+        for wrong in ["%(refname", "%(nonsense)", "%(refname:nope)", "%()"] {
+            assert!(ref_parts(wrong).is_err(), "{wrong}");
+        }
+    }
 }

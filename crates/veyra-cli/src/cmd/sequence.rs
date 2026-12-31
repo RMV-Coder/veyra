@@ -7,11 +7,14 @@ use veyra_core::{ObjectId, Repo};
 use super::{journal, plural};
 use crate::cli::{RebaseArgs, SequenceArgs};
 use crate::ui::{self, say};
-use crate::{Ctx, Reported};
+use crate::{Ctx, Reported, Usage};
 
 pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
-    let repo = ctx.repo()?;
     let name = kind.name();
+    if kind == PickKind::Revert && args.record_origin {
+        return Err(Usage("-x is only for `veyra cherry-pick`: a revert names its commit always".into()).into());
+    }
+    let repo = ctx.repo()?;
     let mut options = PickOptions {
         no_commit: args.no_commit,
         record_origin: args.record_origin,
@@ -79,7 +82,7 @@ pub fn pick(ctx: &Ctx, kind: PickKind, args: SequenceArgs) -> Result<()> {
             anstream::println!("Skipped the stopped commit.");
         } else if repo.pick_in_progress()?.is_some() {
             let id = journal(ctx, &repo, name, false, || {
-                let id = repo.continue_pick(None, false)?;
+                let id = repo.continue_pick(None, false, Default::default())?;
                 repo.clear_sequencer()?;
                 Ok((id, format!("{name} --continue: {}", veyra_core::short(&id))))
             })?;

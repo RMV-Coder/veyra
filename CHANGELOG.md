@@ -3,6 +3,31 @@
 All notable changes are listed here. Veyra follows [semantic versioning](https://semver.org/);
 see [docs/STABILITY.md](docs/STABILITY.md) for what 1.x keeps stable.
 
+## 1.4.3
+
+- **Fixed: some commands left out a part of what was typed, and said nothing.** `veyra tag -d a b` deleted only `a`, and
+  `branch -d a b` too, with exit code 0. Now they delete all, as in Git: one that can't be deleted is named, the others are
+  deleted, and the exit code is 1. One `veyra undo` brings all of them back. The same goes for `tag delete` and
+  `branch delete`. Every other command was checked, too. What a command can't use is an error now, with exit code 2, and
+  nothing is changed. That was the case with, for example:
+  - a name too many (`tag new HEAD extra`, `branch new HEAD extra`, `update-ref -d <ref> <old> extra`);
+  - options of `tag` without a name, where `tag -m text` only listed the tags, or together with `-d`;
+  - commits and options next to `--abort`, `--continue`, `--skip` or `--quit` of `merge`, `cherry-pick`, `revert` and `rebase`;
+  - options that exclude each other: `switch -c new --detach` and `worktree add -b new --detach` (they made no branch, or didn't
+    detach), `checkout -b new -- <paths>`, `add -A -u`, `diff --semantic --stat`, `describe --dirty <commit>`,
+    `grep --cached <commit>`, `format-patch --stdout -o <dir>`, `clone --scope --sparse`, `config --unset <key> <value>`, and
+    `revert -x`.
+- **Fixed:** `commit -S` didn't sign the commit that concludes a cherry-pick or a revert, and `--no-gpg-sign` didn't count there.
+- **Fixed:** `commit --split --assisted-by <tool>` left out that trailer.
+- **Fixed:** `config --global <key>` printed the value that counts in this repository. Now it's the one in the global file.
+- **Fixed:** `init` in a repository that exists left out `--initial-branch` and `--object-format` without a word. As in Git, it
+  warns about the first, and refuses the second if the repository has another format.
+- **Fixed:** `veyra show <annotated tag>` showed only the commit. Now the tag comes first, with its name, who made it, when, and
+  the message, as in Git, also for a tag of a tag, of a folder or of a file. (The last two failed.)
+- **Fixed:** `for-each-ref --format` printed a field that it didn't know as it was typed, with exit code 0. Now that is an error.
+  `%(upstream)`, with `:short`, `:track` and `:trackshort`, is new, and so are `%%` and characters such as `%09`.
+- `--json` with a command that has no JSON output still changes nothing, but now there is a warning on stderr.
+
 ## 1.4.2
 
 - **Fixed: `maintenance prune` deleted objects that were still in use.** This is in every version up to 1.4.1. It only happened

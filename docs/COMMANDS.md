@@ -14,6 +14,10 @@ Before the command, as in Git: `-c <key>=<value>` sets something in the configur
 if need be), `-C <dir>` runs it in another directory, and `--no-pager` is accepted (Veyra has no pager). After it, `-q` or
 `--quiet` makes most commands that change something print only warnings and errors, where Git has that option.
 
+What a command can't use, such as a name too many or an option that doesn't go with the others, is an error with exit code 2,
+and nothing is changed. There are two exceptions: where there is no JSON output, `--json` only gives a warning on stderr, and as in
+Git, `branch --show-current` passes over a name.
+
 `-` stands for the branch that was checked out before the current one, in `switch`, `checkout`, `merge`, `rebase`,
 `cherry-pick`, `revert` and `worktree add`. `ORIG_HEAD` is where the branch was before the last `merge`, `rebase`, `reset` or
 similar command, and `FETCH_HEAD` is what was fetched last.
@@ -30,7 +34,7 @@ similar command, and `FETCH_HEAD` is what was fetched last.
 | `git clone --filter=…` | `veyra clone --filter=blob:none` (also `blob:limit=<n>[kmg]`, `tree:<depth>`) | ✅ | A partial clone configured exactly like Git's (promisor remote, `.promisor` packs), so both tools fetch missing objects on demand. Veyra fetches them in batches before checkouts and merges. |
 | `git backfill` | `veyra backfill` | ✅ | Downloads every object a partial clone left on the remote |
 | `git status` | `veyra status [--short] [--porcelain] [--json]` | ✅ | `--short` and `--porcelain` (v1) output match `git status --porcelain`. Paths are shown relative to the repository root. |
-| `git config` | `veyra config [--global] <key> [<value>]`, `--unset`, `--list` | ✅ | Same files as Git |
+| `git config` | `veyra config [--global] <key> [<value>]`, `--unset`, `--list` | ✅ | Same files as Git. With `--global`, only the global one is read, too |
 | `git help` / `--version` | `veyra help`, `veyra --version` | ✅ | |
 | `git clone --sparse` | `veyra clone <url> --scope <name>` / `--sparse <dir>…` | ✅ | Only the scope's directories are checked out (cone-mode sparse). Scopes are declared in `.veyra/scopes.toml`. Add `--filter=blob:none` to download only the scope's files. |
 | `git sparse-checkout set/add/list/disable` | `veyra sparse set [dirs] [--scope s] [--no-cone]` / `add` / `list` / `disable` | ✅ | Same `.git/info/sparse-checkout` and skip-worktree bits as Git (`git sparse-checkout list` agrees). `--no-cone` takes Git's gitignore-style patterns (last match wins). Refuses to hide files with local changes. |
@@ -97,7 +101,7 @@ error before anything happens. `archive` takes magic in the top directory of the
 | `git log [revs] -- <paths>` | `veyra log [revs] -- <paths>` | ✅ | The commits that change these files or directories, with Git's default history simplification. Wildcards work as in Git. `--` is optional before paths that exist. With `--stat`, only files in the paths are listed. |
 | `git log --graph` | `veyra log --graph` | ✅ | Topological order, lane rendering like Git's; works with ranges, paths, `-n` and `--trailer` |
 | `git log --stat` | `veyra log --stat` | ✅ | Diffstat after each commit, laid out like Git's on a non-terminal (80 columns); works with `--oneline`, `-n` and revisions. The root commit is compared with the empty tree; merges get no stat, as in plain `git log --stat`. With `--json`, each commit gains a `stat` object (`files_changed`, `insertions`, `deletions`, `files[]`), `null` for merges. Not combinable with `--graph`. Renames show as a deletion plus an addition, and `--stat=<width>` is not supported. |
-| `git show [<object>…] [-- <paths>]` | `veyra show … [--stat]` | ✅ | Commits, ranges (`A..B`), tags, folders and files of a commit (`HEAD~2:src/main.rs`, printed byte for byte), several at once. With paths, only these files of a commit. `--stat` uses the same layout as `log --stat` |
+| `git show [<object>…] [-- <paths>]` | `veyra show … [--stat]` | ✅ | Commits, ranges (`A..B`), tags (an annotated one with its message, and then what it is for), folders and files of a commit (`HEAD~2:src/main.rs`, printed byte for byte), several at once. With paths, only these files of a commit. `--stat` uses the same layout as `log --stat` |
 | `git ls-tree` | see [Plumbing](#plumbing) | | |
 | `git diff` / `--staged` / `<rev>` / `<a> <b>` / `a..b` / `a...b` / `a^!` | `veyra diff …` | ✅ | `a...b` is what `b` has changed since the two went apart, `a^!` what the commit `a` changed. `--stat`, `--name-only`, `--name-status`, `-U<n>`, `-- <paths>`. Hunks match `git diff`. `--staged` names files in conflict as unmerged, like Git. |
 | `git blame [-L a,b]` | `veyra blame <file> [-L a,b] [--rev R] [--json]` | ✅ | Line attribution matches `git blame` |
@@ -139,7 +143,7 @@ Veyra the others, too.
 | `git branch` / `-a` / `-v` | `veyra branch` / `branch list` | ✅ | `--json` |
 | `git branch --show-current` | `veyra branch --show-current` | ✅ | Prints the branch name even before the first commit. Detached HEAD prints nothing. With `--json`, the `branch` field is the name or `null`. |
 | `git branch <name> [start]` | `veyra branch <name>` / `branch create <name>` | ✅ | A branch literally named `list`, `create`, … needs the `create` form |
-| `git branch -d` / `-D` | `veyra branch -d/-D` / `branch delete [--force]` | ✅ | `veyra undo` restores deleted branches. As in Git, a branch that is checked out, being rebased or being bisected in any worktree isn't deleted |
+| `git branch -d` / `-D <name>…` | `veyra branch -d/-D <name>…` / `branch delete [--force] <name>…` | ✅ | One `veyra undo` restores all of them. If one can't be deleted, the others are, as in Git, and the exit code is 1. As in Git, a branch that is checked out, being rebased or being bisected in any worktree isn't deleted |
 | `git branch -m` | `veyra branch -m` / `branch rename` | ✅ | Keeps the reflog and `branch.<name>.*` upstream config |
 | — | `veyra branch stale [--days N]` | ✅ | Age + merged status |
 | — | `veyra branch cleanup [--dry-run]` | ✅ | Deletes local branches fully merged into the default branch, except those that a worktree uses. `veyra undo` restores them. |
@@ -314,7 +318,7 @@ git gc --prune=now
 
 | Git | Veyra | Status | Notes |
 |---|---|---|---|
-| `git tag` / `<name> [rev]` / `-a -m` / `-F file` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. `-m` (repeatable, one paragraph each) or `-F` (`-F -` reads standard input) makes an annotated tag; both drop comment lines (`#`, or `core.commentChar` / `core.commentString`) and surplus whitespace like Git, and they can't be combined |
+| `git tag` / `<name> [rev]` / `-a -m` / `-F file` / `-s` / `-d` / `-f` | `veyra tag …` / `tag create\|delete\|list` | ✅ | `-s` (or `tag.gpgSign`) signs. Annotated tags have a tagger. `-m` (repeatable, one paragraph each) or `-F` (`-F -` reads standard input) makes an annotated tag; both drop comment lines (`#`, or `core.commentChar` / `core.commentString`) and surplus whitespace like Git, and they can't be combined. `-d` takes several names, like `branch -d` |
 | `git verify-commit` / `git verify-tag` | `veyra verify commit [rev]` / `veyra verify tag <name>` | ✅ | Uses Git's verification config (`gpg.ssh.allowedSignersFile`, `gpg.program`, …) |
 | — | `veyra release notes [range]` | ✅ | Markdown notes since the last version tag, grouped by Conventional Commits type, breaking changes first; `--json` |
 | — | `veyra release prepare <version> [--dry-run] [-s] [--force]` | ✅ | Preflight (tag is new, clean tree, changes since the last release; warnings for non-semver versions, not on the default branch, unpushed, unsigned, no test attestation), then an annotated tag with the release notes. Journaled. |
@@ -380,7 +384,7 @@ Plumbing commands keep their Git names at the top level (hidden from the main he
 | `git write-tree` | `veyra write-tree` | ✅ |
 | `git commit-tree <tree> [-p P]… -m M` | `veyra commit-tree` | ✅ (signs when `commit.gpgSign` is set) |
 | `git update-ref [-d] <ref> <new> [<old>]` | `veyra update-ref` | ✅ (journaled, so undoable) |
-| `git for-each-ref [--format] [patterns]` | `veyra for-each-ref` | ✅ (`%(refname[:short])`, `%(objectname[:short])`, `%(objecttype)`, `%(subject)`) |
+| `git for-each-ref [--format] [patterns]` | `veyra for-each-ref` | ✅ (`%(refname[:short])`, `%(objectname[:short])`, `%(objecttype)`, `%(subject)`, `%(upstream[:short\|:track\|:trackshort])`, `%%` and `%0a`; any other field is an error) |
 | `git merge-base [--is-ancestor] A B` | `veyra merge-base` | ✅ |
 | `git pack-objects --stdout` | `veyra pack-objects --stdout` | ✅ (ids on stdin) |
 | `git archive [--format tar\|tgz\|zip] [--prefix] [-o] [rev] [paths]` | `veyra archive` | ✅ (tar with the commit id in the pax header, so `git get-tar-commit-id` works) |

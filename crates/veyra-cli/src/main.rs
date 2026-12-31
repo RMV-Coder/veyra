@@ -58,6 +58,18 @@ impl std::fmt::Display for Reported {
 
 impl std::error::Error for Reported {}
 
+/// A command line that can't be meant, where the parser doesn't see that. As with its own errors, the exit code is 2.
+#[derive(Debug)]
+pub struct Usage(pub String);
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Usage {}
+
 fn main() -> ExitCode {
     // clap's derived parser for a CLI this size, plus deep gitoxide call chains, can exceed
     // Windows' 1 MiB main-thread stack in debug builds. Run on a thread with a roomier stack.
@@ -91,7 +103,12 @@ fn real_main() -> ExitCode {
         argv,
     };
     match cmd::run(&ctx, cli.command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if ctx.json && !ui::has_printed_json() {
+                ui::warn("this command has no JSON output, so --json changed nothing");
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) if err.downcast_ref::<Reported>().is_some() => ExitCode::FAILURE,
         Err(err) => {
             let mut msg = format!("{err}");
@@ -103,7 +120,7 @@ fn real_main() -> ExitCode {
                 }
             }
             anstream::eprintln!("{} {msg}", ui::red("error:"));
-            ExitCode::FAILURE
+            if err.is::<Usage>() { ExitCode::from(2) } else { ExitCode::FAILURE }
         }
     }
 }

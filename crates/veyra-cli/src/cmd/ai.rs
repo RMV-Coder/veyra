@@ -168,6 +168,7 @@ fn commit_args_like(args: &CommitArgs, message: String) -> CommitArgs {
         message: vec![message],
         no_edit: true,
         trailer: args.trailer.clone(),
+        assisted_by: args.assisted_by.clone(),
         intent: args.intent.clone(),
         allow_secrets: args.allow_secrets,
         no_verify: args.no_verify,

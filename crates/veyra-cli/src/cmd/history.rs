@@ -8,7 +8,7 @@ use veyra_core::commit::CommitInfo;
 use veyra_core::diff::{FileDiff, NewSide, StatFile};
 use veyra_core::log::{LogQuery, Revisions};
 use veyra_core::magic::is_certainly_magic;
-use veyra_core::names::Named;
+use veyra_core::names::{Named, Tag};
 use veyra_core::worktree::{Pathspec, SnapshotOptions, has_wildcards, refuse_empty};
 use veyra_core::{BString, ByteSlice, FlatTree, ObjectId, PathChange, Repo, flat};
 
@@ -494,6 +494,12 @@ pub fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }
     };
     for (name, object) in objects {
+        // (What stands for several commits is no tag.)
+        let tags = repo.rev_parse_in(&ctx.cwd, &name).ok().map(|id| repo.tags_at(id)).transpose()?;
+        for tag in tags.map_or_else(Vec::new, |(tags, _)| tags) {
+            separate();
+            print_tag(&tag)?;
+        }
         match object {
             Named::File(id) => ui::raw(&repo.read_blob(id)?)?,
             Named::Folder(id) => {
@@ -531,6 +537,18 @@ pub fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn print_tag(tag: &Tag) -> Result<()> {
+    anstream::println!("{}", ui::yellow(&format!("tag {}", tag.name)));
+    if let Some((name, email, time, offset)) = &tag.tagger {
+        anstream::println!("Tagger: {name} <{email}>");
+        anstream::println!("Date:   {}", veyra_core::time::format_git(*time, *offset));
+    }
+    if !tag.message.is_empty() {
+        ui::raw(&[b"\n", tag.message.trim_end(), b"\n"].concat())?;
     }
     Ok(())
 }

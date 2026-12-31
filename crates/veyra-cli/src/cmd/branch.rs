@@ -2,18 +2,18 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use veyra_core::Repo;
 use veyra_core::checkout::{OnStopped, ResetMode, SwitchTarget};
 use veyra_core::magic::is_magic;
 use veyra_core::merge::{MergeHead, MergeOptions, MergeOutcome};
 use veyra_core::progress::Stopped;
 use veyra_core::refs::{branch_full_name, tag_full_name};
 use veyra_core::worktree::{Pathspec, has_wildcards};
+use veyra_core::{ObjectId, Repo};
 
 use super::{journal, pathspec, plural};
-use crate::Ctx;
 use crate::cli::{BranchArgs, BranchCommand, TagArgs, TagCommand};
 use crate::ui::{self, say};
+use crate::{Ctx, Usage};
 
 pub fn branch(ctx: &Ctx, args: BranchArgs) -> Result<()> {
     let repo = ctx.repo()?;
@@ -21,7 +21,7 @@ pub fn branch(ctx: &Ctx, args: BranchArgs) -> Result<()> {
         return match cmd {
             BranchCommand::List { all } => list(ctx, &repo, all, true),
             BranchCommand::Create { name, start } => create(ctx, &repo, &name, start.as_deref()),
-            BranchCommand::Delete { name, force } => delete(ctx, &repo, &name, force),
+            BranchCommand::Delete { names, force } => delete(ctx, &repo, &names, force),
             BranchCommand::Rename { old, new } => rename(ctx, &repo, &old, &new),
             BranchCommand::Stale { days } => stale(ctx, &repo, days),
             BranchCommand::Cleanup { dry_run } => cleanup(ctx, &repo, dry_run),
@@ -50,26 +50,30 @@ pub fn branch(ctx: &Ctx, args: BranchArgs) -> Result<()> {
         return Ok(());
     }
     if args.delete || args.force_delete {
-        let name = args.name.context("branch name required")?;
-        return delete(ctx, &repo, &name, args.force_delete);
+        if args.names.is_empty() {
+            bail!("branch name required");
+        }
+        return delete(ctx, &repo, &args.names, args.force_delete);
     }
     if args.rename {
-        return match (args.name, args.start) {
-            (Some(old), Some(new)) => rename(ctx, &repo, &old, &new),
-            (Some(new), None) => {
+        return match &args.names[..] {
+            [old, new] => rename(ctx, &repo, old, new),
+            [new] => {
                 let old = repo
                     .head_state()?
                     .branch_short()
                     .map(str::to_owned)
                     .context("HEAD is detached; name the branch to rename")?;
-                rename(ctx, &repo, &old, &new)
+                rename(ctx, &repo, &old, new)
             }
-            _ => bail!("usage: veyra branch -m [<old>] <new>"),
+            _ => Err(Usage("usage: veyra branch -m [<old>] <new>".into()).into()),
         };
     }
-    match args.name {
-        Some(name) => create(ctx, &repo, &name, args.start.as_deref()),
-        None => list(ctx, &repo, args.all, args.verbose),
+    match &args.names[..] {
+        [] => list(ctx, &repo, args.all, args.verbose),
+        [name] => create(ctx, &repo, name, None),
+        [name, start] => create(ctx, &repo, name, Some(start)),
+        [_, _, extra, ..] => Err(unexpected(extra, "usage: veyra branch <new> [<start>]")),
     }
 }
 
@@ -125,32 +129,94 @@ fn create(ctx: &Ctx, repo: &Repo, name: &str, start: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn delete(ctx: &Ctx, repo: &Repo, name: &str, force: bool) -> Result<()> {
-    let full = branch_full_name(name)?;
-    let target = repo.ref_target(&full)?.with_context(|| format!("branch '{name}' not found"))?;
-    if repo.head_state()?.branch_short() == Some(name) {
-        bail!("cannot delete branch '{name}': it is checked out");
+/// An argument too many.
+fn unexpected(arg: &str, usage: &str) -> anyhow::Error {
+    Usage(format!("unexpected argument '{arg}', so nothing was changed\n  hint: {usage}")).into()
+}
+
+/// Delete each of these, in one step. Those that can't be deleted are named, and stay.
+fn delete(ctx: &Ctx, repo: &Repo, names: &[String], force: bool) -> Result<()> {
+    if force {
+        ctx.confirm_destructive("branch -D")?;
     }
-    if let Some(used) = repo.branches_in_use()?.into_iter().find(|used| used.branch == name) {
-        bail!("cannot delete branch '{name}': it is {} in {}", used.how, used.path.display());
-    }
-    if !force {
+    delete_refs(ctx, repo, "branch", names, |name| {
+        let full = branch_full_name(name)?;
+        let target = repo.ref_target(&full)?.with_context(|| format!("branch '{name}' not found"))?;
+        if repo.head_state()?.branch_short() == Some(name) {
+            bail!("cannot delete branch '{name}': it is checked out");
+        }
+        if let Some(used) = repo.branches_in_use()?.into_iter().find(|used| used.branch == name) {
+            bail!("cannot delete branch '{name}': it is {} in {}", used.how, used.path.display());
+        }
         let head = repo.head_commit_id()?;
-        let merged = head.is_some_and(|h| repo.is_ancestor(target, h).unwrap_or(false));
-        if !merged {
+        if !force && !head.is_some_and(|h| repo.is_ancestor(target, h).unwrap_or(false)) {
             bail!(
                 "the branch '{name}' is not fully merged into HEAD\n  hint: `veyra branch -D {name}` deletes it anyway (`veyra undo` restores it)"
             );
         }
-    } else {
-        ctx.confirm_destructive("branch -D")?;
+        Ok((full, target))
+    })
+}
+
+/// Delete the branches or tags that `check` finds. If it refuses some, they are named, the others are deleted, and it is a
+/// failure.
+fn delete_refs(
+    ctx: &Ctx,
+    repo: &Repo,
+    kind: &str,
+    names: &[String],
+    check: impl Fn(&str) -> Result<(String, ObjectId)>,
+) -> Result<()> {
+    let mut found: Vec<(&str, String, ObjectId)> = Vec::new();
+    let mut errors = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            continue;
+        }
+        match check(name) {
+            Ok((full, target)) => found.push((name, full, target)),
+            Err(err) => errors.push(err),
+        }
     }
-    journal(ctx, repo, "branch", false, || {
-        repo.delete_ref(&full, Some(target))?;
-        Ok(((), format!("delete branch {name} (was {})", veyra_core::short(&target))))
-    })?;
-    say!("Deleted branch {name} (was {}). `veyra undo` restores it.", veyra_core::short(&target));
-    Ok(())
+    if found.is_empty()
+        && errors.len() == 1
+        && let Some(err) = errors.pop()
+    {
+        return Err(err);
+    }
+    if !found.is_empty() {
+        journal(ctx, repo, kind, false, || {
+            let summary = match &found[..] {
+                [(name, full, target)] => {
+                    repo.delete_ref(full, Some(*target))?;
+                    format!("delete {kind} {name} (was {})", veyra_core::short(target))
+                }
+                _ => {
+                    let edits: Vec<_> = found.iter().map(|(_, full, _)| (full.clone(), None)).collect();
+                    repo.set_refs(&edits, &format!("{kind} -d"))?;
+                    let names: Vec<_> = found.iter().map(|(name, ..)| *name).collect();
+                    format!("delete {} {}", if kind == "tag" { "tags" } else { "branches" }, names.join(", "))
+                }
+            };
+            Ok(((), summary))
+        })?;
+    }
+    for (name, _, target) in &found {
+        match kind {
+            "tag" => say!("Deleted tag '{name}' (was {})", veyra_core::short(target)),
+            _ => say!("Deleted {kind} {name} (was {}).", veyra_core::short(target)),
+        }
+    }
+    if !found.is_empty() {
+        super::undo_hint(if found.len() == 1 { "`veyra undo` restores it" } else { "`veyra undo` restores them" });
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    for err in errors {
+        anstream::eprintln!("{} {err:#}", ui::red("error:"));
+    }
+    Err(crate::Reported.into())
 }
 
 fn rename(ctx: &Ctx, repo: &Repo, old: &str, new: &str) -> Result<()> {
@@ -430,6 +496,7 @@ pub fn merge_strategy(
         Some("subtree") => Strategy::Subtree(None),
         Some(other) => bail!("unknown merge strategy '{other}' (use ort, ours or subtree)"),
     };
+    let is_ours = strategy == Strategy::Ours;
     let mut favor = None;
     for o in strategy_options {
         match o.as_str() {
@@ -440,8 +507,8 @@ pub fn merge_strategy(
             other => bail!("unknown strategy option '{other}' (use ours, theirs or subtree=<dir>)"),
         }
     }
-    if strategy == Strategy::Ours && favor.is_some() {
-        bail!("-s ours keeps our tree entirely; -X ours/theirs doesn't apply");
+    if is_ours && !strategy_options.is_empty() {
+        bail!("-s ours keeps our tree entirely; -X doesn't apply");
     }
     Ok((strategy, favor))
 }
@@ -728,17 +795,29 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
         }
         super::message_from_parts(parts, Some(repo.comment_string()?.fixed()))
     };
-    let (name, target, given, delete) = match args.command {
-        Some(TagCommand::List) => (None, None, None, false),
+    let delete = |names: &[String]| {
+        delete_refs(ctx, &repo, "tag", names, |name| {
+            let full = tag_full_name(name)?;
+            let target = repo.ref_target(&full)?.with_context(|| format!("tag '{name}' not found"))?;
+            Ok((full, target))
+        })
+    };
+    let (name, target, given) = match args.command {
+        Some(TagCommand::List) => (None, None, None),
         Some(TagCommand::Create { name, target, message }) => {
             let parts = crate::cli::message_parts(&["tag", "create"], message, Vec::new());
-            (Some(name), target, tag_message(parts)?, false)
+            (Some(name), target, tag_message(parts)?)
         }
-        Some(TagCommand::Delete { name }) => (Some(name), None, None, true),
-        None if args.delete => (args.name, None, None, true),
+        Some(TagCommand::Delete { names }) => return delete(&names),
+        // (As in Git, naming none is no mistake: `tag -d $(…)`.)
+        None if args.delete => return delete(&args.names),
         None => {
+            if let Some(extra) = args.names.get(2) {
+                return Err(unexpected(extra, "usage: veyra tag <new> [<commit>], or veyra tag -d <name>..."));
+            }
+            let mut names = args.names.into_iter();
             let parts = crate::cli::message_parts(&["tag"], args.message, args.file.into_iter().collect());
-            (args.name, args.target, tag_message(parts)?, false)
+            (names.next(), names.next(), tag_message(parts)?)
         }
     };
     let Some(name) = name else {
@@ -755,15 +834,6 @@ pub fn tag(ctx: &Ctx, args: TagArgs) -> Result<()> {
         return Ok(());
     };
     let full = tag_full_name(&name)?;
-    if delete {
-        let old = repo.ref_target(&full)?.with_context(|| format!("tag '{name}' not found"))?;
-        journal(ctx, &repo, "tag", false, || {
-            repo.delete_ref(&full, Some(old))?;
-            Ok(((), format!("delete tag {name}")))
-        })?;
-        anstream::println!("Deleted tag '{name}' (was {})", veyra_core::short(&old));
-        return Ok(());
-    }
     let target_id = repo.rev_parse_commit(target.as_deref().unwrap_or("HEAD"))?;
     let exists = repo.ref_target(&full)?;
     let sign = args.sign || repo.config_bool("tag.gpgSign").unwrap_or(false);

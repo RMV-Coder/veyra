@@ -35,6 +35,14 @@ pub fn init(
     let existed = path.join(".git").exists();
     let repo =
         if existed { Repo::open(&path)? } else { Repo::init_with_format(&path, initial_branch.as_deref(), hash)? };
+    if existed {
+        if let Some(format) = object_format.filter(|format| *format != repo.object_hash().to_string()) {
+            bail!("this repository exists already, and its object format isn't {format}, so nothing was changed");
+        }
+        if let Some(branch) = initial_branch {
+            ui::warn(&format!("this repository exists already, so --initial-branch={branch} changes nothing"));
+        }
+    }
     let git_dir = std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_owned());
     // Drop Windows' verbatim prefix (`\\?\`) for display.
     let git_dir = std::path::PathBuf::from(git_dir.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -779,7 +787,7 @@ pub fn commit(ctx: &Ctx, args: CommitArgs) -> Result<()> {
     } else if picking {
         // Finishing a stopped cherry-pick/revert keeps the original author, like git.
         let message = veyra_core::commit::add_trailers(&request.message, &request.trailers);
-        repo.continue_pick(Some(message), args.allow_empty)
+        repo.continue_pick(Some(message), args.allow_empty, sign)
     } else if merging {
         repo.commit_merge(&request)
     } else {

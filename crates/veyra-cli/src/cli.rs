@@ -135,7 +135,7 @@ pub enum Command {
         url: String,
         directory: Option<std::path::PathBuf>,
         /// Check out only this scope from the repository's .veyra/scopes.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "sparse")]
         scope: Option<String>,
         /// Check out only these directories (cone-mode sparse checkout).
         #[arg(long, value_name = "dir")]
@@ -168,7 +168,7 @@ pub enum Command {
     Add {
         paths: Vec<String>,
         /// Stage all changes, including untracked files.
-        #[arg(short = 'A', long)]
+        #[arg(short = 'A', long, conflicts_with = "update")]
         all: bool,
         /// Stage modifications and deletions of tracked files only.
         #[arg(short = 'u', long)]
@@ -237,7 +237,7 @@ pub enum Command {
         #[arg(short = 'c', long = "create", value_name = "new-branch")]
         create: Option<String>,
         /// Detach HEAD at the given commit.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "create")]
         detach: bool,
         /// Overwrite local changes (they are checkpointed first).
         #[arg(short, long, alias = "discard-changes")]
@@ -254,7 +254,7 @@ pub enum Command {
         #[arg(value_name = "PATHS")]
         more: Vec<String>,
         /// Create a new branch.
-        #[arg(short = 'b')]
+        #[arg(short = 'b', conflicts_with = "paths")]
         new_branch: Option<String>,
         /// Overwrite local changes. With paths: also files that checkpoints don't have, such as ignored ones.
         #[arg(short, long)]
@@ -273,42 +273,42 @@ pub enum Command {
         /// Branches or commits to merge (more than one makes an octopus merge).
         revisions: Vec<String>,
         /// Merge strategy: `ort` (default; `recursive` is the same), `ours`, or `subtree`.
-        #[arg(short = 's', long)]
+        #[arg(short = 's', long, conflicts_with = "end")]
         strategy: Option<String>,
         /// Strategy option: `ours` / `theirs` (who wins conflicting hunks), `subtree=<dir>`.
-        #[arg(short = 'X', long = "strategy-option", value_name = "OPTION")]
+        #[arg(short = 'X', long = "strategy-option", value_name = "OPTION", conflicts_with = "end")]
         strategy_option: Vec<String>,
         /// Just move on to the other branch if it has all commits of this one, and make a merge commit otherwise. (The
         /// default, unless `merge.ff` says something else. The last of `--ff`, `--no-ff` and `--ff-only` counts.)
-        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"], conflicts_with = "end")]
         ff: bool,
         /// Always make a merge commit.
-        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"], conflicts_with = "end")]
         no_ff: bool,
         /// Refuse if that would take a merge commit.
-        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"])]
+        #[arg(long, overrides_with_all = ["ff", "no_ff", "ff_only"], conflicts_with = "end")]
         ff_only: bool,
         /// Only change files and index, and prepare the message for an ordinary commit of all that.
-        #[arg(long, overrides_with_all = ["squash", "no_squash"])]
+        #[arg(long, overrides_with_all = ["squash", "no_squash"], conflicts_with = "end")]
         squash: bool,
         /// Commit the merge (the default).
-        #[arg(long, overrides_with_all = ["squash", "no_squash"])]
+        #[arg(long, overrides_with_all = ["squash", "no_squash"], conflicts_with = "end")]
         no_squash: bool,
         /// Put uncommitted changes aside, and bring them back when the merge is done.
-        #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+        #[arg(long, overrides_with_all = ["autostash", "no_autostash"], conflicts_with = "end")]
         autostash: bool,
         /// Don't, even if `merge.autoStash` says so.
-        #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+        #[arg(long, overrides_with_all = ["autostash", "no_autostash"], conflicts_with = "end")]
         no_autostash: bool,
         /// Take the prepared message as it is. (Veyra always does.)
         #[arg(long)]
         no_edit: bool,
         /// The merge commit's message; several `-m` / `-F` become paragraphs in command-line order.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with_all = ["abort", "quit"])]
         message: Vec<String>,
         /// Read the merge commit's message from a file (`-` reads standard input); several
         /// `-m` / `-F` become paragraphs in command-line order.
-        #[arg(short = 'F', long, value_name = "FILE")]
+        #[arg(short = 'F', long, value_name = "FILE", conflicts_with_all = ["abort", "quit"])]
         file: Vec<std::path::PathBuf>,
         /// Abort the in-progress merge.
         #[arg(long, group = "end", conflicts_with = "revisions")]
@@ -320,7 +320,7 @@ pub enum Command {
         #[arg(long, group = "end", conflicts_with = "revisions")]
         quit: bool,
         /// If conflicts remain, let the configured AI propose resolutions (each needs approval).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "end")]
         assist: bool,
         /// Only say what goes wrong.
         #[arg(short, long)]
@@ -386,6 +386,7 @@ pub enum Command {
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// `veyra undo commit`: same as `veyra undo` when the last operation is a commit.
+        #[arg(conflicts_with = "op")]
         what: Option<String>,
     },
     /// Redo the last undone operation.
@@ -505,7 +506,7 @@ pub enum Command {
         #[arg(long)]
         always: bool,
         /// Append `-dirty` if the working tree has changes.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "revision")]
         dirty: bool,
     },
     /// Search tracked files (`git grep`).
@@ -536,7 +537,7 @@ pub enum Command {
         #[arg(short = 'o', long)]
         output_directory: Option<std::path::PathBuf>,
         /// Print to stdout instead of writing files.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "output_directory")]
         stdout: bool,
     },
     /// Apply a patch to the working tree and/or index (`git apply`).
@@ -675,7 +676,8 @@ pub enum Command {
         #[arg(short = 'm')]
         message: Option<String>,
     },
-    /// List refs with a format: %(refname), %(refname:short), %(objectname), %(objectname:short), %(objecttype), %(subject).
+    /// List refs with a format: %(refname), %(objectname) and %(upstream), each also with `:short`, %(upstream:track),
+    /// %(upstream:trackshort), %(objecttype), %(subject), `%%` and a character as `%0a`.
     #[command(hide = true, name = "for-each-ref")]
     ForEachRef {
         patterns: Vec<String>,
@@ -740,23 +742,23 @@ pub struct RebaseArgs {
     #[arg(conflicts_with = "seq")]
     pub upstream: Option<String>,
     /// Replay onto this commit instead of <upstream>.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "seq")]
     pub onto: Option<String>,
     /// Edit the list of commits first: reorder, reword, edit, squash, fixup or drop them.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "seq")]
     pub interactive: bool,
     /// Leave out commits that were in the upstream once, but are gone there, by its reflog. (The default if no upstream is
     /// given, unless `rebase.forkPoint` says something else.)
-    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"])]
+    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"], conflicts_with = "seq")]
     pub fork_point: bool,
     /// Replay them, too.
-    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"])]
+    #[arg(long, overrides_with_all = ["fork_point", "no_fork_point"], conflicts_with = "seq")]
     pub no_fork_point: bool,
     /// Put uncommitted changes aside, and bring them back when the rebase is done.
-    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"], conflicts_with = "seq")]
     pub autostash: bool,
     /// Don't, even if `rebase.autoStash` says so.
-    #[arg(long, overrides_with_all = ["autostash", "no_autostash"])]
+    #[arg(long, overrides_with_all = ["autostash", "no_autostash"], conflicts_with = "seq")]
     pub no_autostash: bool,
     /// Commit the resolved conflict and go on.
     #[arg(long = "continue", group = "seq")]
@@ -875,7 +877,7 @@ pub struct GrepArgs {
     #[arg(short = 'c', long)]
     pub count: bool,
     /// Search the staged versions.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "revision")]
     pub cached: bool,
     /// Print paths from the top of the repository, not from the current directory.
     #[arg(long)]
@@ -1085,16 +1087,16 @@ pub struct CommitArgs {
     #[arg(short, long)]
     pub quiet: bool,
     /// Sign the commit (gpg, x509 or ssh, per `gpg.format`).
-    #[arg(short = 'S', long = "gpg-sign")]
+    #[arg(short = 'S', long = "gpg-sign", overrides_with_all = ["gpg_sign", "no_gpg_sign"])]
     pub gpg_sign: bool,
     /// Don't sign, even if `commit.gpgSign` is set.
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["gpg_sign", "no_gpg_sign"])]
     pub no_gpg_sign: bool,
     /// Let the configured AI propose the message (you approve or edit it).
     #[arg(long, conflicts_with_all = ["message", "file", "amend", "split"])]
     pub smart: bool,
     /// Let the configured AI propose splitting the staged change (by file or by hunk) into several commits.
-    #[arg(long, conflicts_with_all = ["message", "file", "amend", "only", "include", "paths"])]
+    #[arg(long, conflicts_with_all = ["message", "file", "amend", "only", "include", "paths", "allow_empty"])]
     pub split: bool,
     /// Show what would be committed, like `git status`, and commit nothing (exit 1 if nothing
     /// would be). With --smart/--split: show what would be sent to the AI, send nothing.
@@ -1144,7 +1146,7 @@ pub enum AiCommand {
     Explain {
         /// A commit to explain.
         revision: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "revision")]
         staged: bool,
         #[arg(long)]
         dry_run: bool,
@@ -1214,14 +1216,14 @@ pub struct DiffArgs {
     pub staged: bool,
     #[arg(long)]
     pub stat: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "name_status")]
     pub name_only: bool,
     #[arg(long)]
     pub name_status: bool,
     #[arg(short = 'U', long = "unified", default_value_t = 3)]
     pub context: usize,
     /// Show which functions, methods and types changed (Tree-sitter), not lines.
-    #[arg(long, visible_alias = "functions")]
+    #[arg(long, visible_alias = "functions", conflicts_with_all = ["stat", "name_only", "name_status", "context"])]
     pub semantic: bool,
     #[arg(last = true)]
     pub paths: Vec<String>,
@@ -1338,23 +1340,22 @@ pub struct ImpactArgs {
 pub struct BranchArgs {
     #[command(subcommand)]
     pub command: Option<BranchCommand>,
-    /// Create a branch with this name (git style), or list when omitted.
-    pub name: Option<String>,
-    /// Start point for a new branch.
-    pub start: Option<String>,
-    /// Delete a merged branch.
-    #[arg(short = 'd', long = "delete")]
+    /// Create a branch with this name (git style), and where it starts; or list when omitted. With `-d`, the branches to delete.
+    #[arg(value_name = "NAME")]
+    pub names: Vec<String>,
+    /// Delete merged branches.
+    #[arg(short = 'd', long = "delete", conflicts_with_all = ["rename", "all"])]
     pub delete: bool,
-    /// Delete a branch even if unmerged.
-    #[arg(short = 'D')]
+    /// Delete branches even if unmerged.
+    #[arg(short = 'D', conflicts_with_all = ["rename", "all"])]
     pub force_delete: bool,
     /// Rename a branch: `branch -m <old> <new>` or `branch -m <new>`.
-    #[arg(short = 'm', long = "move")]
+    #[arg(short = 'm', long = "move", conflicts_with = "all")]
     pub rename: bool,
     /// List remote-tracking branches too.
-    #[arg(short = 'a', long)]
+    #[arg(short = 'a', long, conflicts_with = "names")]
     pub all: bool,
-    /// Print the current branch name, or nothing if HEAD is detached.
+    /// Print the current branch name, or nothing if HEAD is detached. (As in Git, a name given with it means nothing.)
     #[arg(long, conflicts_with_all = ["delete", "force_delete", "rename"])]
     pub show_current: bool,
     /// Show the tip commit of each branch.
@@ -1374,9 +1375,10 @@ pub enum BranchCommand {
     },
     /// Create a branch.
     Create { name: String, start: Option<String> },
-    /// Delete a branch.
+    /// Delete branches.
     Delete {
-        name: String,
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
         #[arg(short, long)]
         force: bool,
     },
@@ -1411,22 +1413,30 @@ pub enum BranchCommand {
 pub struct TagArgs {
     #[command(subcommand)]
     pub command: Option<TagCommand>,
-    pub name: Option<String>,
-    pub target: Option<String>,
-    #[arg(short = 'a', long)]
+    /// The new tag, and what it is for (default: HEAD); or list when omitted. With `-d`, the tags to delete.
+    #[arg(value_name = "NAME")]
+    pub names: Vec<String>,
+    #[arg(short = 'a', long, requires = "names")]
     pub annotate: bool,
     /// The message (makes an annotated tag); several `-m` become paragraphs.
-    #[arg(short, long)]
+    #[arg(short, long, requires = "names")]
     pub message: Vec<String>,
     /// Read the message from a file (`-` reads standard input); makes an annotated tag.
-    #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "message", overrides_with = "file")]
+    #[arg(
+        short = 'F',
+        long,
+        value_name = "FILE",
+        conflicts_with = "message",
+        overrides_with = "file",
+        requires = "names"
+    )]
     pub file: Option<std::path::PathBuf>,
-    #[arg(short = 'd', long)]
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "file", "force", "sign"])]
     pub delete: bool,
-    #[arg(short, long)]
+    #[arg(short, long, requires = "names")]
     pub force: bool,
     /// Make a signed, annotated tag.
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, requires = "names")]
     pub sign: bool,
 }
 
@@ -1441,7 +1451,8 @@ pub enum TagCommand {
         message: Vec<String>,
     },
     Delete {
-        name: String,
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
     },
 }
 
@@ -1610,7 +1621,7 @@ pub enum IntentCommand {
         /// Text that must remain in at least one file matching --guard-path.
         #[arg(long)]
         guard_contains: Option<String>,
-        #[arg(long)]
+        #[arg(long, requires = "guard_contains")]
         guard_message: Option<String>,
     },
     List {
@@ -1650,12 +1661,13 @@ pub enum IntentCommand {
 #[derive(Args, Debug)]
 pub struct ConfigArgs {
     pub key: Option<String>,
+    #[arg(conflicts_with = "unset")]
     pub value: Option<String>,
     #[arg(long)]
     pub global: bool,
     #[arg(long)]
     pub unset: bool,
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with_all = ["key", "unset"])]
     pub list: bool,
 }
 
@@ -1709,15 +1721,16 @@ pub struct PushArgs {
 #[derive(Args, Debug)]
 pub struct SequenceArgs {
     /// Commits to apply, in order.
+    #[arg(conflicts_with = "seq")]
     pub commits: Vec<String>,
     /// Apply to index and worktree without committing.
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, conflicts_with = "seq")]
     pub no_commit: bool,
     /// Append "(cherry picked from commit …)" to the message.
-    #[arg(short = 'x')]
+    #[arg(short = 'x', conflicts_with = "seq")]
     pub record_origin: bool,
     /// Parent number of the mainline when replaying a merge commit.
-    #[arg(short = 'm', long)]
+    #[arg(short = 'm', long, conflicts_with = "seq")]
     pub mainline: Option<usize>,
     /// Take the message as it is. (Veyra always does.)
     #[arg(long)]
@@ -1732,7 +1745,7 @@ pub struct SequenceArgs {
     #[arg(long, group = "seq")]
     pub skip: bool,
     /// Forget what stopped, and the rest, but leave files, index and commits as they are.
-    #[arg(long, group = "seq", conflicts_with = "commits")]
+    #[arg(long, group = "seq")]
     pub quit: bool,
 }
 
@@ -1818,7 +1831,7 @@ pub struct VerifyArgs {
     #[command(subcommand)]
     pub command: Option<VerifyCommand>,
     /// Report the signature status of every commit in the history.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "provenance")]
     pub history: bool,
     /// Show and check the attestations recorded for a commit.
     #[arg(long)]
@@ -1826,7 +1839,7 @@ pub struct VerifyArgs {
     /// Where the history starts (default: HEAD).
     #[arg(long, value_name = "rev")]
     pub rev: Option<String>,
-    #[arg(short = 'n', long, default_value_t = 50)]
+    #[arg(short = 'n', long, default_value_t = 50, conflicts_with = "provenance")]
     pub max_count: usize,
 }
 
@@ -1874,7 +1887,7 @@ pub enum WorktreeCommand {
         #[arg(short = 'b')]
         new_branch: Option<String>,
         /// Detach HEAD at the commit.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "new_branch")]
         detach: bool,
         /// Only say what goes wrong.
         #[arg(short, long)]
@@ -1947,7 +1960,7 @@ pub enum SparseCommand {
     Set {
         dirs: Vec<String>,
         /// Use a named scope from .veyra/scopes.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["dirs", "no_cone"])]
         scope: Option<String>,
         /// Treat the arguments as gitignore-style patterns (Git's non-cone mode), e.g.
         /// `'/*' '!/*/' '*.md'`.

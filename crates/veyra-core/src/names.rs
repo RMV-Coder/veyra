@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
+use gix::bstr::{BString, ByteSlice};
 use gix::object::Kind;
 
 use crate::Repo;
@@ -16,6 +17,16 @@ pub enum Named {
     Commits(Revisions),
     File(ObjectId),
     Folder(ObjectId),
+}
+
+/// An annotated tag, see [`Repo::tags_at`].
+#[derive(Debug, Clone)]
+pub struct Tag {
+    pub name: String,
+    /// Name, address, and when (seconds and offset). Very old tags have none.
+    pub tagger: Option<(String, String, i64, i32)>,
+    /// With the signature, if there is one.
+    pub message: BString,
 }
 
 /// The trees that `diff` compares.
@@ -87,6 +98,7 @@ impl Repo {
                 Err(err) => self.rev_parse(name).map_err(|_| err)?,
             },
         };
+        let (_, object) = self.tags_at(object)?;
         self.ensure_objects([object])?;
         Ok(match self.git.find_header(object).with_context(|| format!("'{name}' isn't in this repository"))?.kind() {
             Kind::Blob => Named::File(object),
@@ -96,6 +108,30 @@ impl Repo {
                 Named::Commits(Revisions { tips: vec![self.peel_to_commit(object)?], ..Default::default() })
             }
         })
+    }
+
+    /// The annotated tags at `object`, a tag of a tag before the one that it is for, and what is behind them.
+    pub fn tags_at(&self, mut object: ObjectId) -> Result<(Vec<Tag>, ObjectId)> {
+        let mut tags = Vec::new();
+        loop {
+            self.ensure_objects([object])?;
+            if self.git.find_header(object).with_context(|| format!("{object} isn't in this repository"))?.kind()
+                != Kind::Tag
+            {
+                return Ok((tags, object));
+            }
+            let raw = self.git.find_object(object)?;
+            let tag = gix::objs::TagRef::from_bytes(&raw.data, self.object_hash())
+                .with_context(|| format!("the tag {object} is damaged"))?;
+            let tagger = tag.tagger()?.map(|tagger| -> Result<_> {
+                let time = tagger.time()?;
+                Ok((tagger.name.to_str_lossy().into(), tagger.email.to_str_lossy().into(), time.seconds, time.offset))
+            });
+            // (The parsed message is without the signature.)
+            let message = raw.data.split_once_str("\n\n").map(|(_, message)| message.into()).unwrap_or_default();
+            tags.push(Tag { name: tag.name.to_str_lossy().into(), tagger: tagger.transpose()?, message });
+            object = tag.target();
+        }
     }
 
     /// What `diff` compares if it gets these names in the directory `cwd`. `A..B` is the same as `A B`. `A...B` is what B changed
